@@ -303,6 +303,8 @@ tools/self_iteration/target/debug/relay-knowledge-self-iterate evaluate \
 
 隔离是单轮内部的测量与磁盘生命周期边界，不替代共享状态覆盖。配置 `isolated_index_home=true` 的仓库会在唯一 run home 下获得一个子 home；harness 收集完 commands、cases、metrics 与内存 report 后删除它，只有显式传入 `--keep-workdirs` 才保留，评估报错时也会清理。创建与递归清理要求 run/isolation/home 每级都是非 symlink 目录，并满足 canonical direct-parent containment。repository-set member 若申请隔离会在配置合并后被拒绝，因为 overlay 必须从本轮公共 home 读取全部成员。小型 LevelDB 与 OpenTelemetry set 仍在同一个全新 run 内共享状态，用于保留顺序与 overlay 覆盖，但不会把状态带到下一轮。
 
+[索引门禁](../../.github/index-performance-gate.jq) 要求各阶段的完成记录唯一，各项计时必须是预算内的数值。1,024 文件场景的增量指标为 `initialization_incremental_index_ms`。工作流在真实报告副本中分别注入超时、重复完成记录和重复指标，验证门禁能发现缺项。PR 和 main 推送都执行实际耗时检查。
+
 `.github/workflows/benchmark-checks.yml` 在计时前构建 release 产品。CI 从 JSON 报告中核对所选可执行文件、增量构建门禁、冷建和增量完成性、查询结果、读取解析计数与耗时预算。1,024 文件样本变更 3 个路径并读取 2 个 blob。40,961 次调用样本变更 64 个路径，验证回执覆盖多个变更批次。
 
 ### coding-agent 工作流门禁

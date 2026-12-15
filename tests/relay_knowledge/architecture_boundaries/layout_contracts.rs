@@ -133,7 +133,12 @@ fn all_tracked_text_files_stay_within_line_budget() {
         .to_path_buf();
     let mut violations = Vec::new();
     for relative in workspace_regular_files(&repository_root) {
-        if relative == "Cargo.lock" {
+        // These generated dependency graphs are verified by Cargo and
+        // the locked evaluator sync. Other lockfiles retain the text limit.
+        if matches!(
+            relative.as_str(),
+            "Cargo.lock" | "tools/relay_knowledge_skill_eval/uv.lock"
+        ) {
             continue;
         }
         let bytes = fs::read(repository_root.join(&relative))

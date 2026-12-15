@@ -21,6 +21,7 @@ performance claim unless a reproducible run confirms the same conditions.
 13. [Snapshot Graph Retrieval Comparison (2026-12-13)](13-snapshot-graph-retrieval-2026-12-13.md)
 14. [Call Sites, Symbol Identity and Graph Retrieval (2026-12-14)](14-call-site-accuracy-and-graph-retrieval-2026-12-14.md)
 15. [Code Index Build Times and Incremental Updates (2026-12-14)](15-code-index-build-performance-2026-12-14.md)
+16. [Paired CLI Skill Evaluation on SWE-bench and DeepSWE](16-cli-skill-swebench-ab-evaluation.md)
 
 The following addenda are currently Chinese-only:
 [8. Code-Index Fact Versioning](../../zh/05-benchmarks/08-code-index-fact-versioning.md),

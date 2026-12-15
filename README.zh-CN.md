@@ -271,6 +271,10 @@ Miri 和 sanitizer 也作为 Linux pull request job 自动运行。它们依赖 
 保存在 `.git/relay-knowledge-self-iteration/`。Harness 文档同时记录外部仓库的
 精确固定 commit，以及可复现的 detached-checkout 准备方法。
 
+### CLI Skill 评测
+
+[配对评测工具](tools/relay_knowledge_skill_eval/README.md) 在 SWE-bench Verified 与 DeepSWE 上对比 Pi 加载和未加载已发布 CLI Skill 的表现。评估通过率差异时请参阅[实验协议和历史结果](docs/zh/05-benchmarks/16-cli-skill-swebench-ab-evaluation.md)。离线测试无需模型密钥。
+
 ### 浏览器检查
 
 ```bash
