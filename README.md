@@ -218,6 +218,12 @@ counts the overlapping pipeline once. Compare `reference_groups` with
 search. Reuse, queued work and recovered receipts can omit timings. See the
 [build and incremental measurements](docs/en/05-benchmarks/15-code-index-build-performance-2026-12-14.md).
 
+The [historical reuse comparison](docs/en/05-benchmarks/17-incremental-index-reuse-2026-12-15.md)
+also measures `incremental_apply`, which includes base validation, copying
+and delta writes. Storage-order paging reuses existing
+progress columns. Drain tasks using the new cursors before a downgrade as
+described in the [upgrade and rollback guide](docs/en/03-architecture-specs/19-installation-release-and-upgrade.md).
+
 For an inherent Rust method, use `repo query repository --kind definition --query 'lang:rust Cache::new' --ref "$commit" --format json`. Inspect the
 method's file and `type_owner` state independently of any calling edge.
 A resolved owner identifies the type declaration. It cannot establish which

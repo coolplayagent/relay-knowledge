@@ -188,8 +188,14 @@ fn code_index_persistence_performance_suite_merged_discovery_reduces_vm_steps() 
         assert_eq!(plan.row_count, 512);
         assert_eq!(plan.last_cursor.as_deref(), Some("reference-1023"));
         assert_eq!(
-            upsert_discovery_page(transaction, "scope", &progress, "reference-1023")
-                .expect("merged upsert should execute"),
+            upsert_discovery_page(
+                transaction,
+                "scope",
+                &progress,
+                "reference-1023",
+                plan.row_count
+            )
+            .expect("merged upsert should execute"),
             (128, 0)
         );
     });
@@ -881,8 +887,14 @@ fn code_index_persistence_performance_suite_group_conflicts_leave_both_identity_
          WHERE reference_id = 'reference-1023';"
     ).unwrap();
     let tx = connection.transaction().unwrap();
-    let counts =
-        upsert_discovery_page(&tx, "scope", &continuation_progress(), "reference-1023").unwrap();
+    let counts = upsert_discovery_page(
+        &tx,
+        "scope",
+        &continuation_progress(),
+        "reference-1023",
+        512,
+    )
+    .unwrap();
     assert_eq!(counts, (129, 1));
     let totals = tx
         .query_row(
@@ -922,8 +934,14 @@ fn discovery_rejects_an_existing_group_beyond_its_durable_cursor() {
         [],
     )
     .unwrap();
-    let error = upsert_discovery_page(&tx, "scope", &continuation_progress(), "reference-1023")
-        .unwrap_err();
+    let error = upsert_discovery_page(
+        &tx,
+        "scope",
+        &continuation_progress(),
+        "reference-1023",
+        512,
+    )
+    .unwrap_err();
     assert!(error.to_string().contains("occurrence_count"), "{error}");
     let total: usize = tx
         .query_row(

@@ -22,6 +22,7 @@
 14. [调用位置、符号归属与图谱检索（2026-12-14）](14-call-site-accuracy-and-graph-retrieval-2026-12-14.md)
 15. [代码索引构建耗时与增量更新（2026-12-14）](15-code-index-build-performance-2026-12-14.md)
 16. [CLI Skill 在 SWE-bench 与 DeepSWE 上的配对评测](16-cli-skill-swebench-ab-evaluation.md)
+17. [增量索引的历史复制与派生索引重建（2026-12-15）](17-incremental-index-reuse-2026-12-15.md)
 
 历史自迭代运行详情已从主目录移入[归档索引](archive/README.md)，避免历史快照与当前 A.4 主记录共享章节编号。
 

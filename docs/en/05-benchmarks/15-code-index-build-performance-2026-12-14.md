@@ -4,6 +4,8 @@
 
 On fixed commits, median cold index time fell by 15.4% for the project source and 37.6% for the mixed directory. With historical reuse, incremental time fell by 48.4% for a 30-file project change and 71.5% for 64 changed generated files. Reusing history still requires copying unchanged facts and rebuilding the projections for the target snapshot. With the same historical database, a full rebuild was faster on both of these inputs. Reusing the same published commit at a matching fact version took about 0.155 seconds.
 
+The [historical copy and rebuild follow-up](17-incremental-index-reuse-2026-12-15.md) repeats the comparison with a common historical database and tests lease takeover.
+
 ## End-to-end results
 
 The first ten rows start with empty databases. The optimized binary was faster in all 78 build pairs across the first twelve rows. The last row measures reuse of the same published commit. Each time is a median with the minimum and maximum in parentheses. Time change compares the two medians. Negative values indicate a shorter run. Faster runs count strictly faster pairs. The final columns show median CPU time and median peak resident memory for the two builds.

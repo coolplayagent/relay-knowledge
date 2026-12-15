@@ -222,3 +222,38 @@ fn register_repository(connection: &mut Connection) {
     )
     .expect("repository should persist");
 }
+
+#[test]
+fn scope_admission_measures_stored_bytes_even_with_nuls_and_multibyte_text() {
+    let db = Connection::open_in_memory().unwrap();
+    db.execute_batch(
+        "CREATE TABLE facts(value);
+         INSERT INTO facts VALUES (NULL),(-12345),(3.25),(x'00ff03'),(''),('汉'||char(0)||'字'),(zeroblob(1048576));"
+    ).unwrap();
+    let measure = super::validated_identifier_length_sql("value").unwrap();
+    let mut stmt = db
+        .prepare(&format!(
+            "SELECT {measure}, coalesce(length(CAST(value AS BLOB)),0) FROM facts ORDER BY rowid"
+        ))
+        .unwrap();
+    let lengths = stmt
+        .query_map([], |row| {
+            Ok((row.get::<_, usize>(0)?, row.get::<_, usize>(1)?))
+        })
+        .unwrap()
+        .collect::<rusqlite::Result<Vec<_>>>()
+        .unwrap();
+    assert_eq!(
+        lengths,
+        [
+            (0, 0),
+            (6, 6),
+            (4, 4),
+            (3, 3),
+            (0, 0),
+            (7, 7),
+            (1048576, 1048576)
+        ]
+    );
+    assert!(super::validated_identifier_length_sql("a+b").is_err());
+}

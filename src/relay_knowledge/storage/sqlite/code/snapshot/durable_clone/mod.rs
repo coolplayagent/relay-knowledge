@@ -25,6 +25,7 @@ mod delta;
 mod initialization;
 mod page_budget;
 mod progress;
+mod row_order;
 mod search_bulk;
 mod search_page;
 mod table_page;
@@ -218,9 +219,21 @@ pub(super) fn begin_or_resume(
         affected_paths::validate_owner(&transaction, &current, &identity)?;
         None
     };
+    // Even a base created with a smaller budget can be cloned with a
+    // larger quantum. Price covering-index probes using the live limit.
+    let probes = if current.page_row_limit >= MAX_SOURCE_ROWS_PER_PAGE + PAGE_FIXED_MUTATION_ROWS
+        && current.base_source_fact_row_upper_bound >= MAX_SOURCE_ROWS_PER_PAGE
+    {
+        base_step_proof.max_steps / crate::storage::sqlite::code::scope_rows::PROBE_ROWS
+            + row_order::FACT_TABLES.len()
+            + 1
+    } else {
+        0
+    };
     let max_steps = base_step_proof
         .max_steps
-        .checked_add(identity.affected_paths.len())
+        .checked_add(probes)
+        .and_then(|steps| steps.checked_add(identity.affected_paths.len()))
         .ok_or_else(|| clone_capacity_error(&identity.source_scope))?;
     // A new worktree target exists only after initialization stages its empty scope. Rebinding in
     // this transaction prevents both an unowned staged target and a rebound task without progress.
@@ -279,14 +292,15 @@ pub(super) fn advance(
         )));
     }
     let outcome = match current.typed_phase()? {
-        CodeIncrementalClonePhase::Tables => {
-            table_page::advance(&transaction, &current, identity, now_millis()?)?;
-            CloneAdvance::Pending {
-                completed_steps: current.completed_page_ordinal.saturating_add(1),
+        phase @ (CodeIncrementalClonePhase::Tables | CodeIncrementalClonePhase::Search) => {
+            let now_ms = now_millis()?;
+            if let Some(input) = row_order::prepare(&transaction, &current, identity, now_ms)? {
+                if phase == CodeIncrementalClonePhase::Tables {
+                    table_page::advance(&transaction, &current, input, identity, now_ms)?;
+                } else {
+                    search_page::advance(&transaction, &current, input, identity, now_ms)?;
+                }
             }
-        }
-        CodeIncrementalClonePhase::Search => {
-            search_page::advance(&transaction, &current, identity, now_millis()?)?;
             CloneAdvance::Pending {
                 completed_steps: current.completed_page_ordinal.saturating_add(1),
             }

@@ -13,6 +13,10 @@ use crate::{
 use super::super::super::super::search::require_consecutive_search_rowids;
 use super::super::pages::{checkpoint_row_bytes, require_quantum_bytes};
 use super::grouped_sql as sql;
+use plan::{build_page_plan, cleanup_page_plan, discovery_page_plan};
+
+mod order;
+mod plan;
 
 #[cfg(test)]
 #[path = "grouped_plan_tests.rs"]
@@ -171,37 +175,13 @@ fn advance_cleanup(
     source_scope: &str,
     progress: Progress,
 ) -> Result<ReferenceSearchAdvance, StorageError> {
+    if progress.cleanup_cursor_rowid.is_some() {
+        return order::finish_cleanup(transaction, source_scope, &progress);
+    }
     let plan = cleanup_page_plan(transaction, source_scope, &progress)?;
     require_first_row_within_byte_limit(source_scope, "cleanup", &progress, &plan)?;
     let Some(last_cursor) = plan.last_cursor else {
-        require_cleanup_complete(transaction, source_scope, &progress)?;
-        let transition_bytes = grouped_checkpoint_bytes(transaction, source_scope)?
-            .checked_add(progress_row_bytes_without_active_cursor(
-                source_scope,
-                &progress,
-            ))
-            .and_then(|bytes| manifest_row_bytes(source_scope).ok()?.checked_add(bytes))
-            .ok_or_else(|| progress_byte_overflow(source_scope))?;
-        require_quantum_bytes(
-            source_scope,
-            "reference-search",
-            progress.page_byte_limit,
-            transition_bytes,
-        )?;
-        transaction.execute(
-            "DELETE FROM code_repository_reference_search_manifests WHERE source_scope = ?1",
-            params![source_scope],
-        )?;
-        let changed = transaction.execute(
-            "UPDATE code_repository_reference_search_progress
-             SET stage = 'discover', completed_page_ordinal = 0,
-                 cleanup_cursor_rowid = NULL, cleanup_cursor_record_id = NULL
-             WHERE source_scope = ?1 AND stage = 'cleanup'
-               AND completed_page_ordinal = ?2 AND cleaned_count = cleanup_total_count",
-            params![source_scope, progress.completed_page_ordinal],
-        )?;
-        require_single_progress_update(source_scope, changed)?;
-        return Ok(pending(CodeReferenceSearchRebuildStage::Discover, 0));
+        return order::finish_cleanup(transaction, source_scope, &progress);
     };
     let deleted_groups = match progress.cleanup_cursor_record_id.as_deref() {
         Some(cursor) => transaction.execute(
@@ -315,22 +295,31 @@ fn advance_discovery(
         let changed = transaction.execute(
             "UPDATE code_repository_reference_search_progress
              SET stage = 'build', completed_page_ordinal = 0,
+                 cleanup_cursor_rowid = NULL, cleanup_cursor_record_id = NULL,
                  discovery_cursor_reference_id = NULL, build_total_count = ?3
              WHERE source_scope = ?1 AND stage = 'discover'
                AND completed_page_ordinal = ?2
-               AND discovered_reference_count = expected_reference_count",
+               AND discovered_reference_count = expected_reference_count
+               AND cleanup_cursor_rowid IS ?4 AND cleanup_cursor_record_id IS ?5",
             params![
                 source_scope,
                 progress.completed_page_ordinal,
                 progress.discovered_group_count,
+                progress.cleanup_cursor_rowid,
+                progress.cleanup_cursor_record_id,
             ],
         )?;
         require_single_progress_update(source_scope, changed)?;
         return Ok(pending(CodeReferenceSearchRebuildStage::Build, 0));
     };
-    let (page_group_count, new_group_count) =
-        upsert_discovery_page(transaction, source_scope, &progress, last_cursor)?;
-    if page_group_count == 0 {
+    let (page_group_count, new_group_count) = upsert_discovery_page(
+        transaction,
+        source_scope,
+        &progress,
+        last_cursor,
+        plan.row_count,
+    )?;
+    if page_group_count == 0 || page_group_count > plan.row_count {
         return Err(StorageError::Invariant(format!(
             "reference-search discovery for scope '{source_scope}' did not upsert its exact bounded input page"
         )));
@@ -355,7 +344,8 @@ fn advance_discovery(
              discovered_reference_count = ?5, discovered_group_count = ?6
          WHERE source_scope = ?1 AND stage = 'discover'
            AND completed_page_ordinal = ?2 AND discovered_reference_count = ?7
-           AND discovered_group_count = ?8 AND discovery_cursor_reference_id IS ?9",
+           AND discovered_group_count = ?8 AND discovery_cursor_reference_id IS ?9
+           AND cleanup_cursor_rowid IS ?10 AND cleanup_cursor_record_id IS ?11",
         params![
             source_scope,
             progress.completed_page_ordinal,
@@ -366,6 +356,8 @@ fn advance_discovery(
             progress.discovered_reference_count,
             progress.discovered_group_count,
             progress.discovery_cursor_reference_id,
+            progress.cleanup_cursor_rowid,
+            progress.cleanup_cursor_record_id,
         ],
     )?;
     require_single_progress_update(source_scope, changed)?;
@@ -387,7 +379,19 @@ fn upsert_discovery_page(
     source_scope: &str,
     progress: &Progress,
     planned_last_cursor: &str,
+    row_count: usize,
 ) -> Result<(usize, usize), StorageError> {
+    if let Some(low) = progress.cleanup_cursor_rowid {
+        let first = order::position(low, progress.discovered_reference_count)?;
+        let last = order::position(first, row_count - 1)?;
+        let ceiling = order::group_ceiling(transaction)?;
+        // SQLite assigns consecutive rowids to new groups below i64::MAX.
+        // Updates keep their rowid even when a later page lowers group_id.
+        order::position(ceiling, row_count)?;
+        let mut statement = transaction.prepare_cached(sql::DISCOVERY_UPSERT_ROWS)?;
+        let mut rows = statement.query(params![source_scope, first, last, low, ceiling])?;
+        return count_upserts(&mut rows);
+    }
     let previous_cursor = progress.discovery_cursor_reference_id.as_deref();
     let (statement_sql, values): (&str, Vec<&dyn ToSql>) = match previous_cursor {
         Some(_) => (
@@ -405,6 +409,10 @@ fn upsert_discovery_page(
     };
     let mut statement = transaction.prepare(statement_sql)?;
     let mut rows = statement.query(params_from_iter(values))?;
+    count_upserts(&mut rows)
+}
+
+fn count_upserts(rows: &mut rusqlite::Rows<'_>) -> Result<(usize, usize), StorageError> {
     let mut page_group_count = 0usize;
     let mut new_group_count = 0usize;
     while let Some(row) = rows.next()? {
@@ -501,125 +509,6 @@ fn require_build_complete(source_scope: &str, progress: &Progress) -> Result<(),
         return Err(progress_count_error(source_scope, "build"));
     }
     Ok(())
-}
-
-fn cleanup_page_plan(
-    transaction: &Transaction<'_>,
-    source_scope: &str,
-    progress: &Progress,
-) -> Result<PagePlan<String>, StorageError> {
-    streaming_page_plan(
-        transaction,
-        source_scope,
-        progress,
-        sql::CLEANUP_SCAN_FIRST,
-        sql::CLEANUP_SCAN_AFTER,
-        sql::CLEANUP_FETCH_CURSOR,
-        progress.cleanup_cursor_record_id.as_deref(),
-    )
-}
-
-fn discovery_page_plan(
-    transaction: &Transaction<'_>,
-    source_scope: &str,
-    progress: &Progress,
-) -> Result<PagePlan<String>, StorageError> {
-    streaming_page_plan(
-        transaction,
-        source_scope,
-        progress,
-        sql::DISCOVERY_SCAN_FIRST,
-        sql::DISCOVERY_SCAN_AFTER,
-        sql::DISCOVERY_FETCH_CURSOR,
-        progress.discovery_cursor_reference_id.as_deref(),
-    )
-}
-
-fn build_page_plan(
-    transaction: &Transaction<'_>,
-    source_scope: &str,
-    progress: &Progress,
-) -> Result<PagePlan<String>, StorageError> {
-    streaming_page_plan(
-        transaction,
-        source_scope,
-        progress,
-        sql::BUILD_SCAN_FIRST,
-        sql::BUILD_SCAN_AFTER,
-        sql::BUILD_FETCH_CURSOR,
-        progress.build_cursor_group_id.as_deref(),
-    )
-}
-
-fn streaming_page_plan(
-    transaction: &Transaction<'_>,
-    source_scope: &str,
-    progress: &Progress,
-    first_sql: &str,
-    after_sql: &str,
-    fetch_cursor_sql: &str,
-    previous_cursor: Option<&str>,
-) -> Result<PagePlan<String>, StorageError> {
-    let control_bytes = grouped_checkpoint_bytes(transaction, source_scope)?
-        .checked_add(progress_row_bytes_without_active_cursor(
-            source_scope,
-            progress,
-        ))
-        .ok_or_else(|| progress_byte_overflow(source_scope))?;
-    require_quantum_bytes(
-        source_scope,
-        "reference-search",
-        progress.page_byte_limit,
-        control_bytes,
-    )?;
-    let mut statement = transaction.prepare(if previous_cursor.is_some() {
-        after_sql
-    } else {
-        first_sql
-    })?;
-    let mut rows = match previous_cursor {
-        Some(cursor) => {
-            statement.query(params![source_scope, cursor, progress.page_document_limit])?
-        }
-        None => statement.query(params![source_scope, progress.page_document_limit])?,
-    };
-    let mut row_count = 0usize;
-    let mut owner_bytes = 0usize;
-    let mut first_row_bytes = None;
-    let mut last_candidate_key = None;
-    while let Some(row) = rows.next()? {
-        let candidate_key = row.get::<_, i64>(0)?;
-        let cursor_bytes = row.get::<_, usize>(1)?;
-        let row_bytes = row.get::<_, usize>(2)?;
-        let quantum_bytes = control_bytes
-            .checked_add(owner_bytes)
-            .and_then(|bytes| bytes.checked_add(row_bytes))
-            .and_then(|bytes| bytes.checked_add(cursor_bytes))
-            .ok_or_else(|| progress_byte_overflow(source_scope))?;
-        first_row_bytes.get_or_insert(quantum_bytes);
-        if quantum_bytes > progress.page_byte_limit {
-            break;
-        }
-        owner_bytes = owner_bytes
-            .checked_add(row_bytes)
-            .ok_or_else(|| progress_byte_overflow(source_scope))?;
-        row_count = checked_add(row_count, 1, "streamed page row count")?;
-        last_candidate_key = Some(candidate_key);
-    }
-    let last_cursor = last_candidate_key
-        .map(|candidate_key| {
-            transaction.query_row(
-                fetch_cursor_sql,
-                params![source_scope, candidate_key],
-                |row| row.get::<_, String>(0),
-            )
-        })
-        .transpose()?;
-    Ok(PagePlan {
-        row_count,
-        last_cursor,
-        first_row_bytes,
-    })
 }
 
 fn insert_group_search_page(
@@ -727,6 +616,19 @@ fn require_progress_matches_checkpoint(
     checkpoint: CodeReferenceSearchRebuild,
 ) -> Result<(), StorageError> {
     let (stage_total, processed, cursor_shape_is_valid) = match progress.stage {
+        CodeReferenceSearchRebuildStage::Cleanup if progress.cleanup_cursor_rowid.is_some() => {
+            let (_, processed) = order::probe_cursor(progress)?;
+            (
+                progress.expected_reference_count,
+                processed,
+                progress.discovered_reference_count == 0
+                    && progress.discovered_group_count == 0
+                    && progress.build_total_count == 0
+                    && progress.built_count == 0
+                    && progress.discovery_cursor_reference_id.is_none()
+                    && progress.build_cursor_group_id.is_none(),
+            )
+        }
         CodeReferenceSearchRebuildStage::Cleanup => (
             progress.cleanup_total_count,
             progress.cleaned_count,
@@ -742,8 +644,7 @@ fn require_progress_matches_checkpoint(
             progress.expected_reference_count,
             progress.discovered_reference_count,
             progress.cleaned_count == progress.cleanup_total_count
-                && progress.cleanup_cursor_rowid.is_none()
-                && progress.cleanup_cursor_record_id.is_none()
+                && order::valid_discovery(progress)
                 && progress.build_total_count == 0
                 && progress.built_count == 0
                 && progress.build_cursor_group_id.is_none()

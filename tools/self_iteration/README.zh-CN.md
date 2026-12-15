@@ -287,9 +287,18 @@ tools/self_iteration/target/debug/relay-knowledge-self-iterate evaluate \
   --jobs 4 --repo-jobs 1 --query-jobs 2 --command-timeout-seconds 300
 ```
 
+如果 `source_io` 测试在 SQLite 写入时报告 `disk I/O error`，请同时检查临时卷的可用空间和当前用户的磁盘配额。需要改用独立的 `TMPDIR` 时，选择 Git 工作树之外的目录。工作树的忽略规则可能让临时源码对测试不可见。
+
 `full` 和 `exhaustive` 额外运行 `index_performance_wide_mixed_files`，生成 2048 个 Rust 目标文件和跨 shard bridge 查询。其 finalize 后 guardrail 会在 bridge path 上执行真实 `references` 查询 `rk_wide_target_2047`；fixture 为同一 grouped identity 提供两个 occurrence，focused storage test 则要求确定性完整展开。每个仓库索引完成后，harness 都会针对固定 ref 执行只读 `repo scope preview`；preview 的精确 `selected_file_count`、repository/alias、requested/resolved ref、tree hash 及 path/language filter 必须与索引返回的 task、summary、checkpoint、scope 和 fresh status 全部一致；冷 full index 同时强制 `task.state=succeeded`、`checkpoint.state=completed` 及精确 committed/status 计数。harness 还会把固定父 Git tree 的原始条目数记录为独立诊断证据，但不会把它当作 selected count 上界：父 tree 会把 gitlink 记成一个条目，而授权的索引范围可能展开子模块内容。该 Git 观测经过 evaluation 全局命令 limiter，且 timeout 上限为 120 秒；普通 filesystem source 会记录 `source_kind=filesystem` 且不提供 raw Git count，不会因此失败。显式声明的 `expected_file_count` 会保留，若与 preview 的精确 selected count 冲突则硬失败，不会被观测值覆盖。生成式性能仓库随后创建包含修改、新增和删除文件的第二个提交并执行 `repo update`；incremental completion 要求 succeeded task 与精确 summary/scope/status count 和 identity，同时保留 changed-path/blob-read/parse budget。合法的已完成 incremental response 可以不返回 `checkpoint`；fenced durable-clone path 返回 checkpoint 时，它必须 completed、属于精确 target scope，并证明完整 selected target count。Delta 成本不再从 scope-wide checkpoint counter 推断，而由 task-bound `incremental_summary` receipt 精确保存 base identity 与 changed-path/blob-read/parse metrics。checkpoint payload 只暴露 repository 与 scope identity，没有 commit/tree 字段，因此 commit/tree identity 会在 scope、task、summary 和 status 之间强制校验。报告记录 `*_cold_index_ms`、`*_cold_register_index_ms`、`*_incremental_index_ms` 和 query p50/p95/max。
 
 性能门禁还会重开增量克隆任务并接管过期租约。以相反顺序排列引用主键和文件名，检查每个已准入页的写入顺序，然后确认接管后的调用和引用分组只在解析后生成，且目标调用 ID、引用分组、全文检索文档和归属数量完全一致。乱序主键测试还会检查引用正文校验的查询计划与 SQLite 步数。混合文档页必须继续拒绝缺少精确归属的旧调用，即使这些调用最终由新作用域重新计算。
+
+历史复制和分组发现的回归用例也属于 `code_index_persistence_performance_suite`，随快速与性能评测运行。
+
+- `clone_keeps_file_locality_across_checkpoints` 让 520 个文件的 33,280 条引用按 ID 交错。逐页提交后，保留的 519 条路径各自只占一段连续行。
+- `clone_clusters_scrambled_dense_pages` 保持行号连续，在 520 条路径间交替写入引用并反转文件内字节顺序。写出的引用只允许在已准入页之间重新开始排序。
+- `clone_streams_owned_fts_intervals` 要求复合键续页用不到 10,000 步 SQLite 虚拟机指令读取最后 7 个归属，随后核对混合文档页中的全文匹配与精确归属。
+- `discovery_seeks_both_rowid_bounds` 检查准入和聚合计划都使用行号双边界。`discovery_merges_only_split_file_groups` 让最后一条引用降低首页某组的最小 ID。回滚并重放后，33,281 条引用只触发一次合并，得到 520 个规范全文文档与相同数量的归属。
 
 `code_index_persistence_performance_suite_fenced_pages_share_one_immutable_delta` 检查连续 128 个分页请求是否共享同一份只读快照与摘要，核对摘要与旧版逐字节序列化一致，并验证旧存储接口仍收到租约。接管测试还会在同一提交下替换一个文本块，要求拒绝续写且游标和已写行数不变。
 

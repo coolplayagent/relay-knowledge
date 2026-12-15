@@ -128,6 +128,7 @@ records that are intentionally listed below as Chinese-only until translated.
 - [Appendix A.14 Call Sites, Symbol Identity and Graph Retrieval (2026-12-14)](05-benchmarks/14-call-site-accuracy-and-graph-retrieval-2026-12-14.md)
 - [Appendix A.15 Code Index Build Times and Incremental Updates (2026-12-14)](05-benchmarks/15-code-index-build-performance-2026-12-14.md)
 - [Appendix A.16 Paired CLI Skill Evaluation on SWE-bench and DeepSWE](05-benchmarks/16-cli-skill-swebench-ab-evaluation.md)
+- [Appendix A.17 Historical Copy and Derived Index Rebuilds (2026-12-15)](05-benchmarks/17-incremental-index-reuse-2026-12-15.md)
 
 Chinese-only benchmark addenda pending English translation:
 [Appendix A.8](../zh/05-benchmarks/08-code-index-fact-versioning.md),

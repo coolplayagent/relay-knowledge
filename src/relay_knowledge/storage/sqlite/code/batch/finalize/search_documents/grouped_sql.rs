@@ -275,3 +275,48 @@ pub(super) const BUILD_INSERT_METADATA: &str = "INSERT INTO code_repository_sear
      SELECT source_scope, document_kind, record_id, path, rowid
      FROM code_repository_search
      WHERE rowid > ?1 AND rowid <= ?2 AND source_scope = ?3";
+
+// The scope proof guarantees local rowids but admission still checks every
+// position and charges the same payload, language and cursor as a key page.
+pub(super) const DISCOVERY_SCAN_ROWS: &str = "SELECT reference.rowid,
+         octet_length(reference.reference_id),
+         octet_length(reference.source_scope) + octet_length(reference.reference_id)
+         + octet_length(reference.name) + octet_length(reference.kind)
+         + octet_length(reference.path) + coalesce(octet_length(reference.target_hint), 0)
+         + coalesce(octet_length(file.language_id), 0) + 81
+     FROM code_repository_references reference NOT INDEXED
+     LEFT JOIN code_repository_files file
+       ON file.source_scope = reference.source_scope AND file.path = reference.path
+     WHERE reference.source_scope = ?1 AND reference.rowid BETWEEN ?2 AND ?3
+     ORDER BY reference.rowid";
+
+// Physical pages can lower a group's canonical minimum. Only merge with
+// an owner from an earlier admitted page of this exact equivalence class.
+// A collision with any other owner violates the NOT NULL count constraint.
+pub(super) const DISCOVERY_UPSERT_ROWS: &str =
+    "INSERT INTO code_repository_reference_search_groups (
+         source_scope, group_id, name, kind, path, target_hint, language_id, occurrence_count
+     )
+     SELECT ?1, grouped.group_id, grouped.name, grouped.kind, grouped.path,
+            grouped.hint, coalesce(file.language_id, ''), grouped.occurrences
+     FROM (
+         SELECT min(reference_id) AS group_id, name, kind, path,
+                coalesce(target_hint, '') AS hint, count(*) AS occurrences
+         FROM code_repository_references NOT INDEXED
+         WHERE source_scope = ?1 AND rowid BETWEEN ?2 AND ?3
+         GROUP BY path, name, kind, coalesce(target_hint, '')
+     ) grouped
+     LEFT JOIN code_repository_files file
+       ON file.source_scope = ?1 AND file.path = grouped.path
+     WHERE 1
+     ON CONFLICT (source_scope, name, kind, path, target_hint) DO UPDATE SET
+         group_id = min(group_id, excluded.group_id),
+         occurrence_count = CASE WHEN EXISTS (
+             SELECT 1 FROM code_repository_references earlier
+             WHERE earlier.source_scope = ?1
+               AND earlier.reference_id = code_repository_reference_search_groups.group_id
+               AND earlier.rowid >= ?4 AND earlier.rowid < ?2
+               AND earlier.name = excluded.name AND earlier.kind = excluded.kind
+               AND earlier.path = excluded.path AND coalesce(earlier.target_hint, '') = excluded.target_hint
+         ) THEN occurrence_count + excluded.occurrence_count END
+     RETURNING rowid > ?5";

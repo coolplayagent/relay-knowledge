@@ -18,6 +18,7 @@ mod query;
 mod repository_set_store;
 mod routes;
 pub(in crate::storage::sqlite) mod schema;
+mod scope_rows;
 mod search;
 mod semantic_modules;
 mod session_finalization;

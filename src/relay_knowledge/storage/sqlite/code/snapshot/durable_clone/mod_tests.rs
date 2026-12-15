@@ -112,7 +112,7 @@ fn proof_database(
     connection
 }
 
-fn sample_progress(
+pub(super) fn sample_progress(
     source_scope: &str,
     repository_id: &str,
     budget: CodeIndexResourceBudget,

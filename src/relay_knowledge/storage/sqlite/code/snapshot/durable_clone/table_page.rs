@@ -1,4 +1,4 @@
-//! Bounded primary-key pages for durable incremental base facts.
+//! Bounded primary-key or proven consecutive pages for durable incremental base facts.
 
 use rusqlite::{Transaction, params_from_iter, types::Value};
 
@@ -7,7 +7,9 @@ use crate::storage::StorageError;
 use super::{
     CloneIdentity, clone_capacity_error,
     page_budget::{MeasuredRow, PageBudget},
-    progress, require_page_budget, table_at,
+    progress, require_page_budget,
+    row_order::{Input, Window},
+    table_at,
 };
 use crate::storage::sqlite::code::snapshot::{
     admission::{ROW_STORAGE_OVERHEAD_BYTES, validated_identifier_length_sql},
@@ -24,6 +26,7 @@ struct CandidatePage {
     affected_count: usize,
     reference_occurrences: usize,
     last: Option<Candidate>,
+    last_rowid: Option<i64>,
     bytes: usize,
     has_more: bool,
 }
@@ -31,6 +34,7 @@ struct CandidatePage {
 pub(super) fn advance(
     transaction: &Transaction<'_>,
     current: &progress::CloneProgress,
+    input: Input,
     identity: &CloneIdentity,
     now_ms: u64,
 ) -> Result<(), StorageError> {
@@ -40,28 +44,27 @@ pub(super) fn advance(
             current.table_ordinal
         ))
     })?;
-    let budget = PageBudget::new(current, identity, 2, 3)?;
-    let page = load_page(transaction, table, current, budget)?;
-    // Call IDs contain the scope. Group keys depend on the resolved hints.
-    // Both projections are rebuilt after the delta, but all source pages
-    // still consume admission, manifest proof and checkpoint work. Finish
-    // any group prefix already copied by an older attempt so its owners
-    // can be removed by the existing metadata-keyed cleanup.
-    let defer_projection = table.table == "code_repository_calls"
-        || (table.table == "code_repository_reference_search_groups"
-            && current.copied_table_rows == 0);
-    let copied = if defer_projection || page.row_count == 0 {
+    let window = input.window;
+    let mut next = input.progress;
+    let budget = PageBudget::new(&next, identity, 2, 3)?;
+    let page = load_page(transaction, table, &next, budget, window)?;
+    if let Some(window) = window {
+        window.finish(
+            transaction,
+            &mut next,
+            page.row_count,
+            page.last_rowid,
+            page.has_more,
+        )?;
+    }
+    let copied = if defer_projection(table, current) || page.row_count == 0 {
         0
     } else {
         let expected = page
             .row_count
             .checked_sub(page.affected_count)
             .ok_or_else(|| clone_capacity_error(&current.source_scope))?;
-        let last = page
-            .last
-            .as_ref()
-            .ok_or_else(|| clone_capacity_error(&current.source_scope))?;
-        let copied = copy_prefix(transaction, table, current, last)?;
+        let copied = copy_prefix(transaction, table, &next, &page, window)?;
         if copied != expected {
             return Err(StorageError::Invariant(format!(
                 "incremental clone table '{}' copied {copied} rows from a prefix owning {expected}",
@@ -71,7 +74,6 @@ pub(super) fn advance(
         copied
     };
 
-    let mut next = current.clone();
     next.completed_page_ordinal =
         checked_add(next.completed_page_ordinal, 1, &current.source_scope)?;
     next.copied_table_rows = checked_add(next.copied_table_rows, copied, &current.source_scope)?;
@@ -113,16 +115,16 @@ pub(super) fn advance(
         }
         _ => {}
     }
-    if page.has_more {
+    if !page.has_more {
+        require_completed_table_proof(&next, table.table)?;
+        freeze_table_counter(&mut next, table.table)?;
+        next.finish_source()?;
+    } else if window.is_none() {
         let last = page
             .last
             .ok_or_else(|| clone_capacity_error(&current.source_scope))?;
         next.cursor_key = Some(last.key);
         next.cursor_tiebreaker = last.tiebreaker;
-    } else {
-        require_completed_table_proof(&next, table.table)?;
-        freeze_table_counter(&mut next, table.table)?;
-        next.finish_source()?;
     }
     require_page_budget(&next, identity, page.row_count, page.bytes, 2, 3)?;
     progress::compare_and_store(transaction, current, &next, now_ms)
@@ -133,8 +135,11 @@ fn load_page(
     table: &CodeScopeTable,
     current: &progress::CloneProgress,
     budget: PageBudget<'_>,
+    window: Option<Window>,
 ) -> Result<CandidatePage, StorageError> {
-    require_cursor_exists(transaction, table, current)?;
+    if window.is_none() {
+        require_cursor_exists(transaction, table, current)?;
+    }
     let length_sql = table
         .columns
         .split(',')
@@ -144,7 +149,7 @@ fn load_page(
         .join(" + ");
     let limit = i64::try_from(budget.row_limit.saturating_add(1))
         .map_err(|_| clone_capacity_error(&current.source_scope))?;
-    let (sql, values) = candidate_query(table, current, &length_sql, limit)?;
+    let (sql, values) = candidate_query(table, current, &length_sql, limit, window)?;
     let mut statement = transaction.prepare(&sql)?;
     let mut query = statement.query(params_from_iter(values))?;
     let allowed = budget.select(
@@ -163,6 +168,9 @@ fn load_page(
             })
         },
         |rowid| {
+            if let Some(window) = window {
+                return window.cursor_bytes(transaction, current, rowid);
+            }
             let cursor = load_cursor(transaction, table, current, rowid)?;
             Ok(cursor
                 .key
@@ -174,6 +182,7 @@ fn load_page(
     drop(statement);
     let last = allowed
         .last_rowid
+        .filter(|_| window.is_none())
         .map(|rowid| load_cursor(transaction, table, current, rowid))
         .transpose()?;
     Ok(CandidatePage {
@@ -181,6 +190,7 @@ fn load_page(
         affected_count: allowed.excluded_count,
         reference_occurrences: allowed.references,
         last,
+        last_rowid: allowed.last_rowid,
         bytes: allowed.bytes,
         has_more: allowed.has_more,
     })
@@ -281,18 +291,35 @@ fn require_cursor_exists(
     )))
 }
 
+// Call IDs contain the scope. Group keys depend on the resolved hints.
+// Both projections are rebuilt after the delta. Finish any group prefix
+// copied by an older attempt so the metadata-keyed cleanup can remove it.
+fn defer_projection(table: &CodeScopeTable, current: &progress::CloneProgress) -> bool {
+    table.table == "code_repository_calls"
+        || (table.table == "code_repository_reference_search_groups"
+            && current.copied_table_rows == 0)
+}
+
 fn candidate_query(
     table: &CodeScopeTable,
     current: &progress::CloneProgress,
     length_sql: &str,
     limit: i64,
+    window: Option<Window>,
 ) -> Result<(String, Vec<Value>), StorageError> {
     let mut values = vec![
         Value::Text(current.base_scope.clone()),
         Value::Text(current.source_scope.clone()),
     ];
-    let (after, order) = match table.cursor {
-        CodeScopeCursor::Key(key) => {
+    let (after, order) = match (window, table.cursor) {
+        (Some(window), _) => {
+            values.extend([window.first.into(), window.end(limit).into()]);
+            (
+                "AND source.rowid BETWEEN ?3 AND ?4".to_owned(),
+                "source.rowid".to_owned(),
+            )
+        }
+        (None, CodeScopeCursor::Key(key)) => {
             let after = if let Some(cursor) = current.cursor_key.as_ref() {
                 values.push(Value::Text(cursor.clone()));
                 format!("AND source.\"{key}\" > ?3")
@@ -301,7 +328,7 @@ fn candidate_query(
             };
             (after, format!("source.\"{key}\""))
         }
-        CodeScopeCursor::Pair(key, tiebreaker) => {
+        (None, CodeScopeCursor::Pair(key, tiebreaker)) => {
             let after = match (
                 current.cursor_key.as_ref(),
                 current.cursor_tiebreaker.as_ref(),
@@ -320,7 +347,7 @@ fn candidate_query(
             };
             (after, format!("source.\"{key}\", source.\"{tiebreaker}\""))
         }
-        CodeScopeCursor::Singleton => {
+        (None, CodeScopeCursor::Singleton) => {
             return Err(StorageError::Invariant(format!(
                 "incremental clone table '{}' cannot use a singleton cursor",
                 table.table
@@ -329,22 +356,28 @@ fn candidate_query(
     };
     values.push(Value::Integer(limit));
     let limit_parameter = values.len();
+    let index = if window.is_some() { "NOT INDEXED" } else { "" };
+    let excluded = if defer_projection(table, current) {
+        "0".to_owned()
+    } else {
+        format!(
+            "({}) OR EXISTS (
+                 SELECT 1 FROM code_repository_incremental_clone_affected_paths affected
+                 WHERE affected.source_scope = ?2 AND affected.path = source.path
+             )",
+            table.local_io_exclusion_predicate()
+        )
+    };
     Ok((
         format!(
             "SELECT source.rowid, ({length_sql}),
-                    ({local_io}) OR EXISTS (
-                        SELECT 1
-                        FROM code_repository_incremental_clone_affected_paths affected
-                        WHERE affected.source_scope = ?2
-                          AND affected.path = source.path
-                    ),
+                    {excluded},
                     {reference_occurrences}
-             FROM {table_name} source
+             FROM {table_name} source {index}
              WHERE source.source_scope = ?1 {after}
              ORDER BY {order}
              LIMIT ?{limit_parameter}",
             table_name = table.table,
-            local_io = table.local_io_exclusion_predicate(),
             reference_occurrences = if table.table == "code_repository_reference_search_groups" {
                 "source.occurrence_count"
             } else {
@@ -359,15 +392,23 @@ fn copy_prefix(
     transaction: &Transaction<'_>,
     table: &CodeScopeTable,
     current: &progress::CloneProgress,
-    last: &Candidate,
+    page: &CandidatePage,
+    window: Option<Window>,
 ) -> Result<usize, StorageError> {
     let selected_columns = table.columns.replacen("source_scope", "?2", 1);
     let mut values = vec![
         Value::Text(current.base_scope.clone()),
         Value::Text(current.source_scope.clone()),
     ];
-    let range = match table.cursor {
-        CodeScopeCursor::Key(key) => {
+    let range = match (window, page.last.as_ref(), table.cursor) {
+        (Some(window), _, _) => {
+            let last = page
+                .last_rowid
+                .ok_or_else(|| clone_capacity_error(&current.source_scope))?;
+            values.extend([window.first.into(), last.into()]);
+            "AND source.rowid BETWEEN ?3 AND ?4".to_owned()
+        }
+        (None, Some(last), CodeScopeCursor::Key(key)) => {
             values.push(Value::Text(last.key.clone()));
             let lower = if let Some(cursor) = current.cursor_key.as_ref() {
                 values.push(Value::Text(cursor.clone()));
@@ -377,7 +418,7 @@ fn copy_prefix(
             };
             format!("AND source.\"{key}\" <= ?3 {lower}")
         }
-        CodeScopeCursor::Pair(key, tiebreaker) => {
+        (None, Some(last), CodeScopeCursor::Pair(key, tiebreaker)) => {
             let last_tiebreaker = last.tiebreaker.as_ref().ok_or_else(|| {
                 StorageError::Invariant("incremental clone pair endpoint is incomplete".to_owned())
             })?;
@@ -401,11 +442,12 @@ fn copy_prefix(
             };
             format!("AND (source.\"{key}\", source.\"{tiebreaker}\") <= (?3, ?4) {lower}")
         }
-        CodeScopeCursor::Singleton => unreachable!("singleton tables are excluded from clone plan"),
+        _ => return Err(clone_capacity_error(&current.source_scope)),
     };
-    // Keep the durable keyset in primary-key order. Within this already
-    // admitted prefix, place references for the same file together so
-    // caller resolution can reuse its bounded file window.
+    // Rowid density proves ownership, not clustering. An imported scope
+    // can have reference IDs interleaved across thousands of files. Keep
+    // the cursor in source order and sort only this admitted prefix.
+    let index = if window.is_some() { "NOT INDEXED" } else { "" };
     let order = if table.table == "code_repository_references" {
         "ORDER BY source.path, source.byte_start, source.reference_id"
     } else {
@@ -416,7 +458,7 @@ fn copy_prefix(
             &format!(
                 "INSERT INTO {table_name} ({columns})
                  SELECT {selected_columns}
-                 FROM {table_name} source
+                 FROM {table_name} source {index}
                  WHERE source.source_scope = ?1 {range}
                    AND NOT ({local_io})
                    AND NOT EXISTS (

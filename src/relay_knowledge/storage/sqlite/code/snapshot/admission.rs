@@ -431,12 +431,12 @@ fn measure_owned_search_documents(
     let row_limit = bounded_row_limit(measure, row_multiplier)?;
     let mut statement = transaction.prepare(
         "SELECT search_row.rowid,
-                coalesce(length(CAST(metadata.source_scope AS BLOB)), 0),
-                coalesce(length(CAST(metadata.document_kind AS BLOB)), 0),
-                coalesce(length(CAST(metadata.record_id AS BLOB)), 0),
-                coalesce(length(CAST(metadata.path AS BLOB)), 0),
-                coalesce(length(CAST(search_row.language_id AS BLOB)), 0),
-                coalesce(length(CAST(search_row.content AS BLOB)), 0)
+                coalesce(octet_length(metadata.source_scope), 0),
+                coalesce(octet_length(metadata.document_kind), 0),
+                coalesce(octet_length(metadata.record_id), 0),
+                coalesce(octet_length(metadata.path), 0),
+                coalesce(octet_length(search_row.language_id), 0),
+                coalesce(octet_length(search_row.content), 0)
          FROM code_repository_search_metadata metadata
          LEFT JOIN code_repository_search search_row
            ON search_row.rowid = metadata.search_rowid
@@ -523,7 +523,9 @@ pub(super) fn validated_identifier_length_sql(column: &str) -> Result<String, St
             "direct snapshot admission received an invalid schema column '{column}'"
         )));
     }
-    Ok(format!("coalesce(length(CAST(\"{column}\" AS BLOB)), 0)"))
+    // Use the stored byte length for TEXT and BLOB columns. In particular,
+    // a page can reject a large chunk without copying its overflow payload.
+    Ok(format!("coalesce(octet_length(\"{column}\"), 0)"))
 }
 
 fn capacity_error(source_scope: &str) -> StorageError {

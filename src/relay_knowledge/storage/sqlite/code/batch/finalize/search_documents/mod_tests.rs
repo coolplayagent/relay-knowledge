@@ -642,7 +642,7 @@ fn count_reference_rows(connection: &Connection, table: &str) -> usize {
         .expect("reference rows should count")
 }
 
-fn initialize_reference_search_progress(
+pub(super) fn initialize_reference_search_progress(
     transaction: &rusqlite::Transaction<'_>,
     source_scope: &str,
     resource_budget: CodeIndexResourceBudget,

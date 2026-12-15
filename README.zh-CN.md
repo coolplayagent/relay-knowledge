@@ -176,6 +176,9 @@ relay-knowledge repo context repository --query retry_policy \
 `reference_groups` 和 `calls_and_search` 分别记录引用分组和调用边及其全文索引的耗时。
 直接复用已有提交、排队或只恢复已发布结果时可以没有计时。详见[构建耗时与增量对照](docs/zh/05-benchmarks/15-code-index-build-performance-2026-12-14.md)。
 
+[历史复用对照](docs/zh/05-benchmarks/17-incremental-index-reuse-2026-12-15.md)还记录了 `incremental_apply`，涵盖历史校验、复制和变更写入。
+连续区间分页复用现有进度列，降级前请先完成使用新游标的任务，详见[升级与回滚指南](docs/zh/03-architecture-specs/19-installation-release-and-upgrade.md)。
+
 查询 Rust 固有方法可用 `repo query repository --kind definition --query 'lang:rust Cache::new' --ref "$commit" --format json`。
 核对方法所在文件和 `type_owner` 的解析状态，再独立检查调用边。方法所属类型已确认，也不能据此推断具体调用者。详见 [Rust 成员核对方法](skills/relay-knowledge-cli/references/evidence-workflows.md#distinguish-definitions-with-the-same-name)。
 

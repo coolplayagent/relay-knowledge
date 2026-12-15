@@ -8,6 +8,8 @@ use super::{
     CloneIdentity, clone_capacity_error,
     page_budget::{MeasuredRow, PageBudget},
     progress, require_page_budget,
+    row_order::{Input, Window},
+    search_bulk::{self, AdmittedRange, Range},
 };
 use crate::storage::sqlite::code::snapshot::admission::ROW_STORAGE_OVERHEAD_BYTES;
 
@@ -25,6 +27,7 @@ struct SearchPage {
     excluded_count: usize,
     reference_owner_count: usize,
     last: Option<SearchCursor>,
+    last_rowid: Option<i64>,
     bytes: usize,
     has_more: bool,
 }
@@ -32,30 +35,41 @@ struct SearchPage {
 pub(super) fn advance(
     transaction: &Transaction<'_>,
     current: &progress::CloneProgress,
+    input: Input,
     identity: &CloneIdentity,
     now_ms: u64,
 ) -> Result<(), StorageError> {
-    let budget = PageBudget::new(current, identity, 4, 5)?;
-    let page = load_page(transaction, current, budget)?;
+    let window = input.window;
+    let mut next = input.progress;
+    let budget = PageBudget::new(&next, identity, 4, 5)?;
+    let page = load_page(transaction, &next, budget, window)?;
+    if let Some(window) = window {
+        window.finish(
+            transaction,
+            &mut next,
+            page.row_count,
+            page.last_rowid,
+            page.has_more,
+        )?;
+    }
     let copied = if page.row_count == 0 {
         0
     } else {
-        let last = page
-            .last
-            .as_ref()
-            .ok_or_else(|| clone_capacity_error(&current.source_scope))?;
-        super::search_bulk::copy(
+        let end = match (window, page.last.as_ref(), page.last_rowid) {
+            (Some(range), _, Some(last)) => Range::Rows(range.first, last),
+            (None, Some(last), _) => Range::Keys(&last.document_kind, &last.record_id),
+            _ => return Err(clone_capacity_error(&current.source_scope)),
+        };
+        search_bulk::copy(
             transaction,
-            current,
-            super::search_bulk::AdmittedRange {
-                last_kind: &last.document_kind,
-                last_record_id: &last.record_id,
+            &next,
+            AdmittedRange {
+                end,
                 row_count: page.row_count,
                 excluded_count: page.excluded_count,
             },
         )?
     };
-    let mut next = current.clone();
     next.completed_page_ordinal =
         checked_add(next.completed_page_ordinal, 1, &current.source_scope)?;
     next.scanned_table_rows = checked_add(
@@ -84,15 +98,15 @@ pub(super) fn advance(
         page.reference_owner_count,
         &current.source_scope,
     )?;
-    if page.has_more {
+    if !page.has_more {
+        require_reference_owner_proof(&next)?;
+        next.finish_source()?;
+    } else if window.is_none() {
         let last = page
             .last
             .ok_or_else(|| clone_capacity_error(&current.source_scope))?;
         next.cursor_key = Some(last.document_kind);
         next.cursor_tiebreaker = Some(last.record_id);
-    } else {
-        require_reference_owner_proof(&next)?;
-        next.finish_source()?;
     }
     require_page_budget(&next, identity, page.row_count, page.bytes, 4, 5)?;
     progress::compare_and_store(transaction, current, &next, now_ms)
@@ -102,29 +116,44 @@ fn load_page(
     transaction: &Transaction<'_>,
     current: &progress::CloneProgress,
     budget: PageBudget<'_>,
+    window: Option<Window>,
 ) -> Result<SearchPage, StorageError> {
-    require_cursor_exists(transaction, current)?;
+    if window.is_none() {
+        require_cursor_exists(transaction, current)?;
+    }
     let limit = i64::try_from(budget.row_limit.saturating_add(1))
         .map_err(|_| clone_capacity_error(&current.source_scope))?;
-    let mut statement = if current.cursor_key.is_some() {
-        transaction.prepare(SEARCH_PAGE_AFTER_SQL)?
-    } else {
-        transaction.prepare(SEARCH_PAGE_FIRST_SQL)?
-    };
+    let mut statement = transaction.prepare_cached(&admission_sql(
+        window.is_some(),
+        current.cursor_key.is_some(),
+    ))?;
     let mut rows = match (
+        window,
         current.cursor_key.as_ref(),
         current.cursor_tiebreaker.as_ref(),
     ) {
-        (Some(kind), Some(record_id)) => statement.query(params![
+        (Some(rows), _, _) => statement.query(params![
             current.base_scope,
             current.source_scope,
+            current.cloned_reference_group_count,
+            limit,
+            rows.first,
+            rows.end(limit)
+        ])?,
+        (None, Some(kind), Some(record_id)) => statement.query(params![
+            current.base_scope,
+            current.source_scope,
+            current.cloned_reference_group_count,
+            limit,
             kind,
             record_id,
+        ])?,
+        (None, None, None) => statement.query(params![
+            current.base_scope,
+            current.source_scope,
+            current.cloned_reference_group_count,
             limit,
         ])?,
-        (None, None) => {
-            statement.query(params![current.base_scope, current.source_scope, limit,])?
-        }
         _ => {
             return Err(StorageError::Invariant(
                 "incremental clone search cursor is incomplete".to_owned(),
@@ -145,18 +174,17 @@ fn load_page(
                 .checked_add(current.source_scope.len().saturating_mul(2))
                 .and_then(|value| value.checked_add(ROW_STORAGE_OVERHEAD_BYTES.saturating_mul(2)))
                 .ok_or_else(|| clone_capacity_error(&current.source_scope))?;
-            let is_reference = row.get::<_, bool>(4)?;
-            // Preserve temporary owners staged by older attempts through cleanup.
-            let excluded = row.get::<_, bool>(3)?
-                || (is_reference && current.cloned_reference_group_count == 0);
             Ok(MeasuredRow {
                 rowid: row.get(0)?,
                 bytes,
-                excluded,
-                references: usize::from(is_reference),
+                excluded: row.get(3)?,
+                references: usize::from(row.get::<_, bool>(4)?),
             })
         },
         |rowid| {
+            if let Some(rows) = window {
+                return rows.cursor_bytes(transaction, current, rowid);
+            }
             let cursor = load_cursor(transaction, current, rowid)?;
             Ok(cursor
                 .document_kind
@@ -169,11 +197,11 @@ fn load_page(
     // Every exact owner was checked in this transaction during admission.
     // Only references also need a post-admission canonical content check.
     if let Some((first, last)) = allowed.reference_bounds {
-        let exact = transaction.query_row(
-            CANONICAL_REFERENCE_COUNT_SQL,
-            params![current.base_scope, first, last],
-            |row| row.get::<_, usize>(0),
-        )?;
+        let exact = transaction
+            .prepare_cached(&canonical_reference_sql(window.is_some()))?
+            .query_row(params![current.base_scope, first, last], |row| {
+                row.get::<_, usize>(0)
+            })?;
         if exact != allowed.references {
             return Err(StorageError::Invariant(format!(
                 "code search scope '{}' has a noncanonical owner in its admitted key range",
@@ -183,6 +211,7 @@ fn load_page(
     }
     let last = allowed
         .last_rowid
+        .filter(|_| window.is_none())
         .map(|rowid| load_cursor(transaction, current, rowid))
         .transpose()?;
     Ok(SearchPage {
@@ -190,6 +219,7 @@ fn load_page(
         excluded_count: allowed.excluded_count,
         reference_owner_count: allowed.references,
         last,
+        last_rowid: allowed.last_rowid,
         bytes: allowed.bytes,
         has_more: allowed.has_more,
     })
@@ -278,25 +308,80 @@ fn require_reference_owner_proof(progress: &progress::CloneProgress) -> Result<(
     )))
 }
 
-// Rowids identify the endpoints, not the order. Resolve their logical keys
-// so the unique (scope, kind, record_id) index bounds even a mixed page.
-const CANONICAL_REFERENCE_COUNT_SQL: &str = "SELECT count(*)
-     FROM code_repository_search_metadata metadata
-     JOIN code_repository_search search
-       ON search.rowid = metadata.search_rowid
-      AND search.source_scope = metadata.source_scope
-      AND search.document_kind = metadata.document_kind
-      AND search.record_id = metadata.record_id
-      AND search.path = metadata.path
-     WHERE metadata.source_scope = ?1
-       AND metadata.document_kind = 'reference'
-       AND metadata.record_id BETWEEN (
+// With dense metadata, stream the proven FTS interval and seek its
+// owner by rowid. A missing row leaves a gap that Window::finish rejects.
+// In key order the LEFT JOIN must expose missing owners to admission.
+const ROW_SOURCE: &str = "code_repository_search search
+     CROSS JOIN code_repository_search_metadata metadata NOT INDEXED ON metadata.rowid = search.rowid";
+const KEY_SOURCE: &str = "code_repository_search_metadata metadata
+     LEFT JOIN code_repository_search search ON search.rowid = metadata.search_rowid";
+const EXACT_OWNER: &str = "search.rowid = metadata.search_rowid
+     AND search.source_scope = metadata.source_scope
+     AND search.document_kind = metadata.document_kind
+     AND search.record_id = metadata.record_id AND search.path = metadata.path";
+
+// The deferred documents still consume scan and byte budgets. Preserve
+// temporary reference owners staged by older attempts through cleanup.
+fn admission_sql(dense: bool, after: bool) -> String {
+    let (from, predicate, order) = if dense {
+        (
+            ROW_SOURCE,
+            "AND search.rowid BETWEEN ?5 AND ?6",
+            "search.rowid",
+        )
+    } else {
+        let lower = if after {
+            "AND (metadata.document_kind, metadata.record_id) > (?5, ?6)"
+        } else {
+            ""
+        };
+        (
+            KEY_SOURCE,
+            lower,
+            "metadata.document_kind, metadata.record_id",
+        )
+    };
+    format!(
+        "SELECT metadata.rowid,
+            CASE WHEN {EXACT_OWNER} THEN search.rowid END,
+            octet_length(metadata.source_scope) + octet_length(metadata.document_kind)
+            + octet_length(metadata.record_id) + octet_length(metadata.path)
+            + coalesce(octet_length(search.language_id), 0)
+            + coalesce(octet_length(search.content), 0),
+            CASE WHEN metadata.document_kind IN ('call', 'import')
+                 OR (metadata.document_kind = 'reference' AND ?3 = 0) THEN 1
+                 ELSE EXISTS (
+                    SELECT 1 FROM code_repository_incremental_clone_affected_paths affected
+                    WHERE affected.source_scope = ?2 AND affected.path = metadata.path
+                 ) END,
+            metadata.document_kind = 'reference'
+     FROM {from}
+     WHERE metadata.source_scope = ?1 {predicate}
+     ORDER BY {order} LIMIT ?4"
+    )
+}
+
+fn canonical_reference_sql(dense: bool) -> String {
+    // For a logical page, resolve the two endpoint rowids back to record
+    // IDs. Their storage order can be the reverse of their key order.
+    let (from, range) = if dense {
+        (ROW_SOURCE, "search.rowid BETWEEN ?2 AND ?3")
+    } else {
+        (
+            KEY_SOURCE,
+            "metadata.record_id BETWEEN (
            SELECT record_id FROM code_repository_search_metadata
            WHERE rowid = ?2 AND source_scope = ?1 AND document_kind = 'reference'
        ) AND (
            SELECT record_id FROM code_repository_search_metadata
            WHERE rowid = ?3 AND source_scope = ?1 AND document_kind = 'reference'
-       )
+       )",
+        )
+    };
+    format!(
+        "SELECT count(*) FROM {from}
+     WHERE metadata.source_scope = ?1 AND metadata.document_kind = 'reference'
+       AND {range} AND {EXACT_OWNER}
        AND EXISTS (
            SELECT 1 FROM code_repository_reference_search_groups reference_group
            WHERE reference_group.source_scope = metadata.source_scope
@@ -309,56 +394,6 @@ const CANONICAL_REFERENCE_COUNT_SQL: &str = "SELECT count(*)
                  || CASE WHEN trim(reference_group.target_hint) = '' THEN ''
                          ELSE ' ' || reference_group.target_hint END
                  || ' ' || reference_group.path
-       )";
-
-// Count each excluded owner once. Every owner still participates in
-// scope, byte and cursor checks. Call and import documents
-// depend on the new scope's post-resolution edges.
-const SEARCH_PAGE_FIRST_SQL: &str = "SELECT metadata.rowid, search.rowid,
-            coalesce(length(CAST(metadata.source_scope AS BLOB)), 0)
-            + coalesce(length(CAST(metadata.document_kind AS BLOB)), 0)
-            + coalesce(length(CAST(metadata.record_id AS BLOB)), 0)
-            + coalesce(length(CAST(metadata.path AS BLOB)), 0)
-            + coalesce(length(CAST(search.language_id AS BLOB)), 0)
-            + coalesce(length(CAST(search.content AS BLOB)), 0),
-            metadata.document_kind IN ('call', 'import') OR EXISTS (
-                SELECT 1
-                FROM code_repository_incremental_clone_affected_paths affected
-                WHERE affected.source_scope = ?2 AND affected.path = metadata.path
-            ),
-            metadata.document_kind = 'reference'
-     FROM code_repository_search_metadata metadata
-     LEFT JOIN code_repository_search search
-       ON search.rowid = metadata.search_rowid
-      AND search.source_scope = metadata.source_scope
-      AND search.document_kind = metadata.document_kind
-      AND search.record_id = metadata.record_id
-      AND search.path = metadata.path
-     WHERE metadata.source_scope = ?1
-     ORDER BY metadata.document_kind, metadata.record_id
-     LIMIT ?3";
-
-const SEARCH_PAGE_AFTER_SQL: &str = "SELECT metadata.rowid, search.rowid,
-            coalesce(length(CAST(metadata.source_scope AS BLOB)), 0)
-            + coalesce(length(CAST(metadata.document_kind AS BLOB)), 0)
-            + coalesce(length(CAST(metadata.record_id AS BLOB)), 0)
-            + coalesce(length(CAST(metadata.path AS BLOB)), 0)
-            + coalesce(length(CAST(search.language_id AS BLOB)), 0)
-            + coalesce(length(CAST(search.content AS BLOB)), 0),
-            metadata.document_kind IN ('call', 'import') OR EXISTS (
-                SELECT 1
-                FROM code_repository_incremental_clone_affected_paths affected
-                WHERE affected.source_scope = ?2 AND affected.path = metadata.path
-            ),
-            metadata.document_kind = 'reference'
-     FROM code_repository_search_metadata metadata
-     LEFT JOIN code_repository_search search
-       ON search.rowid = metadata.search_rowid
-      AND search.source_scope = metadata.source_scope
-      AND search.document_kind = metadata.document_kind
-      AND search.record_id = metadata.record_id
-      AND search.path = metadata.path
-     WHERE metadata.source_scope = ?1
-       AND (metadata.document_kind, metadata.record_id) > (?3, ?4)
-     ORDER BY metadata.document_kind, metadata.record_id
-     LIMIT ?5";
+       )"
+    )
+}
