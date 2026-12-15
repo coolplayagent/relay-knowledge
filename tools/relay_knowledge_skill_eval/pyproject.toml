@@ -5,7 +5,7 @@ description = "Paired Pi/SWE-bench evaluation harness for the relay-knowledge CL
 requires-python = ">=3.12"
 dependencies = [
   "datacurve-pier",
-  "datasets==4.8.5",
+  "datasets==5.0.1",
   "docker==7.1.0",
   "pydantic==2.13.4",
   "swebench==4.1.0",
