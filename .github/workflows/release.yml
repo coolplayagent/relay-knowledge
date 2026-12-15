@@ -10,7 +10,7 @@ on:
       dry_run_tag:
         description: Tag-like version to validate without creating a release.
         required: true
-        default: v1.1.22
+        default: v1.1.23
 
 permissions:
   contents: read
@@ -163,7 +163,7 @@ jobs:
             os: macos-15-intel
             archive: tar.gz
           - target: aarch64-apple-darwin
-            os: macos-14
+            os: macos-15
             archive: tar.gz
           - target: x86_64-pc-windows-msvc
             os: windows-latest
@@ -499,59 +499,55 @@ jobs:
         run: |
           set -euo pipefail
           cat > release-notes.md <<'NOTES'
-          ## Version 1.1.22
+          ## Version 1.1.23
 
-          This patch fixes Windows proxy compatibility and bounds health diagnostics:
-
-          - HTTP(S) proxies accept host:port and bracketed IPv6 authorities. Invalid
-            proxies fall back to direct connections with credential-free warnings;
-            local status, health and setup doctor remain available.
-          - RELAY_KNOWLEDGE_HEALTH_STORAGE_BUDGET_MS configures a 1-30000 ms budget
-            (default 500 ms), capped below the shortest issued HTTP deadline. The
-            budget includes storage reads, profile loading and response assembly.
-          - Health SQLite reads use nonblocking admission and cancellation. Profile
-            reads share one worker without a queue; timed-out callers cannot spawn
-            more reads, and pending probes return explicit cached/uninspected state.
-          - CLI and Web diagnostics expose observed WAL/maintenance advice and the
-            oldest partition maintenance time. Timeout alone is not a WAL diagnosis;
-            health probes never perform checkpoints or delete WAL files.
+          - Inspect `summary.progress.phase_timings_ms` to see where an index
+            build spent time. Historical reuse can save CPU while a full build
+            can finish sooner. An already published commit may have no timings.
+          - Use `repo status --expect-commit` and `--require-path` to check a
+            snapshot before querying. The CLI skill includes a guide to bounded
+            context, source excerpts, call evidence and linked Markdown.
+          - More precise call sites and source ranges improve code navigation.
+            Bounded Git reads, batched search writes and checkpoint-aware
+            cloning reduce rebuild work while preserving diagnostics.
 
           ## Upgrade
 
-          Stop managed services and drain or cancel active work before replacing
-          binaries; back up runtime databases, shards, private feedback journals and
-          repository-owned maps and research artifacts. No schema migration or runtime
-          directory is added. Preserve tasks, leases, checkpoints and retry deadlines.
-          Configure the managed service environment and restart to change its health
-          budget or raise the HTTP deadline ceiling. A 5000 ms health budget is a
-          starting point for slow stores, subject to the effective HTTP deadline.
-          Check runtime.http_proxy_warning separately from storage_busy/storage_cold.
-          Deployments requiring a proxy must correct any direct-fallback warning.
-          Use complete HTTP(S) proxy URLs before rolling back to 1.1.21; the older
-          binary does not provide this health budget and may reproduce the failures.
-          Repository Map v4 still requires a 1.1.17 or newer reader.
+          Stop writers, drain or cancel active work and take a consistent backup
+          of the runtime database and shards. Preserve tasks, leases, checkpoints,
+          journals and repository-owned materials. Upgrade the service first.
+          Opening an older store adds the nullable `code_repository_files.okf_projection_v1`
+          column. Existing rows remain NULL until indexing populates them.
 
-          Full notes: https://coolplayagent.github.io/relay-knowledge/en/releases/1.1.22.html
-          中文: https://coolplayagent.github.io/relay-knowledge/zh/releases/1.1.22.html
+          Check `repo status <alias> --expect-commit <sha> --format json`.
+          For `invalid_scope`, run `repo index <alias> --ref <sha>` once within
+          the authorized scope to rebuild with `call-sites-v6`. Wait for completion
+          and check `readiness.ready` and `readiness.reasons` again. Rust users
+          constructing public structs with literals should review the new fields.
+          For an exact rollback, stop writers and restore the prior binary with
+          its matching backup.
+
+          [Release notes](https://coolplayagent.github.io/relay-knowledge/en/releases/1.1.23.html) · [中文发布说明](https://coolplayagent.github.io/relay-knowledge/zh/releases/1.1.23.html)
+          [Index benchmarks](https://github.com/coolplayagent/relay-knowledge/blob/v1.1.23/docs/en/05-benchmarks/15-code-index-build-performance-2026-12-14.md)
 
           ## Install
 
           Download the archive for your platform from this release, verify it with `checksums.txt`, and place the `relay-knowledge` binary on your PATH.
 
-          Rust users can install from crates.io after the crate is published:
+          Install the matching version from crates.io with Cargo.
 
           ```bash
-          cargo install relay-knowledge
+          cargo install relay-knowledge --version 1.1.23 --locked
           ```
 
           ## CLI Skill
 
           This release includes `relay-knowledge-cli-skill-${{ needs.verify.outputs.tag }}.tar.gz`, a ClawHub-compatible skill that teaches LLM agents to use the `relay-knowledge` CLI for local graph and code-repository workflows. The skill package includes root-level `README.md` guidance plus Linux x64 and Windows x64 binaries under `assets/`; agents prefer the matching bundled asset for the current operating system, CPU, and active command runner when `version --format json` succeeds, and use PATH only as a fallback or when explicitly requested. Windows `.exe` asset examples stay in PowerShell or cmd.exe instructions, not bash/POSIX command blocks. It is intentionally separate from MCP protocol access.
 
-          ClawHub receives the same versioned agent instructions without embedded binaries because
+          The optional ClawHub package contains the same instructions without embedded binaries because
           the registry enforces a 10 MB per-file limit. Its runtime selection falls back to a
           verified GitHub Release or crates.io installation when no bundled asset is present.
-          Registry maintainers can publish that lightweight layout with:
+          Registry maintainers can use this command to publish the lightweight layout.
 
           ```bash
           clawhub publish skills/relay-knowledge-cli --slug relay-knowledge-cli --name "Relay Knowledge CLI" --version ${{ needs.verify.outputs.version }}

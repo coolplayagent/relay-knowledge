@@ -101,6 +101,10 @@ p {
   line-height: 1.6;
 }
 
+.release-note h1 {
+  text-wrap: balance;
+}
+
 .release-note ul,
 .release-note ol {
   max-width: 820px;
@@ -140,6 +144,10 @@ p {
   padding: 0;
   background: transparent;
   font-size: 14px;
+}
+
+.release-note pre + p {
+  margin-top: 16px;
 }
 
 .release-note .notice {

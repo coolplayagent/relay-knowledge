@@ -46,10 +46,10 @@ target/debug/relay-knowledge help --format json
 
 ## 安装发布版
 
-1.1.22 支持 Windows 风格的代理地址，非法代理以显式警告降级，保持本地诊断可用。
-健康检查支持可配置、可取消的截止时间，并在 CLI 与 Web 中显示维护建议。
-安装、升级和回滚说明见 [1.1.22 发布说明](pages/zh/releases/1.1.22.html)。
-更改健康预算后重启托管服务；保留运行时状态，回滚前使用完整 HTTP(S) 代理 URL。
+1.1.23 加快了代码索引构建，提供分阶段耗时，并支持在使用图谱证据前核对指定提交和文件。
+升级前请备份数据库及全部分片。升级服务和 CLI 后，若就绪检查返回 `invalid_scope`，
+请在已授权范围内重建索引。新增的 SQLite 列、事实版本变更和回滚步骤见
+[1.1.23 发布说明](pages/zh/releases/1.1.23.html)。
 
 [GitHub Releases](https://github.com/coolplayagent/relay-knowledge/releases)
 提供 Linux x64/ARM64、macOS Intel/Apple Silicon 和 Windows x64/ARM64

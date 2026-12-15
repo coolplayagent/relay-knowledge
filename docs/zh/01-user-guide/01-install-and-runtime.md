@@ -4,6 +4,8 @@
 
 本章只覆盖把本地开发环境跑起来所需的最短路径。发布、安装器和服务托管的完整要求见 [第 9 章 常驻服务](09-resident-service.md) 和 [安装、发布与升级](../03-architecture-specs/19-installation-release-and-upgrade.md)。
 
+使用发行包时，先阅读 [1.1.23 发布说明](../../../pages/zh/releases/1.1.23.html)。升级前备份数据库和分片。升级后检查指定提交的就绪状态，旧事实版本的索引需要重建。
+
 ## 1.1 前置条件
 
 仓库使用 Rust 2024 edition，`rust-toolchain.toml` 固定兼容工具链。推荐先安装 `rustup`，再在仓库根目录运行:

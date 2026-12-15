@@ -53,12 +53,12 @@ Proxies accept `host:port`; invalid values produce a diagnostic warning and fall
 
 ## Installing Releases
 
-Version 1.1.22 accepts Windows-style proxy authorities and keeps local diagnostics
-available with explicit warnings for invalid proxies. Health checks have configurable,
-cancellable deadlines and expose maintenance advice in CLI and Web responses.
-See the [1.1.22 release notes](pages/en/releases/1.1.22.html) for installation,
-upgrade, and rollback guidance. Restart managed services after changing their health
-budget; preserve runtime state and use full HTTP(S) proxy URLs before rollback.
+Version 1.1.23 speeds up code indexing and reports time spent in each stage.
+You can verify a specific commit and required files before using graph evidence.
+Back up the database and all shards, upgrade the service and CLI together, then
+rebuild authorized repositories whose readiness check reports `invalid_scope`.
+See the [1.1.23 release notes](pages/en/releases/1.1.23.html) for the new
+SQLite column, the fact version change and rollback steps.
 
 [GitHub Releases](https://github.com/coolplayagent/relay-knowledge/releases)
 provide prebuilt archives for Linux x64/ARM64, macOS Intel/Apple Silicon, and

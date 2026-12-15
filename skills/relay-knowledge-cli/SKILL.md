@@ -2,7 +2,7 @@
 name: relay-knowledge-cli
 description: "Use the relay-knowledge CLI for repository code graphs, knowledge graphs, GraphRAG, OKF Markdown links and citations, exact commit and file coverage, code retrieval, call chains, imports, definitions, references, impact, business terms, CodeSpec and Knowledge map governance. Handles code queries and post-commit index recovery in English or Chinese, including 代码图谱、知识图谱、调用关系、依赖分析、图关系、知识地图初始化、目录化知识管理、业务术语与技术映射、代码查询类型、索引新鲜度和增量更新. Prefer graph evidence before text fallback. Excludes MCP and ACP setup and protocol access."
 metadata:
-  version: 1.1.22
+  version: 1.1.23
   openclaw:
     skillKey: relay-knowledge-cli
     homepage: https://github.com/coolplayagent/relay-knowledge

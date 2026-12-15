@@ -144,5 +144,9 @@
 - [附录 B.13 文档与自迭代准备度验证记录 2026-08-18](06-verification/13-documentation-self-iteration-readiness-2026-08-18.md)：记录当前已确认的 Rust/package/Web build/runtime/browser/coverage 证据、已通过的 focused-fast performance 报告、本地 `--with-deps` 环境限制、仍 pending 的 exhaustive/Kubernetes accuracy 证据，以及失败的 Kubernetes 210 秒性能 rail。
 - [附录 B.14 软件全域证据优先级验证记录 2026-08-31](06-verification/14-software-global-evidence-priority-2026-08-31.md)：记录 software-global typed evidence 排序的代码图分析、release-binary A/B、预算波动、owner tests、90.01% 覆盖率与未关闭边界。
 - [附录 B.15 Durable Worktree Delta 与固定身份查询验证记录 2026-08-31](06-verification/15-durable-worktree-delta-and-pinned-query-2026-08-31.md)：记录有界 delta batching、lease takeover、release 产品自迭代、全量测试与覆盖率、真实仓库回放和显式 auto-workspace 边界。
+- [附录 B.16 地图与图关系存储验收 2026-09-07](06-verification/16-map-graph-storage-acceptance-2026-09-07.md)
+- [附录 B.17 冷索引无损优化验证 2026-09-17](06-verification/17-lossless-cold-index-2026-09-17.md)
+- [附录 B.18 自迭代失败用例修复验证 2026-09-18](06-verification/18-self-iteration-failed-cases-2026-09-18.md)
+- [附录 B.19 1.1.23 发布文档验证 2026-12-15](06-verification/19-release-documentation-2026-12-15.md)
 
 - [研究材料与地图事务](01-user-guide/17-research-workflow.md)

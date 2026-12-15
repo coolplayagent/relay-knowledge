@@ -338,7 +338,8 @@ jobs:
 
   browser-integration:
     if: github.event_name != 'pull_request' || github.event.pull_request.draft == false
-    runs-on: ubuntu-latest
+    # The locked Playwright installer has no Chromium dependencies for Ubuntu 26.04.
+    runs-on: ubuntu-24.04
     env:
       PLAYWRIGHT_BROWSERS_PATH: ${{ github.workspace }}/.cache/ms-playwright
     steps:

@@ -27,6 +27,7 @@
 16. [地图与图关系存储验收 2026-09-07](16-map-graph-storage-acceptance-2026-09-07.md)
 17. [冷索引无损优化验证 2026-09-17](17-lossless-cold-index-2026-09-17.md)
 18. [自迭代失败用例修复验证 2026-09-18](18-self-iteration-failed-cases-2026-09-18.md)
+19. [1.1.23 发布文档验证 2026-12-15](19-release-documentation-2026-12-15.md)
 
 ## 证据规则
 

@@ -4,6 +4,8 @@
 
 This chapter covers the shortest path for getting the local development environment running. Full release, installer, and service-hosting requirements are covered in [Chapter 9: Service Deployment and Resident Operation](09-resident-service.md) and [Installation, Release, and Upgrade](../03-architecture-specs/19-installation-release-and-upgrade.md).
 
+For packaged installations, see the [1.1.23 release notes](../../../pages/en/releases/1.1.23.html). Back up the database and shards before upgrading. Check readiness for the required commit after the upgrade and rebuild indexes from earlier fact versions.
+
 ## 1.1 Prerequisites
 
 The repository uses Rust 2024 edition, with a compatible toolchain pinned in `rust-toolchain.toml`. Install Rust with `rustup`, then run from the repository root:

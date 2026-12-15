@@ -436,16 +436,8 @@ async fn replay_mutations_for_task(
 }
 
 fn task_matches_entry(task: &IndexRefreshTask, entry: &MutationLogEntry) -> bool {
-    if task.source_scope == DEFAULT_INDEX_SOURCE_SCOPE
-        || entry
-            .affected_scopes
-            .iter()
-            .any(|scope| scope == &task.source_scope)
-    {
-        return true;
-    }
-
-    false
+    task.source_scope == DEFAULT_INDEX_SOURCE_SCOPE
+        || entry.affected_scopes.contains(&task.source_scope)
 }
 
 #[cfg(test)]

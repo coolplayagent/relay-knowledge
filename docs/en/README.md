@@ -153,6 +153,10 @@ their entry point is the [Chinese archive index](../zh/05-benchmarks/archive/REA
 - [Appendix B.13: Documentation and Self-Iteration Readiness Verification 2026-08-18](06-verification/13-documentation-self-iteration-readiness-2026-08-18.md): current confirmed Rust/package/Web-build/runtime/browser/coverage evidence, an accepted focused-fast performance report, the local `--with-deps` setup limitation, pending exhaustive/Kubernetes accuracy evidence, and the failed Kubernetes 210-second performance rail.
 - [Appendix B.14: Software-Global Evidence Priority Verification 2026-08-31](06-verification/14-software-global-evidence-priority-2026-08-31.md): code-graph analysis, release-binary A/B evidence, budget variance, owner tests, 90.01% coverage, and open boundaries for typed software-global evidence ordering.
 - [Appendix B.15: Durable Worktree Delta and Pinned Query Verification 2026-08-31](06-verification/15-durable-worktree-delta-and-pinned-query-2026-08-31.md): bounded delta batching, lease takeover, release-product self-iteration, full tests and coverage, real repository replay, and the explicit auto-workspace boundary.
+- [Appendix B.16 Map and Graph Storage Acceptance 2026-09-07](06-verification/16-map-graph-storage-acceptance-2026-09-07.md)
+- [Appendix B.17 Lossless Cold-Index Verification 2026-09-17](06-verification/17-lossless-cold-index-2026-09-17.md)
+- [Appendix B.18 Self-Iteration Failed-Case Verification 2026-09-18](06-verification/18-self-iteration-failed-cases-2026-09-18.md)
+- [Appendix B.19 1.1.23 Release Documentation Verification 2026-12-15](06-verification/19-release-documentation-2026-12-15.md)
 
 Appendix B keeps one chronological identity across both editions. Entries B.3
 and B.4 therefore stay in sequence while their English translations are pending.

@@ -24,6 +24,19 @@ use super::{
     test_fixtures::{TempGitRepo, TempSourceDir},
 };
 
+fn init_git(source: &TempSourceDir) {
+    let output = Command::new("git")
+        .arg("init")
+        .current_dir(&source.path)
+        .output()
+        .expect("git should run");
+    assert!(
+        output.status.success(),
+        "git init failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
 #[test]
 fn filtered_non_git_refs_do_not_hash_unselected_broad_directories() {
     let source = TempSourceDir::create("filesystem-src-filter");
@@ -437,16 +450,7 @@ fn stored_filesystem_commit_resolves_after_git_metadata_appears() {
     source.write("src/lib.rs", "pub fn indexed() {}\n");
     let commit =
         resolve_repository_ref(&source.path, "HEAD").expect("filesystem ref should resolve");
-    let output = Command::new("git")
-        .arg("init")
-        .current_dir(&source.path)
-        .output()
-        .expect("git should run");
-    assert!(
-        output.status.success(),
-        "git init failed: {}",
-        String::from_utf8_lossy(&output.stderr)
-    );
+    init_git(&source);
 
     let resolved = resolve_repository_ref(&source.path, &commit)
         .expect("stored filesystem ref should resolve");
@@ -467,16 +471,7 @@ fn stored_filesystem_commit_preview_survives_later_git_metadata() {
         .expect("filesystem source should register");
     let commit =
         resolve_repository_ref(&source.path, "HEAD").expect("filesystem ref should resolve");
-    let output = Command::new("git")
-        .arg("init")
-        .current_dir(&source.path)
-        .output()
-        .expect("git should run");
-    assert!(
-        output.status.success(),
-        "git init failed: {}",
-        String::from_utf8_lossy(&output.stderr)
-    );
+    init_git(&source);
     let selector = CodeRepositorySelector::new("alias", &commit, Vec::new(), Vec::new())
         .expect("selector should validate");
 
@@ -493,16 +488,7 @@ fn stored_filesystem_commit_impact_survives_later_git_metadata() {
     source.write("src/lib.rs", "pub fn indexed() {}\n");
     let commit =
         resolve_repository_ref(&source.path, "HEAD").expect("filesystem ref should resolve");
-    let output = Command::new("git")
-        .arg("init")
-        .current_dir(&source.path)
-        .output()
-        .expect("git should run");
-    assert!(
-        output.status.success(),
-        "git init failed: {}",
-        String::from_utf8_lossy(&output.stderr)
-    );
+    init_git(&source);
 
     let paths = changed_paths_for_diff_with_filters(&source.path, &commit, &commit, &[], &[])
         .expect("stored filesystem impact refs should not use git diff");
@@ -518,16 +504,7 @@ fn stored_filesystem_commit_impact_partition_survives_later_git_metadata() {
         .expect("filesystem source should register");
     let commit =
         resolve_repository_ref(&source.path, "HEAD").expect("filesystem ref should resolve");
-    let output = Command::new("git")
-        .arg("init")
-        .current_dir(&source.path)
-        .output()
-        .expect("git should run");
-    assert!(
-        output.status.success(),
-        "git init failed: {}",
-        String::from_utf8_lossy(&output.stderr)
-    );
+    init_git(&source);
     let selector = CodeRepositorySelector::new("alias", &commit, Vec::new(), Vec::new())
         .expect("selector should validate");
 
@@ -556,16 +533,7 @@ fn stored_filesystem_commit_deleted_symbols_skip_git_after_metadata_appears() {
         .expect("filesystem source should register");
     let commit =
         resolve_repository_ref(&source.path, "HEAD").expect("filesystem ref should resolve");
-    let output = Command::new("git")
-        .arg("init")
-        .current_dir(&source.path)
-        .output()
-        .expect("git should run");
-    assert!(
-        output.status.success(),
-        "git init failed: {}",
-        String::from_utf8_lossy(&output.stderr)
-    );
+    init_git(&source);
     let selector = CodeRepositorySelector::new("alias", &commit, Vec::new(), Vec::new())
         .expect("selector should validate");
 
@@ -599,16 +567,7 @@ fn filesystem_incremental_uses_stored_base_after_git_metadata_appears() {
         })
         .collect::<Vec<_>>();
     let base_commit = base_snapshot.resolved_commit_sha.clone();
-    let output = Command::new("git")
-        .arg("init")
-        .current_dir(&source.path)
-        .output()
-        .expect("git should run");
-    assert!(
-        output.status.success(),
-        "git init failed: {}",
-        String::from_utf8_lossy(&output.stderr)
-    );
+    init_git(&source);
     source.write("src/lib.rs", "pub fn indexed() -> u32 { 2 }\n");
     source.write("src/new.rs", "pub fn added_after_git_metadata() {}\n");
 
@@ -796,7 +755,25 @@ fn corrupt_git_metadata_is_not_registered_as_filesystem_source() {
     let error = register_repository(&source.path, "alias", Vec::new(), Vec::new())
         .expect_err("corrupt git metadata should not fall back to filesystem source");
 
-    assert!(error.to_string().contains("not a git repository"));
+    // Git versions and locales use different diagnostics for a missing gitdir.
+    let args = ["rev-parse", "--show-toplevel"];
+    let expected = Command::new("git")
+        .args(args)
+        .current_dir(&source.path)
+        .output()
+        .expect("git should run");
+    assert!(!expected.status.success());
+    let diagnostic = String::from_utf8_lossy(&expected.stderr);
+    assert!(!diagnostic.trim().is_empty());
+    let super::CodeIndexError::Git {
+        args: actual,
+        message,
+    } = error
+    else {
+        panic!("registration should report the Git root error, got {error}");
+    };
+    assert_eq!(actual, args);
+    assert_eq!(message, diagnostic.trim());
 }
 
 #[test]
@@ -962,16 +939,7 @@ fn stored_filesystem_commit_source_fallback_survives_later_git_metadata() {
         .expect("filesystem source should register");
     let commit =
         resolve_repository_ref(&source.path, "HEAD").expect("filesystem ref should resolve");
-    let output = Command::new("git")
-        .arg("init")
-        .current_dir(&source.path)
-        .output()
-        .expect("git should run");
-    assert!(
-        output.status.success(),
-        "git init failed: {}",
-        String::from_utf8_lossy(&output.stderr)
-    );
+    init_git(&source);
 
     let outcome = source_grep_matches(
         &registration,

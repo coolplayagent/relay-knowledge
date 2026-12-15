@@ -1,0 +1,82 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <meta name="description" content="1.1.23 加快了代码索引构建，显示各阶段用时。使用图谱证据前，可以核对目标提交、所需文件和调用点的源码位置。" />
+    <link rel="stylesheet" href="../../assets/styles.css" />
+    <title>relay-knowledge 1.1.23 发布说明</title>
+  </head>
+  <body>
+    <header class="topbar">
+      <a class="brand" href="../">relay-knowledge</a>
+      <nav aria-label="页面导航">
+        <a href="../">中文文档</a>
+        <a href="../../en/releases/1.1.23.html">English</a>
+        <a href="https://github.com/coolplayagent/relay-knowledge/releases/tag/v1.1.23">GitHub Release</a>
+      </nav>
+    </header>
+    <main class="page release-note">
+      <section class="section">
+        <h1>relay-knowledge 1.1.23 发布说明</h1>
+        <p>1.1.23 加快了代码索引构建，显示各阶段用时。使用图谱证据前，可以核对目标提交、所需文件和调用点的源码位置。</p>
+        <p><time datetime="2026-12-15">2026 年 12 月 15 日</time></p>
+        <p class="links">
+          <a href="https://github.com/coolplayagent/relay-knowledge/releases/tag/v1.1.23">发布与下载</a>
+          <a href="https://crates.io/crates/relay-knowledge/1.1.23">crates.io</a>
+          <a href="https://github.com/coolplayagent/relay-knowledge/releases/download/v1.1.23/checksums.txt">Checksums</a>
+        </p>
+      </section>
+      <section class="section">
+        <h2>索引与检索</h2>
+        <ul>
+          <li>增量构建减少了重复的 Git 查询、历史数据复制和全文索引写入。任务仍受租约、检查点及批次预算约束。</li>
+          <li>通过 <code>summary.progress.phase_timings_ms</code> 查看解析、写入、引用分组、调用边和图谱发布耗时。直接复用、排队或只恢复已发布结果时可以没有计时。</li>
+          <li>Rust 调用保留限定路径，Python 方法调用的位置更准确。长函数的摘录范围只覆盖实际保留的文本。在每个文件的预算内，索引会为长函数后段的调用点补充源码片段。</li>
+          <li>CLI 和服务保留远程查询过滤条件。配套 Skill 新增快照与证据指南，说明如何区分同名方法、限制上下文大小并核对 Markdown 图谱来源。</li>
+        </ul>
+        <p>在同一台 Linux 主机上，固定提交的 2,096 个项目文件从空库构建的中位用时由 21.26 秒降至 17.98 秒，30 个文件的历史增量由 47.84 秒降至 24.70 秒。对照组为优化前后的工作区构建。已有相同历史库时，默认全量重建在这个项目上更快，历史复用消耗的 CPU 时间更少。</p>
+      </section>
+      <section class="section">
+        <h2>安装和升级</h2>
+        <p class="notice">升级前先等待活动任务完成或取消任务，停止托管服务和其他写入进程，保留旧二进制，备份运行时数据库及全部分片。保留任务、租约、检查点、反馈日志和仓库内的地图及研究材料。远程部署先升级服务端。</p>
+        <p>选择对应平台的压缩包，验证下方校验和与构建证明后，将程序放入 <code>PATH</code>。也可用 Cargo 安装。</p>
+        <pre><code class="language-bash">cargo install relay-knowledge --version 1.1.23 --locked
+relay-knowledge version --format json
+relay-knowledge service doctor --format json</code></pre>
+        <p>旧数据库和代码分片首次打开时按需在 <code>code_repository_files</code> 表中增加可空列 <code>okf_projection_v1</code>。已有记录保留 SQL NULL，打开数据库不会自动重新解析 Markdown。运行时目录和卸载流程不变。</p>
+      </section>
+      <section class="section">
+        <h2>核对指定提交并按需重建</h2>
+        <p>以下 Bash 示例在已注册为 <code>code</code> 的 Git 仓库根目录执行。将示例路径替换为需要核对的真实文件。</p>
+        <pre><code class="language-bash">commit="$(git rev-parse --verify 'HEAD^{commit}')" || exit 1
+relay-knowledge repo status code --expect-commit "$commit" \
+  --require-path src/lib.rs --format json</code></pre>
+        <p>本版使用 <code>call-sites-v6</code>。旧索引可能显示 <code>fresh</code>，同时返回 <code>invalid_scope</code>。确认授权范围和目标提交后，等待现有任务结束，执行一次全量重建。</p>
+        <pre><code class="language-bash">relay-knowledge repo index code --ref "$commit" --format json</code></pre>
+        <p>等待任务发布后再次执行上面的状态命令。检查 <code>readiness.ready</code>、<code>readiness.reasons</code> 和 <code>status.content_integrity</code>。仅看增量任务的诊断数会漏掉未改变文件的既有问题。</p>
+      </section>
+      <section class="section">
+        <h2>兼容性与回滚</h2>
+        <p>Rust 调用方若通过结构体字面量构造进度、状态、文件、图谱或影响提示，需要补齐新增字段。例如构造 <code>CodeIndexProgressSummary</code> 时，若没有计时数据，将 <code>phase_timings_ms</code> 设为 <code>None</code>。详情见升级指南。</p>
+        <p>精确回滚时先停止写入，恢复 1.1.22 二进制和升级前的一致备份，重启后核对服务与索引状态。不要手工修改检查点。只替换二进制无法还原重建后的索引。</p>
+      </section>
+      <section class="section">
+        <h2>发布产物和验证</h2>
+        <p>支持 Linux x64 和 ARM64（glibc 2.28 基线）、macOS Intel 和 Apple Silicon、Windows x64 和 ARM64。Windows ARM64 使用交叉编译。<code>relay-knowledge-cli-skill-v1.1.23.tar.gz</code> 包含 Linux x64 和 Windows x64 二进制、说明及 Schema。</p>
+        <p>在下载目录中核对选定的压缩包。下面以 Linux x64 为例。</p>
+        <pre><code class="language-bash">archive=relay-knowledge-v1.1.23-x86_64-unknown-linux-gnu.tar.gz
+awk -v f="$archive" '$2 == f' checksums.txt | sha256sum --check -
+gh attestation verify "$archive" -R coolplayagent/relay-knowledge</code></pre>
+      </section>
+      <section class="section">
+        <h2>进一步阅读</h2>
+        <div class="link-grid">
+          <a href="https://github.com/coolplayagent/relay-knowledge/blob/v1.1.23/docs/zh/05-benchmarks/15-code-index-build-performance-2026-12-14.md">构建性能与复测方法</a>
+          <a href="https://github.com/coolplayagent/relay-knowledge/blob/v1.1.23/docs/zh/03-architecture-specs/19-installation-release-and-upgrade.md">安装、发布与升级</a>
+          <a href="https://github.com/coolplayagent/relay-knowledge/blob/v1.1.23/skills/relay-knowledge-cli/references/evidence-workflows.md">快照与证据指南（英文）</a>
+        </div>
+      </section>
+    </main>
+  </body>
+</html>

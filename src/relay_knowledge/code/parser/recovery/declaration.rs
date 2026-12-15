@@ -49,16 +49,12 @@ pub(super) fn c_family_typedef_declaration_head(head: &str) -> bool {
         return false;
     }
     let type_start = c_family_qualified_type_start(head, &tokens, type_index);
-    if !tokens[..type_start].iter().all(|token| {
+    tokens[..type_start].iter().all(|token| {
         c_declaration_qualifier_token(token.text)
             || c_family_typedef_like_type_token(token.text)
             || c_family_decorator_payload_token(token.text)
             || c_family_token_starts_in_decorator_payload(head, token.start)
-    }) {
-        return false;
-    }
-
-    true
+    })
 }
 
 pub(super) fn c_family_parenthesized_prefix_end(text: &str) -> Option<usize> {
