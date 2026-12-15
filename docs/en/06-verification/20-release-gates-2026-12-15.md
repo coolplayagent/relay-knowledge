@@ -24,6 +24,24 @@ Runner availability and network latency vary.
   and stale or duplicate lock entries. The Rust integration tests read the actual workflow
   to check dependencies, required verification steps and the six platform targets.
 
+## Dependencies and Pages retries
+
+The evaluator locks `datasets` 5.0.1 and SWE-bench 4.1.0. After the evaluator
+merged, GitHub reported 125 dependency alerts across 13 Python packages.
+[PR #432](https://github.com/coolplayagent/relay-knowledge/pull/432) combined
+12 grouped updates with an additional `urllib3` update to 2.8.0. All 125
+affected ranges matched the original lockfile. None matched the updated
+versions, including platform variants. These packages run in the evaluator.
+Loading the pinned Verified revision with `datasets` 5.0.1 reproduced the
+expected SHA-256 across all 500 normalized rows. The 10, 100 and 500 item
+selections also passed after reloading the cache.
+
+The first [Pages deployment](https://github.com/coolplayagent/relay-knowledge/actions/runs/49463138656)
+missed a newly uploaded artifact. A retry found two with the same name.
+The revised check accepted a real single upload and rejected a replay of
+the duplicate metadata. Simulated responses verified delayed visibility,
+bounded retries and rejection of wrong IDs, prior attempts and expired uploads.
+
 ## Reproduction
 
 Run the release policy checks from the repository root.

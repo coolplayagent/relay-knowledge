@@ -27,6 +27,7 @@
 - [1.2.0 发布版](../../../pages/zh/releases/1.2.0.html)在源码中新增可选的 [CLI Skill 配对评测工具](../05-benchmarks/16-cli-skill-swebench-ab-evaluation.md)，与 CLI 和系统服务分开运行。从 1.1.23 升级时数据库结构、事实版本、目录、服务定义和卸载方式保持不变。请同时备份数据库及全部分片，重启托管服务后核对目标提交。回滚时停止写入，恢复原程序和对应备份。新评测请使用单独的输出目录。
 - 发布预检核对请求标签、Cargo 清单与锁文件中唯一的本地包，再校验文档、Linux ABI 策略和 CLI Skill 元数据。手动触发时从环境变量读取标签，禁止发布，默认标签随 Cargo 版本更新。本地锁定发布预演和 Pages 部署通过后，可在已验证的 main 提交上直接推送匹配的版本标签。
 - 预检通过后，Rust 验证与六个平台构建并行执行。验证保留格式、锁定 Clippy、所有目标的测试、锁定打包、一次 `cargo publish --dry-run --locked` 和工作区检查。Linux 与 Windows x64 产物用于生成 CLI Skill 包。正式版必须等待验证、构建和 Skill 打包全部成功，才能发布 crate。正式版的 GitHub 发布要求 crate 发布成功，仅预发布标签可跳过 crate。ClawHub 在 GitHub 发布成功后执行。详见[验证记录](../06-verification/20-release-gates-2026-12-15.md)。
+- 1.2.0 的 Pages 工作流为每次运行尝试分配独立的产物名称。上传和部署使用同一名称，部署前以只读权限查询本次运行的产物，要求名称唯一、ID 与上传输出相符且未过期。元数据暂时不可见时最多查询五次，每次限时十秒，退避累计十五秒。验证失败应修复问题后重试，保留旧尝试的产物。
 - Release verify 的单元及集成测试仍覆盖全部 target 和 feature；测试编译限制为一个 Cargo job，并禁用测试二进制的调试信息，以控制大型 crate 在 hosted runner 上的编译峰值内存。该设置不跳过测试、不更改断言或产品 release 构建。
 - macOS x64 release job 必须使用仍可用的 Intel runner label，例如 `macos-15-intel`，不能继续依赖已退休的 `macos-13` 镜像。Artifact upload/download 和 attestation action 必须保持在兼容 Node 24 的版本，确保 GitHub-hosted runner runtime 迁移后 release workflow 仍可运行。
 - 仓库 Pages 站点必须由管理员一次性启用并设置 `build_type=workflow`。Pages workflow 使用兼容 Node 24 的 `configure-pages`、`upload-pages-artifact` 与 `deploy-pages` release，不得让权限受限的 `GITHUB_TOKEN` 在每次 push 时重复创建或启用站点。上传前必须从 `Cargo.toml` 推导当前 package version，并要求中英文 release page、首页入口、GitHub Release 链接和 crates.io 链接一致；页面仍停留在旧版本或只更新一种语言时必须拒绝部署，不能静默发布过期内容。

@@ -7,6 +7,7 @@ on:
   workflow_dispatch:
 
 permissions:
+  actions: read
   contents: read
   pages: write
   id-token: write
@@ -18,6 +19,8 @@ concurrency:
 jobs:
   deploy:
     runs-on: ubuntu-latest
+    env:
+      PAGES_ARTIFACT: github-pages-${{ github.run_attempt }}
     environment:
       name: github-pages
       url: ${{ steps.deployment.outputs.page_url }}
@@ -47,10 +50,37 @@ jobs:
           cp -R pages/. _site/
 
       - name: Upload Pages artifact
+        id: upload
         uses: actions/upload-pages-artifact@v5
         with:
+          name: ${{ env.PAGES_ARTIFACT }}
           path: _site
+
+      - name: Wait for this Pages upload to be visible
+        timeout-minutes: 2
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          UPLOAD_ID: ${{ steps.upload.outputs.artifact_id }}
+        run: |
+          set -euo pipefail
+          [[ "$UPLOAD_ID" =~ ^[0-9]+$ ]]
+          endpoint="repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID/artifacts"
+          for delay in 0 1 2 4 8; do
+            sleep "$delay"
+            if timeout 10s gh api "$endpoint?name=$PAGES_ARTIFACT" |
+              jq -e --arg name "$PAGES_ARTIFACT" --arg id "$UPLOAD_ID" '
+                [.artifacts[] | select(.name == $name)] |
+                length == 1 and .[0].expired == false and (.[0].id | tostring) == $id
+              ' >/dev/null; then
+              exit 0
+            fi
+          done
+          echo "::error::Could not confirm Pages artifact $PAGES_ARTIFACT ($UPLOAD_ID)"
+          exit 1
 
       - name: Deploy Pages
         id: deployment
         uses: actions/deploy-pages@v5
+        with:
+          artifact_name: ${{ env.PAGES_ARTIFACT }}

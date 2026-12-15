@@ -105,3 +105,32 @@ fn release_verifies_locked_sources_once_and_keeps_all_six_targets() {
         ])
     );
 }
+
+#[test]
+fn pages_retries_only_deploy_the_artifact_uploaded_in_the_current_attempt() {
+    let workflow: Value = serde_norway::from_str(include_str!("../../.github/workflows/pages.yml"))
+        .expect("valid Pages workflow");
+    let deploy = &workflow["jobs"]["deploy"];
+    let template = deploy["env"]["PAGES_ARTIFACT"]
+        .as_str()
+        .expect("attempt-specific artifact name");
+    assert!(template.contains("${{ github.run_attempt }}"));
+    let steps = deploy["steps"].as_sequence().expect("Pages steps");
+    let upload = steps
+        .iter()
+        .position(|step| step["id"] == "upload")
+        .expect("Pages upload step");
+    let publish = steps
+        .iter()
+        .position(|step| step["id"] == "deployment")
+        .expect("Pages deployment step");
+    let name = "${{ env.PAGES_ARTIFACT }}";
+    assert_eq!(steps[upload]["with"]["name"], name);
+    assert_eq!(steps[publish]["with"]["artifact_name"], name);
+    assert!(steps[upload + 1..publish].iter().any(|step| {
+        step["env"]["UPLOAD_ID"] == "${{ steps.upload.outputs.artifact_id }}"
+            && step["run"].as_str().is_some_and(|script| {
+                script.contains("$UPLOAD_ID") && script.contains("$PAGES_ARTIFACT")
+            })
+    }));
+}
