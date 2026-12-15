@@ -40,7 +40,7 @@
       <section class="section">
         <h2>安装和升级</h2>
         <p class="notice">升级前先等待活动任务完成或取消任务，停止托管服务和其他写入进程，保留旧二进制，备份运行时数据库及全部分片。保留任务、租约、检查点、反馈日志和仓库内的地图及研究材料。远程部署先升级服务端。</p>
-        <p>选择对应平台的压缩包，验证下方校验和与构建证明后，将程序放入 <code>PATH</code>。也可用 Cargo 安装。</p>
+        <p>预构建的 CLI 和按锁文件安装的版本均使用 <code>rustls</code> 0.23.46。选择对应平台的压缩包，验证下方校验和与构建证明后，将程序放入 <code>PATH</code>。也可用 Cargo 安装。</p>
         <pre><code class="language-bash">cargo install relay-knowledge --version 1.1.23 --locked
 relay-knowledge version --format json
 relay-knowledge service doctor --format json</code></pre>

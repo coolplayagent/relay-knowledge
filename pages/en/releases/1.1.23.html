@@ -40,7 +40,7 @@
       <section class="section">
         <h2>Install or upgrade</h2>
         <p class="notice">Before upgrading, drain or cancel active tasks, stop managed services and other writers, keep the old binary and back up the database with all shards. Preserve tasks, leases, checkpoints, feedback journals, repository maps and research materials. Upgrade the service first for remote deployments.</p>
-        <p>Choose a platform archive, verify the checksum and attestation below, then put the executable on your <code>PATH</code>. You can also install with Cargo.</p>
+        <p>The prebuilt CLI and locked Cargo installation use <code>rustls</code> 0.23.46. Choose a platform archive, verify the checksum and attestation below, then put the executable on your <code>PATH</code>. You can also install with Cargo.</p>
         <pre><code class="language-bash">cargo install relay-knowledge --version 1.1.23 --locked
 relay-knowledge version --format json
 relay-knowledge service doctor --format json</code></pre>
