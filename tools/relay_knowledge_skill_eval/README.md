@@ -41,6 +41,12 @@ SHA-256 `de1e478b9b64b2d69a46bfe329273f3dc56f201307cd6dd0055f8d9a4de98841`.
 It also verifies the published
 `relay-knowledge-cli-skill-v<version>.tar.gz` for the checkout’s Cargo version against the release checksum. Run the evaluator from this source checkout, including after installing its wheel.
 
+Use the checked-in `uv.lock` with `uv sync --locked`. The 1.2.0 checkout pins
+`datasets` 5.0.1 and updates Python dependencies including GitPython, PyJWT
+and urllib3. The scorer stays on SWE-bench 4.1.0. These packages run only in
+the evaluator environment. The lockfile participates in the image identity,
+so use a fresh output directory after upgrading.
+
 ## Image identity and recovery
 
 The runtime tag includes the full Skill SHA-256 and the digest of the Pi launcher,
@@ -62,17 +68,17 @@ for timing and interpretation.
 Run these commands from `tools/relay_knowledge_skill_eval`.
 
 ```powershell
-uv sync
-uv run relay-knowledge-skill-eval prepare --suite smoke-10
+uv sync --locked
+uv run --locked relay-knowledge-skill-eval prepare --suite smoke-10
 $env:DEEPSEEK_API_KEY = Read-Host -MaskInput "DeepSeek API key"
-uv run relay-knowledge-skill-eval run --suite smoke-10 --concurrency 1
-uv run relay-knowledge-skill-eval report
+uv run --locked relay-knowledge-skill-eval run --suite smoke-10 --concurrency 1
+uv run --locked relay-knowledge-skill-eval report
 ```
 
 Run the four-way mandatory-use smoke variant:
 
 ```powershell
-uv run relay-knowledge-skill-eval run `
+uv run --locked relay-knowledge-skill-eval run `
   --suite smoke-10 `
   --concurrency 2 `
   --parallel-conditions `
@@ -87,7 +93,7 @@ After the 10-instance smoke run has produced 20 condition records, continue the
 same checkpoint through the first 100 rows of the official Verified split:
 
 ```powershell
-uv run relay-knowledge-skill-eval run `
+uv run --locked relay-knowledge-skill-eval run `
   --suite verified-first-100 `
   --resume `
   --concurrency 2 `
@@ -162,7 +168,7 @@ runtime.
 
 ```powershell
 $env:DEEPSEEK_API_KEY = Read-Host -MaskInput "DeepSeek API key"
-uv run relay-knowledge-skill-eval deep-swe-run `
+uv run --locked relay-knowledge-skill-eval deep-swe-run `
   --output-dir ..\..\.evals\relay-knowledge-skill\runs\deepswe-113-pi-v4-flash-ab-1h
 ```
 
@@ -275,7 +281,7 @@ downloads the HTML only after a change. Live progress excludes retryable
 infrastructure rows until a final replacement is recorded.
 
 ```powershell
-uv run relay-knowledge-skill-eval combined-dashboard `
+uv run --locked relay-knowledge-skill-eval combined-dashboard `
   --swe-report <swe-run>\report.json `
   --deep-swe-report <deep-swe-run>\report.json `
   --output-dir <dashboard-directory> `
@@ -406,7 +412,7 @@ repository commit, and errors are not sent even inside nested result objects.
 
 ```powershell
 $env:EVAL_SITE_INGEST_TOKEN = Read-Host -MaskInput "Sites ingest token"
-uv run python -m relay_knowledge_skill_eval.live_dashboard `
+uv run --locked python -m relay_knowledge_skill_eval.live_dashboard `
   --output-dir <run-directory> `
   --expected-results 20 `
   --site-url https://<site-hostname>

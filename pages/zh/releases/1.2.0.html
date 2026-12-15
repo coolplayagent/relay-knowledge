@@ -31,6 +31,7 @@
         <h2>评估 CLI Skill 的效果</h2>
         <p>源码仓库中的可选评测工具让 Pi 在同一任务上分别加载和不加载 Skill，配对比较通过率、Token 用量、费用和时间。报告分开统计基础设施故障与候选方案失败。若要求 Agent 必须成功查询 CLI，结果也包含这条附加指令的影响。</p>
         <p>两套评测均记录实际运行镜像。Skill、启动器、代理或评测代码变更后，镜像标签随之变化。SWE-bench 在评分前还会核对任务镜像。请为新版评测协议使用新的输出目录。</p>
+        <p>评测工具更新了 Python 依赖，保留 SWE-bench 4.1.0 评分器。升级时请按锁文件同步评测环境。CLI 和 Skill 可独立使用。</p>
         <p>在本版本源码中使用 Python 3.12 和 Node 22 执行以下离线检查。首次同步会下载锁定依赖，测试无需模型密钥。正式模型实验需要独立的 Docker 环境，并会产生模型调用费用。</p>
         <pre><code class="language-bash">cd tools/relay_knowledge_skill_eval
 uv sync --locked --group dev
