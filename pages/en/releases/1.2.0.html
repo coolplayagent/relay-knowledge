@@ -31,6 +31,7 @@
         <h2>Measure the effect of the CLI Skill</h2>
         <p>The optional evaluator in the source checkout runs Pi on the same task with and without the Skill. Compare paired pass rates, tokens, cost and time. Reports keep infrastructure failures separate from candidate failures. A mode that requires a successful CLI query measures the effect of that extra instruction too.</p>
         <p>Both suites record the runtime image. Changes to the Skill, launcher, proxy or harness produce a new tag. SWE-bench also checks the prepared task environment before scoring. Use a fresh output directory for the new evaluation protocol.</p>
+        <p>The evaluator refreshes its Python dependencies and retains the SWE-bench 4.1.0 scorer. Sync the evaluator from its lockfile when upgrading. The CLI and Skill run independently.</p>
         <p>To check the evaluator without model credentials, use Python 3.12 and Node 22 in a checkout of this tag. The first sync downloads the locked dependencies. Live model runs require a separate Docker environment and incur provider charges.</p>
         <pre><code class="language-bash">cd tools/relay_knowledge_skill_eval
 uv sync --locked --group dev
