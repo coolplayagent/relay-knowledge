@@ -84,6 +84,55 @@ fn cold_index_validation_rejects_cached_noop_measurements() {
 }
 
 #[test]
+fn dense_heading_index_requires_every_symbol_in_all_receipts() {
+    let config = serde_json::json!({"cold_index_min_symbol_count": 65536});
+    let expectation = index_expectation(256);
+    let mut payload = completed_index_payload(256);
+    let passes = |value: &serde_json::Value| {
+        cold_index_completion_validation("headings", &config, &expectation, value).passed()
+    };
+    assert!(!passes(&payload));
+    for n in [65535, 65536, 65537] {
+        payload["summary"]["symbol_count"] = serde_json::json!(n);
+        payload["checkpoint"]["committed_symbol_count"] = serde_json::json!(n);
+        payload["status"]["symbol_count"] = serde_json::json!(n);
+        assert_eq!(passes(&payload), n >= 65536);
+    }
+    payload["checkpoint"]["committed_symbol_count"] = serde_json::json!(65536);
+    assert!(!passes(&payload));
+    payload["status"]["symbol_count"] = serde_json::Value::Null;
+    assert!(!passes(&payload));
+}
+
+#[test]
+fn cold_index_reference_budget_requires_complete_matching_receipts() {
+    let config = serde_json::json!({"cold_index_min_reference_count": 40961});
+    let expectation = index_expectation(128);
+    let mut complete = completed_index_payload(128);
+    let passes = |payload: &serde_json::Value| {
+        cold_index_completion_validation("calls", &config, &expectation, payload).passed()
+    };
+    assert!(!passes(&complete));
+    for n in [40960, 40961, 41000] {
+        complete["summary"]["reference_count"] = serde_json::json!(n);
+        complete["checkpoint"]["committed_reference_count"] = serde_json::json!(n);
+        complete["status"]["reference_count"] = serde_json::json!(n);
+        assert_eq!(passes(&complete), n >= 40961);
+    }
+    for (section, key) in [
+        ("summary", "reference_count"),
+        ("checkpoint", "committed_reference_count"),
+        ("status", "reference_count"),
+    ] {
+        let mut changed = complete.clone();
+        changed[section][key] = serde_json::json!(40999);
+        assert!(!passes(&changed));
+        changed[section][key] = serde_json::Value::Null;
+        assert!(!passes(&changed));
+    }
+}
+
+#[test]
 fn shared_leveldb_or_fixture_index_still_requires_strict_cold_terminal_evidence() {
     let config = serde_json::json!({});
     let expectation = index_expectation(4);
@@ -229,6 +278,7 @@ fn incremental_index_validation_enforces_delta_work_and_head() {
         )
         .passed()
     );
+    check_incremental_counts(&matching_checkpoint, &expectation);
     let mut delta_only_checkpoint = matching_checkpoint.clone();
     delta_only_checkpoint["checkpoint"]["total_path_count"] = serde_json::json!(2);
     delta_only_checkpoint["checkpoint"]["committed_file_count"] = serde_json::json!(2);
@@ -525,4 +575,47 @@ fn completed_index_payload(selected_file_count: u64) -> serde_json::Value {
             "stale": false,
         }
     })
+}
+
+fn check_incremental_counts(complete: &serde_json::Value, expectation: &IndexExpectation) {
+    let config = serde_json::json!({
+        "incremental_min_reference_count": 40961,
+        "incremental_min_batches": 2,
+    });
+    let passes = |payload: &serde_json::Value| {
+        incremental_index_completion_validation(
+            "fixture",
+            &config,
+            3,
+            "base-sha",
+            expectation,
+            payload,
+        )
+        .passed()
+    };
+    assert!(!passes(complete));
+    let mut proof = complete.clone();
+    proof["summary"]["reference_count"] = serde_json::json!(40961);
+    proof["status"]["reference_count"] = serde_json::json!(40961);
+    proof["checkpoint"]["committed_reference_count"] = serde_json::json!(40961);
+    proof["checkpoint"]["batch_count"] = serde_json::json!(3);
+    proof["summary"]["progress"]["batch_count"] = serde_json::json!(2);
+    proof["checkpoint"]["incremental_summary"]["batch_count"] = serde_json::json!(2);
+    assert!(passes(&proof));
+    for path in [
+        "/summary/reference_count",
+        "/status/reference_count",
+        "/checkpoint/committed_reference_count",
+        "/summary/progress/batch_count",
+        "/checkpoint/incremental_summary/batch_count",
+    ] {
+        for bad in [serde_json::Value::Null, serde_json::json!(3)] {
+            let mut invalid = proof.clone();
+            *invalid.pointer_mut(path).unwrap() = bad;
+            assert!(!passes(&invalid), "missing or inconsistent {path}");
+        }
+    }
+    proof["summary"]["progress"]["batch_count"] = serde_json::json!(1);
+    proof["checkpoint"]["incremental_summary"]["batch_count"] = serde_json::json!(1);
+    assert!(!passes(&proof));
 }

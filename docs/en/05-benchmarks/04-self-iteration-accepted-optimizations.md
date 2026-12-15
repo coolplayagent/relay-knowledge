@@ -17,6 +17,12 @@ not published evidence. A current acceptance record must cite a tracked dated
 report with the revision or report digest, selected/executed/skipped counts,
 profile, product binary, environment, budgets, and result.
 
+## Candidate for traceable retrieval from one snapshot (2026-12-13)
+
+- The baseline is `6b5dc086`. Markdown workers extract reusable relationships. A bounded breadth-first traversal of one snapshot reserves a path to the focus for each retained node before adding other edges. See the [retrieval comparison](13-snapshot-graph-retrieval-2026-12-13.md).
+- Context queries coalesce repeated search names and retain the commit, tree, scope and filters. Under byte pressure they favor precise references and their related paths. The agent workflow checks direction, actual bytes and every hit’s identity. A positive text fallback ratio against a zero limit must fail both the case and the key metric.
+- Single-writer leases, checkpoints, publication conditions, file diagnostics and indexing stages remain in force. Performance cases cover a 2,049-document read without chunks and recovery of interrupted publication. Additional projections can increase storage and cold indexing costs. Inputs with partial parses serve as diagnostic samples. The complete evaluation and release review remain separate.
+
 ## Accepted: Separate Call Names from Receiver Hints (2026-09-18)
 
 - Baseline: release-product fast evaluation of remote-main `fcedd99e` passed 396/399 gates and 128/132 cases. The C function-pointer caller, Java class-member callee, and two software projection-version checks failed. Project-alias query p95 was 353/150 ms and needs a repeat measurement. A focused C run reproduced the empty caller result.

@@ -1,5 +1,5 @@
 use std::{
-    collections::HashSet,
+    collections::HashMap,
     sync::{Arc, LazyLock},
     time::Duration,
 };
@@ -163,7 +163,16 @@ fn remove_repository_graph_details(structured: &mut Value) {
         if let Some(items) = structured.get_mut(key).and_then(Value::as_array_mut) {
             for item in items {
                 if let Some(item) = item.as_object_mut() {
-                    item.remove("details");
+                    if let Some(Value::Object(details)) = item.get_mut("details") {
+                        details.retain(|key, _| {
+                            matches!(key.as_str(), "hop_distance" | "resolution_state")
+                        });
+                        if details.is_empty() {
+                            item.remove("details");
+                        }
+                    } else {
+                        item.remove("details");
+                    }
                 }
             }
         }
@@ -175,47 +184,82 @@ fn trim_repository_graph_arrays(structured: &mut Value, max_output_bytes: usize)
     let edges = take_value_array(structured, "edges");
     let mut output_bytes = serialized_len(structured);
     let mut retained_nodes = Vec::new();
-
-    for node in nodes {
-        let added_bytes = array_item_bytes(&node, retained_nodes.len());
-        if output_bytes.saturating_add(added_bytes) > max_output_bytes {
-            if retained_nodes.is_empty() {
-                structured["nodes"] = Value::Array(vec![node]);
-                structured["edges"] = Value::Array(Vec::new());
-                return;
-            }
-            break;
+    let mut retained_ids = HashMap::new();
+    let mut retained_edges = vec![false; edges.len()];
+    let mut incident = HashMap::<&str, Vec<(&str, usize)>>::new();
+    let mut edge_bytes = Vec::with_capacity(edges.len());
+    for (index, edge) in edges.iter().enumerate() {
+        edge_bytes.push(serialized_len(edge));
+        if let (Some(source), Some(target)) = (edge["source"].as_str(), edge["target"].as_str()) {
+            incident.entry(source).or_default().push((target, index));
+            incident.entry(target).or_default().push((source, index));
         }
-        output_bytes = output_bytes.saturating_add(added_bytes);
+    }
+
+    // Nodes arrive in BFS order. Admit each additional node together with a
+    // shortest-path edge so byte clipping cannot strand nodes or invert links.
+    for (index, node) in nodes.into_iter().enumerate() {
+        let id = node["id"].as_str().unwrap_or_default();
+        let hop = node["details"]["hop_distance"]
+            .as_str()
+            .and_then(|s| s.parse::<u8>().ok());
+        let mut added = array_item_bytes(&node, retained_nodes.len());
+        if index > 0 {
+            let Some((_, edge_index)) = incident
+                .get(id)
+                .into_iter()
+                .flatten()
+                .filter(|(other, _)| {
+                    retained_ids
+                        .get(*other)
+                        .is_some_and(|distance: &Option<u8>| {
+                            distance
+                                .zip(hop)
+                                .is_none_or(|(from, to)| from.saturating_add(1) == to)
+                        })
+                })
+                .min_by_key(|(_, i)| edge_bytes[*i])
+            else {
+                continue;
+            };
+            added = added
+                .saturating_add(edge_bytes[*edge_index])
+                .saturating_add(usize::from(retained_nodes.len() > 1));
+            if output_bytes.saturating_add(added) > max_output_bytes {
+                continue;
+            }
+            retained_edges[*edge_index] = true;
+        }
+        output_bytes = output_bytes.saturating_add(added);
+        retained_ids.insert(id.to_owned(), hop);
         retained_nodes.push(node);
     }
-
-    let retained_ids = retained_nodes
-        .iter()
-        .filter_map(|node| node.get("id").and_then(Value::as_str).map(str::to_owned))
-        .collect::<HashSet<_>>();
-    let mut retained_edges = Vec::new();
-    for edge in edges {
-        let endpoints_retained = edge
-            .get("source")
-            .and_then(Value::as_str)
-            .zip(edge.get("target").and_then(Value::as_str))
-            .is_some_and(|(source, target)| {
-                retained_ids.contains(source) && retained_ids.contains(target)
-            });
-        if !endpoints_retained {
+    let mut edge_count = retained_nodes.len().saturating_sub(1);
+    for (index, edge) in edges.iter().enumerate() {
+        if retained_edges[index]
+            || !["source", "target"].iter().all(|key| {
+                edge[*key]
+                    .as_str()
+                    .is_some_and(|id| retained_ids.contains_key(id))
+            })
+        {
             continue;
         }
-        let added_bytes = array_item_bytes(&edge, retained_edges.len());
-        if output_bytes.saturating_add(added_bytes) > max_output_bytes {
-            break;
+        let added = edge_bytes[index].saturating_add(usize::from(edge_count > 0));
+        if output_bytes.saturating_add(added) <= max_output_bytes {
+            output_bytes += added;
+            edge_count += 1;
+            retained_edges[index] = true;
         }
-        output_bytes = output_bytes.saturating_add(added_bytes);
-        retained_edges.push(edge);
     }
-
     structured["nodes"] = Value::Array(retained_nodes);
-    structured["edges"] = Value::Array(retained_edges);
+    structured["edges"] = Value::Array(
+        edges
+            .into_iter()
+            .zip(retained_edges)
+            .filter_map(|(edge, keep)| keep.then_some(edge))
+            .collect(),
+    );
 }
 
 fn take_value_array(structured: &mut Value, key: &str) -> Vec<Value> {

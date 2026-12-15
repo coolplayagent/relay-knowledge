@@ -413,6 +413,27 @@ fn render_code_repository_status(value: &serde_json::Value) -> String {
         value["active_task"]["state"].as_str().unwrap_or("none"),
         value["checkpoint"]["state"].as_str().unwrap_or("none")
     );
+    if let Some(commit) = value["status"]["last_indexed_commit"].as_str() {
+        rendered.push_str(&format!(
+            " commit={} integrity={}",
+            single_line(commit),
+            value["status"]["content_integrity"]["state"]
+                .as_str()
+                .unwrap_or("unknown")
+        ));
+    }
+    if let Some(ready) = value["readiness"]["ready"].as_bool() {
+        let check = &value["readiness"];
+        rendered.push_str(&format!(
+            " ready={ready} expected_commit={} reasons={} indexed_paths={} outside_scope_paths={} missing_paths={} unverified_paths={}",
+            check["expected_commit"].as_str().unwrap_or_default(),
+            check["reasons"],
+            check["indexed_paths"],
+            check["outside_scope_paths"],
+            check["missing_paths"],
+            check["unverified_paths"],
+        ));
+    }
     if let Some(error_kind) = value["active_task"]["last_error_kind"].as_str() {
         rendered.push_str(" error_kind=");
         rendered.push_str(error_kind);

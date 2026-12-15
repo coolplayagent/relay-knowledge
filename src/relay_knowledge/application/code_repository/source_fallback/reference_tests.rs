@@ -387,3 +387,42 @@ fn hit(path: &str, excerpt: &str) -> CodeRetrievalHit {
         excerpt: excerpt.to_owned(),
     }
 }
+
+#[test]
+fn lexical_refresh_preserves_both_precise_calls_in_one_window() {
+    let path = "src/test.c";
+    let request = request("step", CodeQueryKind::References, vec![path.into()]);
+    let mut first = hit(path, "step(x) + step(y)");
+    first.retrieval_layers = vec![CodeRetrievalLayer::Reference];
+    first.edge_kind = Some("call".into());
+    first.byte_range = RepositoryCodeRange { start: 0, end: 4 };
+    let mut second = first.clone();
+    second.byte_range = RepositoryCodeRange { start: 10, end: 14 };
+    let mut results = vec![first, second];
+    let plan = plan_code_grep_fallback(&status(), &request, &[]).unwrap();
+    let outcome = SourceGrepOutcome {
+        matches: vec![SourceGrepMatch {
+            path: path.into(),
+            language_id: "c".into(),
+            excerpt: results[0].excerpt.clone(),
+            line_range: results[0].line_range.clone(),
+            byte_range: RepositoryCodeRange { start: 0, end: 17 },
+            is_generated: false,
+        }],
+        degraded_reason: None,
+    };
+    append_code_grep_fallback(&status(), &request, &mut results, &plan, outcome);
+    assert_eq!(results.len(), 2);
+    assert_eq!(results[0].byte_range.start, 0);
+    assert_eq!(results[1].byte_range.start, 10);
+    assert!(
+        results[0]
+            .retrieval_layers
+            .contains(&CodeRetrievalLayer::TextFallback)
+    );
+    assert!(
+        !results[1]
+            .retrieval_layers
+            .contains(&CodeRetrievalLayer::TextFallback)
+    );
+}

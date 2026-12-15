@@ -5,9 +5,8 @@ use std::collections::BTreeMap;
 use crate::domain::{
     RepositoryCodeReferenceRecord, RepositoryCodeSymbolRecord,
     code_call_targets::{
-        CgoTarget, call_target_name_candidates, callable_definition_symbol,
-        callable_target_symbol_kind, go_source_path, java_source_path, java_static_target,
-        select_cgo_target,
+        CallTargetMatch, NativeTargets, call_target_name_candidates, callable_definition_symbol,
+        go_source_path, java_source_path, java_static_target,
     },
 };
 
@@ -32,21 +31,18 @@ pub(in crate::code) fn resolve_reference_targets(
             .or_default()
             .push(symbol);
     }
-    let cgo_targets = by_name
+    let native_targets = by_name
         .iter()
-        .map(|(name, symbols)| {
-            (
-                *name,
-                select_cgo_target(symbols.iter().map(|symbol| {
-                    (
-                        *symbol,
-                        symbol.language_id.as_str(),
-                        symbol.kind.as_str(),
-                        symbol.signature.as_str(),
-                        symbol.path.as_str(),
-                    )
-                })),
-            )
+        .filter_map(|(name, symbols)| {
+            let targets = NativeTargets::select(symbols.iter().map(|symbol| {
+                (
+                    symbol.language_id.as_str(),
+                    symbol.kind.as_str(),
+                    symbol.signature.as_str(),
+                    symbol.path.as_str(),
+                )
+            }))?;
+            Some((*name, targets))
         })
         .collect::<BTreeMap<_, _>>();
     for reference in references {
@@ -75,13 +71,16 @@ pub(in crate::code) fn resolve_reference_targets(
             && go_source_path(&reference.path)
             && reference.name.starts_with("C.")
         {
-            match cgo_targets.get(&reference.name[2..]) {
-                Some(CgoTarget::Unique(symbol)) => {
-                    Resolution::Resolved(symbol, reference.name.clone())
+            let leaf = &reference.name[2..];
+            match native_targets.get(leaf).map(|targets| targets.cgo) {
+                Some(CallTargetMatch::Unique(i)) => {
+                    Resolution::Resolved(by_name[leaf][i], reference.name.clone())
                 }
-                Some(CgoTarget::Ambiguous) => Resolution::Ambiguous(reference.name.clone()),
+                Some(CallTargetMatch::Ambiguous) => Resolution::Ambiguous(reference.name.clone()),
                 _ => Resolution::Unresolved,
             }
+        } else if reference.kind == "call" {
+            resolve_call_reference_target(reference, &by_name, &native_targets)
         } else {
             resolve_reference(reference, &by_name, &by_name_and_path)
         };
@@ -121,10 +120,6 @@ fn resolve_reference<'a>(
     by_name: &BTreeMap<&str, Vec<&'a RepositoryCodeSymbolRecord>>,
     by_name_and_path: &BTreeMap<(&str, &str), Vec<&'a RepositoryCodeSymbolRecord>>,
 ) -> Resolution<'a> {
-    if reference.kind == "call" {
-        return resolve_call_reference_target(reference, by_name, by_name_and_path);
-    }
-
     let candidates = by_name
         .get(reference.name.as_str())
         .map(std::vec::Vec::as_slice);
@@ -250,7 +245,7 @@ fn path_in_directory_tree(path: &str, directory: &str) -> bool {
 fn resolve_call_reference_target<'a>(
     reference: &RepositoryCodeReferenceRecord,
     by_name: &BTreeMap<&str, Vec<&'a RepositoryCodeSymbolRecord>>,
-    by_name_and_path: &BTreeMap<(&str, &str), Vec<&'a RepositoryCodeSymbolRecord>>,
+    native_targets: &BTreeMap<&str, NativeTargets>,
 ) -> Resolution<'a> {
     let candidates = call_target_name_candidates(&reference.name, &reference.path);
     let mut ambiguous_target_hint = None;
@@ -258,28 +253,38 @@ fn resolve_call_reference_target<'a>(
     for (position, candidate) in candidates.iter().enumerate() {
         let target_hint = call_target_hint(&reference.name, candidate);
         let has_alias_fallback = position + 1 < candidates.len();
-        match resolve_call_target(
-            candidate,
-            by_name.get(candidate.as_str()).map(std::vec::Vec::as_slice),
-            by_name_and_path
-                .get(&(candidate.as_str(), reference.path.as_str()))
-                .map(std::vec::Vec::as_slice),
-        ) {
-            Resolution::Ambiguous(_) => {
-                if let Some(symbol) = unique_preferred_callable(
-                    by_name.get(candidate.as_str()).map(std::vec::Vec::as_slice),
-                ) {
-                    if has_alias_fallback
-                        && !callable_definition_symbol(&symbol.kind, &symbol.signature)
-                    {
-                        deferred_resolution.get_or_insert((symbol, target_hint));
-                        continue;
-                    }
-                    return Resolution::Resolved(symbol, target_hint);
+        if position > 0 && crate::domain::code_call_targets::rust_source_path(&reference.path) {
+            match native_targets
+                .get(candidate.as_str())
+                .map(|targets| targets.rust_ffi)
+            {
+                Some(CallTargetMatch::Unique(i)) => {
+                    return Resolution::Resolved(by_name[candidate.as_str()][i], target_hint);
                 }
+                Some(CallTargetMatch::Ambiguous) => return Resolution::Ambiguous(target_hint),
+                _ => continue,
+            }
+        }
+        let Some(symbols) = by_name.get(candidate.as_str()) else {
+            continue;
+        };
+        let selection = CallTargetMatch::select_value(
+            &reference.path,
+            symbols.iter().map(|symbol| {
+                (
+                    symbol.language_id.as_str(),
+                    symbol.kind.as_str(),
+                    symbol.signature.as_str(),
+                    symbol.path.as_str(),
+                )
+            }),
+        );
+        match selection {
+            CallTargetMatch::Ambiguous => {
                 ambiguous_target_hint.get_or_insert(target_hint);
             }
-            Resolution::Resolved(symbol, _) => {
+            CallTargetMatch::Unique(index) => {
+                let symbol = symbols[index];
                 if has_alias_fallback
                     && !callable_definition_symbol(&symbol.kind, &symbol.signature)
                 {
@@ -288,7 +293,7 @@ fn resolve_call_reference_target<'a>(
                 }
                 return Resolution::Resolved(symbol, target_hint);
             }
-            Resolution::Unresolved => {}
+            CallTargetMatch::Missing => {}
         }
     }
 
@@ -341,75 +346,11 @@ fn resolve_same_path_reference_target<'a>(
     Resolution::Ambiguous(target_hint.to_owned())
 }
 
-fn resolve_call_target<'a>(
-    target_hint: &str,
-    candidates: Option<&[&'a RepositoryCodeSymbolRecord]>,
-    same_path_candidates: Option<&[&'a RepositoryCodeSymbolRecord]>,
-) -> Resolution<'a> {
-    let Some(candidates) = candidates else {
-        return Resolution::Unresolved;
-    };
-    if !candidates
-        .iter()
-        .any(|candidate| callable_target_symbol_kind(&candidate.kind))
-    {
-        return Resolution::Unresolved;
-    }
-    if candidates.len() == 1 && callable_target_symbol_kind(&candidates[0].kind) {
-        return Resolution::Resolved(candidates[0], target_hint.to_owned());
-    }
-
-    if let Some(same_path) = same_path_candidates.and_then(unique_callable_candidate) {
-        return Resolution::Resolved(same_path, target_hint.to_owned());
-    }
-
-    Resolution::Ambiguous(target_hint.to_owned())
-}
-
 fn unique_candidate<'a>(
     candidates: &[&'a RepositoryCodeSymbolRecord],
 ) -> Option<&'a RepositoryCodeSymbolRecord> {
     match candidates {
         [candidate] => Some(*candidate),
-        _ => None,
-    }
-}
-
-fn unique_callable_candidate<'a>(
-    candidates: &[&'a RepositoryCodeSymbolRecord],
-) -> Option<&'a RepositoryCodeSymbolRecord> {
-    let callable = candidates
-        .iter()
-        .filter(|symbol| callable_target_symbol_kind(&symbol.kind))
-        .copied()
-        .collect::<Vec<_>>();
-    match callable.as_slice() {
-        [candidate] => Some(*candidate),
-        _ => None,
-    }
-}
-
-fn unique_preferred_callable<'a>(
-    candidates: Option<&[&'a RepositoryCodeSymbolRecord]>,
-) -> Option<&'a RepositoryCodeSymbolRecord> {
-    let candidates = candidates?;
-    let definitions = candidates
-        .iter()
-        .filter(|symbol| callable_definition_symbol(&symbol.kind, &symbol.signature))
-        .copied()
-        .collect::<Vec<_>>();
-    match definitions.as_slice() {
-        [symbol] => return Some(*symbol),
-        [_, ..] => return None,
-        [] => {}
-    }
-    let callable = candidates
-        .iter()
-        .filter(|symbol| callable_target_symbol_kind(&symbol.kind))
-        .copied()
-        .collect::<Vec<_>>();
-    match callable.as_slice() {
-        [symbol] => Some(*symbol),
         _ => None,
     }
 }

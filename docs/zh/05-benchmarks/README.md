@@ -18,6 +18,9 @@
 10. [Profile Full Performance And Source Surface Notes](10-profile-all-performance-source-surface-2026-06-04.md)
 11. [Coding-Agent 端到端评测门禁](11-coding-agent-e2e-evaluation.md)
 12. [大仓库索引弹性长预算模型](12-elastic-index-budgets.md)
+13. [快照图谱检索对照记录（2026-12-13）](13-snapshot-graph-retrieval-2026-12-13.md)
+14. [调用位置、符号归属与图谱检索（2026-12-14）](14-call-site-accuracy-and-graph-retrieval-2026-12-14.md)
+15. [代码索引构建耗时与增量更新（2026-12-14）](15-code-index-build-performance-2026-12-14.md)
 
 历史自迭代运行详情已从主目录移入[归档索引](archive/README.md)，避免历史快照与当前 A.4 主记录共享章节编号。
 

@@ -482,9 +482,23 @@ fn parse_impact(tokens: &[String]) -> Result<RepoCommand, CliError> {
 }
 
 fn parse_status(tokens: &[String]) -> Result<RepoCommand, CliError> {
-    Ok(RepoCommand::Status {
-        alias: positional_alias(tokens)?,
-    })
+    let alias = positional_alias(tokens)?;
+    let mut expect_commit = None;
+    let mut required_paths = Vec::new();
+    let mut index = 1;
+    while index < tokens.len() {
+        match tokens[index].as_str() {
+            "--expect-commit" if expect_commit.is_none() => {
+                expect_commit = Some(value_after(tokens, index, "--expect-commit")?);
+            }
+            "--require-path" => required_paths.push(value_after(tokens, index, "--require-path")?),
+            other => return Err(CliError::UnexpectedArgument(other.to_owned())),
+        }
+        index += 2;
+    }
+    crate::domain::CodeRepositoryStatusRequest::new(alias, expect_commit, required_paths)
+        .map(RepoCommand::Status)
+        .map_err(|err| CliError::UnexpectedArgument(err.to_string()))
 }
 
 fn parse_report(tokens: &[String]) -> Result<RepoCommand, CliError> {

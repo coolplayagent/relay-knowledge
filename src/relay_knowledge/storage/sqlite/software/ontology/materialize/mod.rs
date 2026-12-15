@@ -44,27 +44,32 @@ pub(in crate::storage::sqlite::software) fn refresh_projection(
                 ))
             },
         )?;
-    let mut builder = OntologyBuilder::new(repository_id, source_scope.to_owned(), graph_version)?;
-    repository::collect_files(connection, &mut builder)?;
-    repository::collect_components(connection, &mut builder)?;
-    repository::collect_sdk_usages(connection, &mut builder)?;
-    repository::collect_topics(connection, &mut builder)?;
-    lifecycle::collect_build_targets(connection, &mut builder)?;
-    lifecycle::collect_iac_resources(connection, &mut builder)?;
-    lifecycle::collect_design_elements(connection, &mut builder)?;
-    code::collect_api_and_test_symbols(connection, &mut builder)?;
-    code::collect_configurations(connection, &mut builder)?;
+    // Release deduplication and path maps before building validation indexes.
+    let (entities, candidates) = {
+        let mut builder =
+            OntologyBuilder::new(repository_id, source_scope.to_owned(), graph_version)?;
+        repository::collect_files(connection, &mut builder)?;
+        repository::collect_components(connection, &mut builder)?;
+        repository::collect_sdk_usages(connection, &mut builder)?;
+        repository::collect_topics(connection, &mut builder)?;
+        lifecycle::collect_build_targets(connection, &mut builder)?;
+        lifecycle::collect_iac_resources(connection, &mut builder)?;
+        lifecycle::collect_design_elements(connection, &mut builder)?;
+        code::collect_api_and_test_symbols(connection, &mut builder)?;
+        code::collect_configurations(connection, &mut builder)?;
+        (builder.entities, builder.statements)
+    };
 
-    let (statements, report) = reconcile_software_statements(&builder.entities, builder.statements);
+    let (statements, report) = reconcile_software_statements(&entities, candidates);
     let source_coverage = source_coverage(&statements);
     let completeness_basis_points = provenance_completeness(&statements);
     let conflict_count = conflict_count(&statements);
-    persist_entities(connection, &builder.entities)?;
+    persist_entities(connection, &entities)?;
     persist_statements(connection, &statements)?;
     persist_diagnostics(connection, source_scope, &report.diagnostics)?;
 
     Ok(SoftwareOntologyProjection {
-        entities: builder.entities,
+        entities,
         statements,
         diagnostics: report.diagnostics,
         source_coverage,

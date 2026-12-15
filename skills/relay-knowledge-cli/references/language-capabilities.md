@@ -11,6 +11,46 @@ and unproven dynamic receivers do not become direct members. Preserve empty
 directional answers. The 64-type, 1,024-member and 200-call-candidate ceilings
 are explicit budgets; narrow a failed expansion to a member.
 
+For Rust, distinguish `Cache::new`, `Vec::new` and `Self::new`. Read the
+receiver in `edge_target_hint` even when the lookup returns the short member.
+A unique local inherent member can resolve. A trait-qualified receiver,
+a shadowed type or an imported implementation can stay unresolved.
+Use `lang:rust Cache::new` with `symbol` or `definition` to inspect an
+inherent method. The lookup also recognizes enum variants. Check
+[the ownership state](evidence-workflows.md#distinguish-definitions-with-the-same-name)
+before naming a specific type. Verify trait implementations separately.
+
+A native candidate inferred from `ffi`, `bindings`, `libc` or `*_sys`
+requires a separate check of the binding and exported signature before
+claiming an ABI match. For a Rust instance call like `client.fetch()`, use
+the byte range for `fetch` and the hint for its receiver. A lower count after
+reindexing may reflect the removal of a duplicate receiver span.
+For `(hooks.finish)()`, cite the field `finish`. In `factory()()` the
+named call is `factory`. An immediately invoked closure has no outer
+named target. Check calls inside the closure separately. If the index
+attributes the entire body to its last identifier, verify the fact version
+and check whether an authorized rebuild has completed.
+
+Distinguish `render!()` from `render()`. The byte range covers the terminal
+identifier. A hint such as `crate::render!` records a macro call. A bare
+macro can bind to a preceding visible `macro_rules!` definition in the same
+file. Check conditional definitions, exports, imported paths and expansion
+in the source. A qualified macro stays unresolved even when a function
+has the same name. The hint `<macro>!` indicates a long selector.
+
+For Python, `client.fetch().fetch()` has two terminal `fetch` ranges.
+Check the receiver hint to tell them apart. `factory()()` has one named
+call. For `handlers[choose()]()`, follow `choose` and inspect the container
+before attributing an invocation to a particular callback. A call to
+`type` in `type(obj).field = value` is distinct from a type alias.
+
+For PHP, `handler(...)` obtains a callable and `handler(...$items)` invokes it.
+Keep the namespace or receiver from the hint when checking a member. For
+Ruby, check local assignments and block parameters before interpreting a
+bare identifier as a call. For Swift, read the selector just before the
+argument list, including in a chain or the right operand of an expression.
+A repeated name on one line can have several distinct byte ranges.
+
 For `repo feature-flags --source`, use the CLI help's canonical identifier:
 `java`, `python`, `javascript`, `jsx`, `typescript`, `tsx`, `c`, `cpp`,
 `csharp`, `rust`, `go`, `kotlin`, `scala`, `ruby`, `php`, `swift`, `starlark`
@@ -30,10 +70,16 @@ runtime values: Python/JS Boolean conversion of the string `false` differs
 from C# Boolean parsing. Do not generalize Java inheritance or package rules
 to another language.
 
-After this extraction upgrade, rebuild through `repo index` or `repo update`.
-Fact version `config-registry-v56-portable-evidence-source-io-isolation-v1` and deferred query-index
+A previous extraction version can yield `invalid_scope` even at a matching
+commit with `state=fresh`. Check registration and active tasks first. Rebuild
+an authorized scope with `repo index <alias> --ref <full-sha>`, then recheck
+`readiness.ready` after the task publishes.
+Fact version `config-registry-v56-portable-evidence-source-io-isolation-v1-rust-qualified-calls-v1-okf-v1-call-sites-v6` and deferred query-index
 plan v5 prevent old indexes from claiming the new capability. Retain normal
 durable tasks, leases, checkpoints and status reporting during recovery.
+Rebuild v5 scopes once for accurate long-function excerpts. Compare the call
+byte range with the retained window. The declaration may extend past that
+window. A missing excerpt alone cannot rule out an indexed call.
 
 Cross-file evidence has language-specific limits. JS/TS imports require a
 matching export and explicit source extension. Rust imports require indexed
@@ -76,6 +122,13 @@ Repository and request language rules both apply, including their shared manifes
 Scope reuse also requires the requested evidence languages to be covered; shared manifest paths alone are insufficient. cgo keeps lossy or incomplete linkage signatures unresolved. C++ recovered decorated classes use their complete declaration identity; macro namespace wrappers remain opaque. Detached member ownership can use already resolved conditional angle-bracket includes, within the existing 64-target and writer budgets.
 
 Shared JVM manifests retain distinct Java/Kotlin/Scala evidence. POM dependency coordinates are read structurally even on one line; arbitrary plugin configuration is not a dependency declaration. XML event errors detected by the reader, ambiguous coordinates or bounded-reader exhaustion fail the index task explicitly, so an unsuccessful run must not be interpreted as no dependencies. This fragment reader does not validate the complete POM/XML document structure.
+
+For Java chains such as `provider().send(item)`, a `callees` result can
+include the original unresolved call and a possible implementation. A hit
+marked `inferred` with both `call_graph` and `definition` points to the
+candidate declaration. Check the factory return type, interface, owning
+class and override in the pinned snapshot. Cite the call site separately.
+A matching name or annotation alone cannot establish runtime dispatch.
 
 Java static type receivers can resolve through package or explicit imports plus AST modifier/ownership proof. Shadowed, inherited or ambiguous bindings remain unresolved; repeated qualified targets are not disambiguated by file proximity. Display signatures alone cannot prove static dispatch.
 

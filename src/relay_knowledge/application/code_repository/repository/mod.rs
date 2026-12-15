@@ -151,11 +151,23 @@ impl RelayKnowledgeService {
 
     pub async fn code_repository_status(
         &self,
-        selector: CodeRepositorySelector,
+        request: impl Into<crate::domain::CodeRepositoryStatusRequest>,
         context: RequestContext,
     ) -> Result<CodeRepositoryStatusResponse, ApiError> {
+        let request = request.into();
         let store = self.store().await.map_err(storage_api_error)?;
-        let status = required_code_repository(store.as_ref(), &selector.repository).await?;
+        let status = required_code_repository(store.as_ref(), &request.repository).await?;
+        let mut readiness = request.readiness(&status);
+        if let Some(check) = &mut readiness
+            && check.needs_path_lookup()
+            && let Some(scope) = &status.last_indexed_scope_id
+        {
+            let files = store
+                .indexed_code_paths_for_scope(scope.clone(), check.unverified_paths.clone())
+                .await
+                .map_err(storage_api_error)?;
+            check.record_indexed_paths(&files);
+        }
         recover_code_index_task_leases(&store, now_millis()).await?;
         let active_task = store
             .active_code_index_task(status.repository_id.clone())
@@ -173,6 +185,7 @@ impl RelayKnowledgeService {
             .map_err(storage_api_error)?;
 
         Ok(CodeRepositoryStatusResponse {
+            readiness,
             metadata: ApiMetadata::graph_only(&context, graph_version),
             status,
             active_task,

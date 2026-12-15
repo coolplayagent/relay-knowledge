@@ -414,6 +414,21 @@ async fn default_code_repository_methods_are_bounded_and_explicit() {
         "software global projection for source scope 'scope' is unavailable",
     );
     assert_unavailable(
+        store
+            .refresh_software_global_status_with_fence(
+                "scope".to_owned(),
+                CodeIndexPublicationFence {
+                    repository_id: "repo".into(),
+                    task_id: "task".into(),
+                    lease_owner: "owner".into(),
+                    attempt_count: 1,
+                    generation: 1,
+                },
+            )
+            .await,
+        "attempt-scoped software projection for task 'task' scope 'scope' is unavailable",
+    );
+    assert_unavailable(
         store.software_global_projection(software.clone()).await,
         "software global projection for repository 'repo' is unavailable",
     );
@@ -558,5 +573,77 @@ fn code_index_batch() -> CodeIndexBatch {
         routes: Vec::new(),
         chunks: Vec::new(),
         diagnostics: Vec::new(),
+    }
+}
+
+#[tokio::test]
+async fn code_index_persistence_performance_suite_fenced_pages_share_one_immutable_delta() {
+    let snapshot = CodeIndexSnapshot {
+        repository_id: "repo".into(),
+        source_scope: "scope".into(),
+        base_resolved_commit_sha: Some("base".into()),
+        resolved_commit_sha: "commit".into(),
+        tree_hash: "tree".into(),
+        path_filters: vec!["src".into()],
+        language_filters: vec![],
+        full_replace: false,
+        changed_path_count: 2,
+        skipped_unchanged_count: 0,
+        deleted_paths: vec!["src/旧文件.rs".into(), "src/\\\"line\n.rs".into()],
+        tombstones: vec![],
+        files: vec![],
+        symbols: vec![],
+        references: vec![],
+        imports: vec![],
+        calls: vec![],
+        dependencies: vec![],
+        feature_flags: vec![],
+        framework_nodes: vec![],
+        framework_edges: vec![],
+        routes: vec![],
+        chunks: vec![],
+        workspaces: vec![],
+        diagnostics: vec![],
+    };
+    let bytes = serde_json::to_vec(&snapshot).unwrap();
+    let expected = format!(
+        "code-incremental-delta:{:016x}",
+        crate::identity::stable_hash64(&bytes)
+    );
+    let input = CodeIndexPublicationInput::from(snapshot);
+    let digest = input.delta_digest().unwrap();
+    assert_eq!(digest, expected);
+    for _ in 0..128 {
+        let page = input.clone();
+        assert!(std::ptr::eq(&*input, &*page));
+        assert!(std::ptr::eq(digest, page.delta_digest().unwrap()));
+    }
+    let mut detached = input.clone().into_owned().await.unwrap();
+    assert_eq!(detached, *input);
+    detached.deleted_paths.swap(0, 1);
+    assert_ne!(
+        CodeIndexPublicationInput::from(detached)
+            .delta_digest()
+            .unwrap(),
+        digest
+    );
+    assert_eq!(input.delta_digest().unwrap(), expected);
+
+    // Both shared and unique inputs must still route to the fenced API in a
+    // store that only implements the old owned-snapshot contract.
+    let fence = CodeIndexPublicationFence {
+        repository_id: "repo".into(),
+        task_id: "task".into(),
+        lease_owner: "owner".into(),
+        attempt_count: 1,
+        generation: 1,
+    };
+    for page in [input.clone(), input] {
+        assert_unavailable(
+            MinimalCodeRepositoryStore
+                .apply_code_index_snapshot_page(page, fence.clone())
+                .await,
+            "attempt-scoped snapshot publication for task 'task' scope 'scope' is unavailable",
+        );
     }
 }

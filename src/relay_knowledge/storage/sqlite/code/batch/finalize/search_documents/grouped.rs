@@ -91,14 +91,7 @@ pub(in crate::storage::sqlite::code::batch) fn initialize_reference_search_progr
         initial_control_bytes,
     )?;
     transaction.execute(
-        "INSERT INTO code_repository_reference_search_progress (
-             source_scope, projection_version, stage, completed_page_ordinal, cleanup_cursor_rowid,
-             cleanup_cursor_record_id,
-             discovery_cursor_reference_id, build_cursor_group_id,
-             expected_reference_count, cleanup_total_count, discovered_reference_count,
-             discovered_group_count, build_total_count, cleaned_count, built_count,
-             page_document_limit, page_byte_limit
-         ) VALUES (?1, ?2, 'cleanup', 0, NULL, NULL, NULL, NULL, ?3, 0, 0, 0, 0, 0, 0, ?4, ?5)",
+        sql::INITIALIZE_PROGRESS,
         params![
             source_scope,
             REFERENCE_SEARCH_PROJECTION_VERSION,
@@ -415,9 +408,9 @@ fn upsert_discovery_page(
     let mut page_group_count = 0usize;
     let mut new_group_count = 0usize;
     while let Some(row) = rows.next()? {
-        let group_id = row.get::<_, String>(0)?;
+        let created = row.get::<_, bool>(0)?;
         page_group_count = checked_add(page_group_count, 1, "page group count")?;
-        if previous_cursor.is_none_or(|cursor| group_id.as_str() > cursor) {
+        if created {
             new_group_count = checked_add(new_group_count, 1, "new group count")?;
         }
     }
@@ -466,8 +459,13 @@ fn advance_build(
         require_single_progress_update(source_scope, deleted)?;
         return Ok(ReferenceSearchAdvance::Complete);
     };
-    let inserted_search =
-        insert_group_search_page(transaction, source_scope, &progress, last_cursor)?;
+    let inserted_search = insert_group_search_page(
+        transaction,
+        source_scope,
+        &progress,
+        last_cursor,
+        plan.row_count,
+    )?;
     if inserted_search != plan.row_count {
         return Err(StorageError::Invariant(format!(
             "reference-search build for scope '{source_scope}' did not insert its exact bounded FTS page"
@@ -629,8 +627,9 @@ fn insert_group_search_page(
     source_scope: &str,
     progress: &Progress,
     planned_last_cursor: &str,
+    row_count: usize,
 ) -> Result<usize, StorageError> {
-    require_consecutive_search_rowids(transaction)?;
+    require_consecutive_search_rowids(transaction, row_count)?;
     let inserted = match progress.build_cursor_group_id.as_deref() {
         Some(cursor) => transaction.execute(
             sql::BUILD_INSERT_SEARCH_AFTER,
@@ -688,41 +687,32 @@ fn load_progress(
     source_scope: &str,
 ) -> Result<Progress, StorageError> {
     transaction
-        .query_row(
-            "SELECT projection_version, stage, completed_page_ordinal, cleanup_cursor_rowid,
-                    cleanup_cursor_record_id, discovery_cursor_reference_id, build_cursor_group_id,
-                    expected_reference_count, cleanup_total_count,
-                    discovered_reference_count, discovered_group_count, build_total_count,
-                    cleaned_count, built_count, page_document_limit, page_byte_limit
-             FROM code_repository_reference_search_progress WHERE source_scope = ?1",
-            params![source_scope],
-            |row| {
-                let stage = match row.get::<_, String>(1)?.as_str() {
-                    "cleanup" => CodeReferenceSearchRebuildStage::Cleanup,
-                    "discover" => CodeReferenceSearchRebuildStage::Discover,
-                    "build" => CodeReferenceSearchRebuildStage::Build,
-                    _ => return Err(rusqlite::Error::InvalidQuery),
-                };
-                Ok(Progress {
-                    projection_version: row.get(0)?,
-                    stage,
-                    completed_page_ordinal: row.get(2)?,
-                    cleanup_cursor_rowid: row.get(3)?,
-                    cleanup_cursor_record_id: row.get(4)?,
-                    discovery_cursor_reference_id: row.get(5)?,
-                    build_cursor_group_id: row.get(6)?,
-                    expected_reference_count: row.get(7)?,
-                    cleanup_total_count: row.get(8)?,
-                    discovered_reference_count: row.get(9)?,
-                    discovered_group_count: row.get(10)?,
-                    build_total_count: row.get(11)?,
-                    cleaned_count: row.get(12)?,
-                    built_count: row.get(13)?,
-                    page_document_limit: row.get(14)?,
-                    page_byte_limit: row.get(15)?,
-                })
-            },
-        )
+        .query_row(sql::LOAD_PROGRESS, params![source_scope], |row| {
+            let stage = match row.get::<_, String>(1)?.as_str() {
+                "cleanup" => CodeReferenceSearchRebuildStage::Cleanup,
+                "discover" => CodeReferenceSearchRebuildStage::Discover,
+                "build" => CodeReferenceSearchRebuildStage::Build,
+                _ => return Err(rusqlite::Error::InvalidQuery),
+            };
+            Ok(Progress {
+                projection_version: row.get(0)?,
+                stage,
+                completed_page_ordinal: row.get(2)?,
+                cleanup_cursor_rowid: row.get(3)?,
+                cleanup_cursor_record_id: row.get(4)?,
+                discovery_cursor_reference_id: row.get(5)?,
+                build_cursor_group_id: row.get(6)?,
+                expected_reference_count: row.get(7)?,
+                cleanup_total_count: row.get(8)?,
+                discovered_reference_count: row.get(9)?,
+                discovered_group_count: row.get(10)?,
+                build_total_count: row.get(11)?,
+                cleaned_count: row.get(12)?,
+                built_count: row.get(13)?,
+                page_document_limit: row.get(14)?,
+                page_byte_limit: row.get(15)?,
+            })
+        })
         .optional()?
         .ok_or_else(|| {
             StorageError::Invariant(format!(

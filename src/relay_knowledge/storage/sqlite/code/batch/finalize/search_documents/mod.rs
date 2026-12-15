@@ -2,13 +2,18 @@
 
 use std::collections::BTreeMap;
 
-use rusqlite::{Transaction, params};
+use rusqlite::{Transaction, functions::FunctionFlags, params};
+
+use super::call_pages::{CallInput, CallPages};
 
 use crate::{domain::CodeIndexResourceBudget, storage::StorageError};
 
 use super::super::super::{
     SearchDocumentInserter,
-    search::{ReferenceSearchGroupStorage, delete_search_documents_for_kind},
+    search::{
+        ReferenceSearchGroupStorage, delete_search_documents_for_kind, persist_search_metadata,
+        require_consecutive_search_rowids, search_document_content,
+    },
 };
 
 #[cfg(test)]
@@ -283,58 +288,63 @@ pub(super) fn rebuild_import_search_documents(
     Ok(())
 }
 
+// INSERT ... SELECT streams the projection through SQLite. Limit the number
+// of rows between FTS ownership checks even on large user-configured budgets.
+const CALL_SEARCH_PAGE_ROWS: usize = 8_192;
+
 pub(super) fn rebuild_call_search_documents(
     transaction: &Transaction<'_>,
     source_scope: &str,
+    row_budget: usize,
 ) -> Result<(), StorageError> {
-    delete_search_documents_for_kind(transaction, source_scope, "call")?;
-    let mut select = transaction.prepare(
-        "
-        SELECT call.call_id, call.path, coalesce(file.language_id, ''),
-               coalesce(call.caller_name, ''), call.callee_name,
-               coalesce(call.target_hint, ''), coalesce(caller.signature, ''),
-               coalesce(callee.signature, '')
-        FROM code_repository_calls call
-        LEFT JOIN code_repository_files file
-          ON file.source_scope = call.source_scope
-         AND file.path = call.path
-        LEFT JOIN code_repository_symbols caller
-          ON caller.source_scope = call.source_scope
-         AND caller.symbol_snapshot_id = call.caller_symbol_snapshot_id
-        LEFT JOIN code_repository_symbols callee
-          ON callee.source_scope = call.source_scope
-         AND callee.symbol_snapshot_id = call.callee_symbol_snapshot_id
-        WHERE call.source_scope = ?1
-        ",
+    let mut pages = CallPages::new(
+        transaction,
+        source_scope,
+        CallInput::Calls,
+        (row_budget / 2).min(CALL_SEARCH_PAGE_ROWS),
     )?;
-    let mut rows = select.query(params![source_scope])?;
-    let mut inserter = SearchDocumentInserter::new(transaction)?;
-    while let Some(row) = rows.next()? {
-        let record_id = row.get::<_, String>(0)?;
-        let path = row.get::<_, String>(1)?;
-        let language_id = row.get::<_, String>(2)?;
-        let caller_name = row.get::<_, String>(3)?;
-        let callee_name = row.get::<_, String>(4)?;
-        let target_hint = row.get::<_, String>(5)?;
-        let caller_signature = row.get::<_, String>(6)?;
-        let callee_signature = row.get::<_, String>(7)?;
-        inserter.insert(
-            source_scope,
-            "call",
-            &record_id,
-            &path,
-            &language_id,
-            [
-                caller_name.as_str(),
-                callee_name.as_str(),
-                target_hint.as_str(),
-                caller_signature.as_str(),
-                callee_signature.as_str(),
-                path.as_str(),
-            ],
-        )?;
+    delete_search_documents_for_kind(transaction, source_scope, "call")?;
+    // Keep the canonical field order and Unicode whitespace rules without
+    // copying all six fields into owned strings for every document.
+    transaction.create_scalar_function(
+        "code_call_search_content",
+        6,
+        FunctionFlags::SQLITE_UTF8
+            | FunctionFlags::SQLITE_DETERMINISTIC
+            | FunctionFlags::SQLITE_DIRECTONLY,
+        |context| {
+            let mut fields = [""; 6];
+            for (index, field) in fields.iter_mut().enumerate() {
+                *field = context.get_raw(index).as_str()?;
+            }
+            Ok(search_document_content("call", fields))
+        },
+    )?;
+    let mut insert = pages.prepare(
+        "INSERT INTO code_repository_search (
+             source_scope, document_kind, record_id, path, language_id, content
+         )
+         SELECT fact.source_scope, 'call', fact.call_id, fact.path,
+                coalesce(file.language_id, ''),
+                code_call_search_content(
+                    coalesce(fact.caller_name, ''), fact.callee_name,
+                    coalesce(fact.target_hint, ''), coalesce(caller.signature, ''),
+                    coalesce(callee.signature, ''), fact.path
+                )",
+        "LEFT JOIN code_repository_files file
+           ON file.source_scope = fact.source_scope AND file.path = fact.path
+         LEFT JOIN code_repository_symbols caller
+           ON caller.source_scope = fact.source_scope
+          AND caller.symbol_snapshot_id = fact.caller_symbol_snapshot_id
+         LEFT JOIN code_repository_symbols callee
+           ON callee.source_scope = fact.source_scope
+          AND callee.symbol_snapshot_id = fact.callee_symbol_snapshot_id",
+        "",
+    )?;
+    while let Some(page) = pages.next_page()? {
+        require_consecutive_search_rowids(transaction, page.count)?;
+        let inserted = insert.execute(params![source_scope, page.first, page.last])?;
+        persist_search_metadata(transaction, page.count, inserted)?;
     }
-    inserter.finish()?;
-
     Ok(())
 }

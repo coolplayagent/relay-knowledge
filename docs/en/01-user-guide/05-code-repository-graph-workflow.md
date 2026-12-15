@@ -106,6 +106,8 @@ Fresh full indexes still return a completed `summary` immediately. Freshness che
 
 ## 5.4 Query Symbols and Relationships
 
+One line can contain several calls such as `step(x) + step(y)`. Use `repo query --kind references` to locate occurrences and `callers` or `callees` to check direction, target and resolution. Within the same snapshot and path, distinguish selectors by `byte_range`. Offsets count UTF-8 bytes from zero and exclude the end. Read the blob at that commit with its original line endings. The `line_range` may cover the enclosing caller. Typed queries show different excerpt windows first and use remaining slots for other sites within a window. The returned count does not measure all calls.
+
 Short type-name call queries use indexed type and direct-member ownership across the languages in the capability matrix below. `--query B --kind callers` aggregates incoming edges to B, its constructors and direct methods; `--kind callees` aggregates their outgoing edges. Results retain the actual caller/callee methods and call sites. For `A.main` calling `B.process()`, B callers returns `main calls process`; A callers does not incorrectly return that outgoing edge merely because its text mentions A. A matched class with no edges in the requested direction returns empty without full-text broadening.
 
 This aggregation applies to short type names with `callers` or `callees`; names match case-sensitively. Hybrid and qualified-name queries retain their existing behavior. Persisted ownership separates language and module identities; nested types and local functions do not contribute to their enclosing type. Inherited members and dynamic dispatch are not guessed. Unresolved outgoing edges retain their status. `--query B.process` continues to query a specific method. Path, language, generated-file and inline filters apply before call-candidate limits; paths constrain call sites, so callers may be outside the selected type file.
@@ -137,6 +139,8 @@ relay-knowledge repo query repo --query retry_policy --kind callees --format jso
 relay-knowledge repo query repo --query crate::retry_policy --kind imports --format json
 relay-knowledge repo query repo --query serde --kind sbom --format json
 ```
+
+For a complete name containing spaces, such as a Markdown heading, use `repo query repo --kind symbol --query "Build and test" --format json`. When the query has no scoped identifier, the engine checks the complete name in the current scope. A miss, an empty filtered result or an incomplete window still triggers full-text retrieval. Use `hybrid` to explore a topic.
 
 Agents can also put structured filters inside `--query`, for example
 `--query "kind:function,method lang:rust path:storage name:query search_code"`.
@@ -254,7 +258,7 @@ relay-knowledge repo index repo --ref main --format json
 relay-knowledge repo update repo --base main --head HEAD --format json
 ```
 
-The incremental path reads `git diff --name-status --find-renames -z` and rebuilds only added, modified, copied, renamed, or type-changed files. Deleted and renamed source paths are removed from the cloned base index, while rename lineage is kept as a tombstone.
+The incremental path reads `git diff --no-ext-diff --raw --no-abbrev --find-renames -z` and rebuilds only added, modified, copied, renamed, or type-changed files. Deleted and renamed source paths are removed from the cloned base index, while rename lineage is kept as a tombstone.
 
 After successful publication, retention keeps the union of the active scope and a rolling window of the two latest successful publications (normally including active), the latest successful incremental predecessor, the clean base of any active worktree overlay, plus every unfinished task target/base and repository-set member pin. One older scope is atomically marked `retiring` and excluded from reads. Each maintenance transaction then advances one durable scope-GC phase, whose physical deletion of code graph facts, FTS/search documents, software projections, checkpoints, workspace state, or scope metadata is capped at 512 rows in aggregate across affected application tables. Same-tree commits share content under a bounded 256-row commit-alias window. Finished task history is bounded to 128 successful and 64 failed/dead-letter/cancelled rows per repository, preserving the latest success for each retained scope. `repo status` reports pending GC phase/progress/errors. A pruned historical ref requires full `repo index` before query or incremental reuse.
 
@@ -429,7 +433,17 @@ Configuration analysis reuses the indexing syntax tree. The following is the fin
 
 Cross-file bindings are confined to the authorized repository snapshot and require explicit import, type or native module evidence. Environment variables and property keys have independent namespaces. A common spelling alone never joins symbols from different code languages. Dynamic keys, external providers, reassignment, shadowing, unsupported wrappers and exhausted resolution depth must be treated as unresolved or incomplete evidence. `analysis_complete=false` prevents absence conclusions. Defaults describe observed static evidence; they do not predict runtime values. For example, converting the string `"false"` with Python `bool` or JavaScript `Boolean` yields `true`, while C# `bool.Parse` yields `false`.
 
-Code fact version `config-registry-v56-portable-evidence-source-io-isolation-v1` requires rebuilding older indexes through the durable repository indexing task. The deferred query-index plan is version 5; it preserves the v4 ownership and language/file indexes and appends configuration identity/source-key and caller/callee identity indexes (ordinals 19–22). Existing v1–v4 checkpoints retain their prefix checks during recovery. CLI, HTTP and MCP continue to use the same service contract and configuration budgets.
+Code fact version `config-registry-v56-portable-evidence-source-io-isolation-v1-rust-qualified-calls-v1-okf-v1-call-sites-v6` requires rebuilding older indexes through the durable repository indexing task. Include v5 scopes so excerpts reflect the retained source range and later calls can use additional windows within the file budget. Even at the same Git commit, verify `repo status repo --expect-commit <full-sha> --format json`. A publication can still read `fresh` while `readiness.reasons` includes `invalid_scope`. After checking registration and pending work, run `repo index repo --ref <full-sha>` in the authorized scope and repeat the check.
+
+Rust can have both `emit!()` and `emit()`. Use `edge_target_hint` to distinguish `emit!`, `pkg::emit!` and `emit`. The byte range covers the macro identifier. Its path and exclamation mark appear in the hint. A preceding, unconditional `macro_rules!` definition in scope in that file can supply the target. Qualified or imported macros remain unresolved. They provide no evidence that a function with the same name ran.
+
+For Python `client.fetch()`, expect one call site covering `fetch`. Read `edge_target_hint` for its receiver. In `callbacks[choose()]()`, the inner call is `choose()`. Identifying the selected callback needs further evidence.
+
+When names collide, check the owner and declaration range with `repo query --kind definition`, then use the same `--ref` and `--path` for `--kind callees`. Several classes can define the same method in one file. For a text match with `text_fallback` and no symbol ID, read the complete declaration at that commit. If the call falls outside the intended method, inspect the other candidates. If the class is known, use the qualified name on both reads, for example `--query 'lang:python Pump.run'`. Verify the owner and name in `canonical_symbol_id` before checking the call against the declaration range.
+
+Rust call sites preserve the receiver in `target_hint`. A call such as `Vec::new()` can appear in a search for `new` without a resolved edge to a local constructor. Inspect the owner, path and declaration range before relying on the target. See [call extraction](../03-architecture-specs/12-tree-sitter-extraction-and-incremental-indexing.md).
+
+The deferred query-index plan is version 5. It preserves the v4 ownership and language/file indexes and appends configuration identity/source-key and caller/callee identity indexes (ordinals 19–22). Existing v1–v4 checkpoints retain their prefix checks during recovery. CLI, HTTP and MCP continue to use the same service contract and configuration budgets.
 
 ### Cross-file evidence and limits
 

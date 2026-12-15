@@ -71,7 +71,8 @@ pub(super) fn plan_code_grep_fallback(
     results: &[CodeRetrievalHit],
 ) -> Option<CodeGrepFallbackPlan> {
     let commit = source_fallback_commit(status)?;
-    if !request.query_kind_filters.is_empty() {
+    // Source lines containing the member name cannot prove an impl owner.
+    if !request.query_kind_filters.is_empty() || request.rust_type_member().is_some() {
         return None;
     }
     let path_filters =

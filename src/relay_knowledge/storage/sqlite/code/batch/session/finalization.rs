@@ -315,9 +315,8 @@ fn advance_transaction(
             finalize::phases::RESOLVE_REFERENCES,
         );
     }
-    let mut symbol_cache = finalize::phases::FinalizeSymbolCache::default();
     if finalization_phase_pending(checkpoint_state, finalize::phases::RESOLVE_IMPORTS)? {
-        finalize::phases::resolve_imports(transaction, &session.source_scope, &mut symbol_cache)?;
+        finalize::phases::resolve_imports(transaction, &session.source_scope)?;
         return mark_phase_pending(
             transaction,
             session,
@@ -355,7 +354,11 @@ fn advance_transaction(
                     })?;
             return mark_phase_pending(transaction, session, checkpoint_state, &state);
         }
-        finalize::phases::resolve_call_targets(transaction, &session.source_scope)?;
+        finalize::phases::resolve_call_targets(
+            transaction,
+            &session.source_scope,
+            session.resource_budget.max_rows_per_batch,
+        )?;
         return mark_phase_pending(
             transaction,
             session,
@@ -415,7 +418,7 @@ fn advance_transaction(
             transaction,
             &session.source_scope,
             &session.repository_id,
-            &mut symbol_cache,
+            session.resource_budget,
         )?;
         return mark_phase_pending(
             transaction,

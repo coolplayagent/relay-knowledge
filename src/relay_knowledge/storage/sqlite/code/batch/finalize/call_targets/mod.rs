@@ -1,14 +1,14 @@
 //! Resolves call references against bounded callable-symbol candidates.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 
 use rusqlite::{Transaction, params};
 
+use super::call_pages::{CallInput, CallPages};
 use crate::{
     domain::code_call_targets::{
-        CgoTarget, call_target_name_candidates, callable_definition_symbol,
+        CallTargetMatch, NativeTargets, call_target_name_candidates, callable_definition_symbol,
         callable_target_symbol_kind, go_source_path, java_source_path, java_static_target,
-        select_cgo_target,
     },
     storage::StorageError,
 };
@@ -17,15 +17,30 @@ use crate::{
 #[path = "mod_tests.rs"]
 mod tests;
 
+// Drain the active SELECT before mutating the same table. Both lookup keys
+// (rowid and reference_id) remain unchanged throughout resolution.
+const TARGET_PAGE_ROWS: usize = 1_024;
+
 pub(super) fn resolve_references(
     transaction: &Transaction<'_>,
     source_scope: &str,
+    row_budget: usize,
 ) -> Result<(), StorageError> {
-    let index = CallTargetIndex::load(transaction, source_scope)?;
-    let references = load_call_references(transaction, source_scope)?;
-    if references.is_empty() {
-        return Ok(());
-    }
+    let mut pages = CallPages::new(
+        transaction,
+        source_scope,
+        CallInput::References,
+        row_budget.min(TARGET_PAGE_ROWS),
+    )?;
+    let mut select = pages.prepare(
+        "SELECT reference_id, path, name, target_symbol_snapshot_id, target_hint,
+                resolution_state, confidence_basis_points, confidence_tier",
+        "",
+        "AND kind = 'call'
+         AND (target_hint IS NULL OR confidence_tier NOT IN ('extracted', 'exact'))",
+    )?;
+    let mut index = None;
+    let mut references = Vec::new();
     let mut update = transaction.prepare(
         "
         UPDATE code_repository_references
@@ -37,59 +52,78 @@ pub(super) fn resolve_references(
         WHERE source_scope = ?1 AND reference_id = ?2
         ",
     )?;
-    for reference in references {
-        if matches!(reference.confidence_tier.as_str(), "extracted" | "exact")
-            && reference.target_hint.is_some()
-        {
+    while let Some(page) = pages.next_page()? {
+        let rows = select.query_map(params![source_scope, page.first, page.last], |row| {
+            Ok(CallReference {
+                reference_id: row.get(0)?,
+                path: row.get(1)?,
+                name: row.get(2)?,
+                target_symbol_snapshot_id: row.get(3)?,
+                target_hint: row.get(4)?,
+                resolution_state: row.get(5)?,
+                confidence_basis_points: row.get(6)?,
+                confidence_tier: row.get(7)?,
+            })
+        })?;
+        for row in rows {
+            references.push(row?);
+        }
+        if references.is_empty() {
             continue;
         }
-        match index.resolve(&reference.name, &reference.path) {
-            TargetResolution::Resolved(symbol, target_hint) => {
-                update.execute(params![
-                    source_scope,
-                    reference.reference_id,
-                    symbol.symbol_snapshot_id,
-                    target_hint,
-                    "resolved",
-                    8_000_u16,
-                    "inferred"
-                ])?;
-            }
-            TargetResolution::Ambiguous(target_hint) => {
-                if index.should_keep_existing_resolution(&reference)
-                    || reference.is_ambiguous_baseline(&target_hint)
-                {
-                    continue;
+        let index = match &index {
+            Some(index) => index,
+            None => index.insert(CallTargetIndex::load(transaction, source_scope)?),
+        };
+        for reference in references.drain(..) {
+            match index.resolve(&reference.name, &reference.path) {
+                TargetResolution::Resolved(symbol, target_hint) => {
+                    update.execute(params![
+                        source_scope,
+                        reference.reference_id,
+                        symbol.symbol_snapshot_id,
+                        target_hint,
+                        "resolved",
+                        8_000_u16,
+                        "inferred"
+                    ])?;
                 }
-                update.execute(params![
-                    source_scope,
-                    reference.reference_id,
-                    Option::<String>::None,
-                    target_hint,
-                    "ambiguous",
-                    5_000_u16,
-                    "ambiguous"
-                ])?;
-            }
-            TargetResolution::Unresolved => {
-                if index.should_keep_existing_resolution(&reference)
-                    || reference.is_unresolved_baseline()
-                {
-                    continue;
+                TargetResolution::Ambiguous(target_hint) => {
+                    if index.should_keep_existing_resolution(&reference)
+                        || reference.is_ambiguous_baseline(&target_hint)
+                    {
+                        continue;
+                    }
+                    update.execute(params![
+                        source_scope,
+                        reference.reference_id,
+                        Option::<String>::None,
+                        target_hint,
+                        "ambiguous",
+                        5_000_u16,
+                        "ambiguous"
+                    ])?;
                 }
-                update.execute(params![
-                    source_scope,
-                    reference.reference_id,
-                    Option::<String>::None,
-                    if java_source_path(&reference.path) {
-                        reference.target_hint.as_deref().unwrap_or(&reference.name)
-                    } else {
-                        &reference.name
-                    },
-                    "unresolved",
-                    2_500_u16,
-                    "ambiguous"
-                ])?;
+                TargetResolution::Unresolved => {
+                    if index.should_keep_existing_resolution(&reference)
+                        || reference.is_unresolved_baseline()
+                    {
+                        continue;
+                    }
+                    update.execute(params![
+                        source_scope,
+                        reference.reference_id,
+                        Option::<String>::None,
+                        if java_source_path(&reference.path) {
+                            reference.target_hint.as_deref().unwrap_or(&reference.name)
+                        } else {
+                            &reference.name
+                        },
+                        "unresolved",
+                        2_500_u16,
+                        "ambiguous"
+                    ])?;
+                }
             }
         }
     }
@@ -99,9 +133,9 @@ pub(super) fn resolve_references(
 
 struct CallTargetIndex {
     java_targets: BTreeMap<String, Vec<CallTargetSymbol>>,
-    cgo_targets: BTreeMap<String, CgoTarget<String>>,
+    native_targets: BTreeMap<String, NativeTargets>,
     by_name: BTreeMap<String, Vec<CallTargetSymbol>>,
-    by_snapshot_id: BTreeMap<String, CallTargetSymbol>,
+    callable_snapshot_ids: HashSet<String>,
 }
 
 #[derive(Clone)]
@@ -124,8 +158,8 @@ struct CallReference {
     confidence_tier: String,
 }
 
-enum TargetResolution {
-    Resolved(CallTargetSymbol, String),
+enum TargetResolution<'a> {
+    Resolved(&'a CallTargetSymbol, String),
     Ambiguous(String),
     Unresolved,
 }
@@ -173,43 +207,38 @@ impl CallTargetIndex {
             Ok((name, symbol, java_alias))
         })?;
         let mut by_name = BTreeMap::<String, Vec<CallTargetSymbol>>::new();
-        let mut by_snapshot_id = BTreeMap::<String, CallTargetSymbol>::new();
+        let mut callable_snapshot_ids = HashSet::new();
         let mut java_targets = BTreeMap::<String, Vec<CallTargetSymbol>>::new();
         for row in rows {
             let (name, symbol, java_alias) = row?;
             if let Some(name) = java_alias {
                 java_targets.entry(name).or_default().push(symbol.clone());
             }
-            by_snapshot_id.insert(symbol.symbol_snapshot_id.clone(), symbol.clone());
+            if callable_target_symbol_kind(&symbol.kind) {
+                callable_snapshot_ids.insert(symbol.symbol_snapshot_id.clone());
+            }
             by_name.entry(name).or_default().push(symbol);
         }
 
-        let cgo_targets = by_name
+        let native_targets = by_name
             .iter()
-            .map(|(name, symbols)| {
-                let selected = match select_cgo_target(symbols.iter().map(|symbol| {
+            .filter_map(|(name, symbols)| {
+                let targets = NativeTargets::select(symbols.iter().map(|symbol| {
                     (
-                        symbol,
                         symbol.language_id.as_str(),
                         symbol.kind.as_str(),
                         symbol.signature.as_str(),
                         symbol.path.as_str(),
                     )
-                })) {
-                    CgoTarget::Unique(symbol) => {
-                        CgoTarget::Unique(symbol.symbol_snapshot_id.clone())
-                    }
-                    CgoTarget::Missing => CgoTarget::Missing,
-                    CgoTarget::Ambiguous => CgoTarget::Ambiguous,
-                };
-                (name.clone(), selected)
+                }))?;
+                Some((name.clone(), targets))
             })
-            .collect();
+            .collect::<BTreeMap<_, _>>();
         Ok(Self {
             java_targets,
-            cgo_targets,
+            native_targets,
             by_name,
-            by_snapshot_id,
+            callable_snapshot_ids,
         })
     }
 
@@ -219,14 +248,13 @@ impl CallTargetIndex {
             && reference
                 .target_symbol_snapshot_id
                 .as_deref()
-                .and_then(|symbol_id| self.by_snapshot_id.get(symbol_id))
-                .is_some_and(|symbol| callable_target_symbol_kind(&symbol.kind))
+                .is_some_and(|symbol_id| self.callable_snapshot_ids.contains(symbol_id))
     }
 
-    fn resolve(&self, name: &str, reference_path: &str) -> TargetResolution {
+    fn resolve(&self, name: &str, reference_path: &str) -> TargetResolution<'_> {
         if java_source_path(reference_path) && name.contains('.') {
             return match self.java_targets.get(name).map(Vec::as_slice) {
-                Some([symbol]) => TargetResolution::Resolved(symbol.clone(), name.to_owned()),
+                Some([symbol]) => TargetResolution::Resolved(symbol, name.to_owned()),
                 Some([_, _, ..]) => TargetResolution::Ambiguous(name.to_owned()),
                 _ => TargetResolution::Unresolved,
             };
@@ -234,14 +262,11 @@ impl CallTargetIndex {
         if go_source_path(reference_path)
             && let Some(leaf) = name.strip_prefix("C.")
         {
-            return match self.cgo_targets.get(leaf) {
-                Some(CgoTarget::Unique(id)) => self
-                    .by_snapshot_id
-                    .get(id)
-                    .map_or(TargetResolution::Unresolved, |symbol| {
-                        TargetResolution::Resolved(symbol.clone(), name.to_owned())
-                    }),
-                Some(CgoTarget::Ambiguous) => TargetResolution::Ambiguous(name.to_owned()),
+            return match self.native_targets.get(leaf).map(|targets| targets.cgo) {
+                Some(CallTargetMatch::Unique(i)) => {
+                    TargetResolution::Resolved(&self.by_name[leaf][i], name.to_owned())
+                }
+                Some(CallTargetMatch::Ambiguous) => TargetResolution::Ambiguous(name.to_owned()),
                 _ => TargetResolution::Unresolved,
             };
         }
@@ -251,6 +276,24 @@ impl CallTargetIndex {
         for (position, candidate) in candidates.iter().enumerate() {
             let target_hint = call_target_hint(name, candidate);
             let has_alias_fallback = position + 1 < candidates.len();
+            if position > 0 && crate::domain::code_call_targets::rust_source_path(reference_path) {
+                match self
+                    .native_targets
+                    .get(candidate)
+                    .map(|targets| targets.rust_ffi)
+                {
+                    Some(CallTargetMatch::Unique(i)) => {
+                        return TargetResolution::Resolved(
+                            &self.by_name[candidate][i],
+                            target_hint,
+                        );
+                    }
+                    Some(CallTargetMatch::Ambiguous) => {
+                        return TargetResolution::Ambiguous(target_hint);
+                    }
+                    _ => continue,
+                }
+            }
             match self.resolve_candidate(candidate, reference_path) {
                 TargetResolution::Unresolved => {}
                 TargetResolution::Resolved(symbol, _) => {
@@ -276,37 +319,26 @@ impl CallTargetIndex {
         })
     }
 
-    fn resolve_candidate(&self, name: &str, reference_path: &str) -> TargetResolution {
+    fn resolve_candidate(&self, name: &str, reference_path: &str) -> TargetResolution<'_> {
         let Some(symbols) = self.by_name.get(name) else {
             return TargetResolution::Unresolved;
         };
-        if let [symbol] = symbols.as_slice() {
-            if callable_target_symbol_kind(&symbol.kind) {
-                return TargetResolution::Resolved(symbol.clone(), name.to_owned());
-            }
-            return TargetResolution::Unresolved;
+        let selection = CallTargetMatch::select_value(
+            reference_path,
+            symbols.iter().map(|symbol| {
+                (
+                    symbol.language_id.as_str(),
+                    symbol.kind.as_str(),
+                    symbol.signature.as_str(),
+                    symbol.path.as_str(),
+                )
+            }),
+        );
+        match selection {
+            CallTargetMatch::Unique(i) => TargetResolution::Resolved(&symbols[i], name.to_owned()),
+            CallTargetMatch::Ambiguous => TargetResolution::Ambiguous(name.to_owned()),
+            CallTargetMatch::Missing => TargetResolution::Unresolved,
         }
-        if !symbols
-            .iter()
-            .any(|symbol| callable_target_symbol_kind(&symbol.kind))
-        {
-            return TargetResolution::Unresolved;
-        }
-        let same_path = symbols
-            .iter()
-            .filter(|symbol| callable_target_symbol_kind(&symbol.kind))
-            .filter(|symbol| symbol.path == reference_path)
-            .take(2)
-            .cloned()
-            .collect::<Vec<_>>();
-        if let [symbol] = same_path.as_slice() {
-            return TargetResolution::Resolved(symbol.clone(), name.to_owned());
-        }
-        if let Some(symbol) = unique_preferred_callable(symbols) {
-            return TargetResolution::Resolved(symbol, name.to_owned());
-        }
-
-        TargetResolution::Ambiguous(name.to_owned())
     }
 }
 
@@ -316,61 +348,6 @@ fn call_target_hint(reference_name: &str, candidate: &str) -> String {
     } else {
         reference_name.to_owned()
     }
-}
-
-fn unique_preferred_callable(symbols: &[CallTargetSymbol]) -> Option<CallTargetSymbol> {
-    let definitions = symbols
-        .iter()
-        .filter(|symbol| callable_definition_symbol(&symbol.kind, &symbol.signature))
-        .take(2)
-        .cloned()
-        .collect::<Vec<_>>();
-    if let [symbol] = definitions.as_slice() {
-        return Some(symbol.clone());
-    }
-    if !definitions.is_empty() {
-        return None;
-    }
-    let callable = symbols
-        .iter()
-        .filter(|symbol| callable_target_symbol_kind(&symbol.kind))
-        .take(2)
-        .cloned()
-        .collect::<Vec<_>>();
-    match callable.as_slice() {
-        [symbol] => Some(symbol.clone()),
-        _ => None,
-    }
-}
-
-fn load_call_references(
-    transaction: &Transaction<'_>,
-    source_scope: &str,
-) -> Result<Vec<CallReference>, StorageError> {
-    let mut statement = transaction.prepare(
-        "
-        SELECT reference_id, path, name, target_symbol_snapshot_id, target_hint,
-               resolution_state, confidence_basis_points, confidence_tier
-        FROM code_repository_references
-        WHERE source_scope = ?1
-          AND kind = 'call'
-        ",
-    )?;
-    let rows = statement.query_map(params![source_scope], |row| {
-        Ok(CallReference {
-            reference_id: row.get(0)?,
-            path: row.get(1)?,
-            name: row.get(2)?,
-            target_symbol_snapshot_id: row.get(3)?,
-            target_hint: row.get(4)?,
-            resolution_state: row.get(5)?,
-            confidence_basis_points: row.get(6)?,
-            confidence_tier: row.get(7)?,
-        })
-    })?;
-
-    rows.collect::<Result<Vec<_>, _>>()
-        .map_err(StorageError::from)
 }
 
 impl CallReference {

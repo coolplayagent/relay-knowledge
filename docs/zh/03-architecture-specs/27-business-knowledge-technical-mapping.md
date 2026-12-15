@@ -6,7 +6,11 @@
 
 ## 1. 权威源与数据流
 
-`knowledge/knowledge-map.yaml` 只保存 `business-knowledge` topic、`repository-business-glossary` file source 和 route order。业务定义保存在受 Knowledge Map `glossary` 目录条目治理、版本控制的 `knowledge/glossary/business-glossary.yaml`：
+默认路由使用 `knowledge/glossary/business-glossary.yaml`。可见的 v4 Knowledge 映射也可声明一整套自定义目录。各目录必须显式包含 `knowledge/<name>/**` 范围和 `knowledge/<name>/index.md`。名称必须为安全的单个路径分量，且不能与标准基线名称或 `topics` 重叠。仅替换部分基线目录会校验失败。CodeSpec 不适用此替代布局。
+
+在自定义布局下，保留来源必须指向 `update_rule: reviewed` 目录中路径规范的 `business-glossary.yaml`。路由、来源和分片摘要校验继续生效。`map init` 在仓库边界内核验已有文件，不跟随符号链接，返回实际路径，不另建默认词汇表，也不自动补写缺失的自定义文件。已提交索引从选定版本的清单验证归属。
+
+`knowledge/knowledge-map.yaml` 只保存 `business-knowledge` topic、`repository-business-glossary` file source 和 route order。默认布局将业务定义保存在受 Knowledge Map `glossary` 目录条目治理、纳入版本控制的 `knowledge/glossary/business-glossary.yaml` 中。以下是文件格式示例。
 
 ```yaml
 schema_version: 1
@@ -30,7 +34,7 @@ terms:
 
 固定数据流是 `map init → glossary authoring → repo index/update → fenced business projection → repo business/context`。查询不得扫描 YAML，不得启动 watcher writer，也不得维护第二套派生快照。
 
-`map init` 幂等补齐 route 和最小有效 glossary。已有 glossary 必须先验证再保留；保留 ID 的 source、route 或文件类型、URI、scope 漂移必须报错。仅创建缺失 glossary 不增加 map version。
+默认布局下，`map init` 幂等补齐 route 和最小有效 glossary。已有 glossary 必须先验证再保留。保留 ID 的 source、route 或文件类型、URI、scope 漂移必须报错。仅创建缺失 glossary 不增加 map version。
 
 ## 2. Schema、身份与上限
 

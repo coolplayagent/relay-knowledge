@@ -186,6 +186,17 @@ pub(crate) fn source_line_defines_identity(line: &str, identity: &str) -> bool {
         return true;
     }
     let declaration = strip_declaration_modifiers(line);
+    if let Some(("fn", signature)) = declaration
+        .strip_prefix("const ")
+        .unwrap_or(declaration)
+        .trim_start()
+        .split_once(char::is_whitespace)
+    {
+        return signature
+            .trim_start()
+            .strip_prefix(identity)
+            .is_some_and(|tail| tail.trim_start().starts_with(['(', '<']));
+    }
     if declaration
         .strip_prefix("using ")
         .or_else(|| declaration.strip_prefix("typealias "))
@@ -369,6 +380,8 @@ fn line_looks_like_function_definition(line: &str, identity: &str) -> bool {
         let suffix = line[identity_start + identity.len()..].trim_start();
         if !suffix.starts_with('(')
             || prefix.contains('=')
+            || prefix.starts_with('.')
+            || prefix.trim_end().ends_with(['|', '(', '{', ','])
             || prefix.ends_with('~')
             || (prefix.ends_with("::") && !prefix.contains(char::is_whitespace))
         {

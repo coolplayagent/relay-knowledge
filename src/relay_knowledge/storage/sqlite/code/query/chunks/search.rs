@@ -193,7 +193,7 @@ fn merge_strict_and_broad_chunk_hits(
         return broad_hits;
     }
     broad_hits.extend(strict_hits);
-    dedupe_sort_truncate(&mut broad_hits, candidate_limit);
+    dedupe_sort_truncate(&mut broad_hits, CodeQueryKind::Hybrid, candidate_limit);
     broad_hits
 }
 

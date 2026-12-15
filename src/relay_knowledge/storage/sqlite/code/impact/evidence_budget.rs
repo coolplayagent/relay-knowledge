@@ -1,6 +1,6 @@
 //! Keeps ranked impact evidence bounded while considering every seed batch.
 
-use crate::domain::CodeRetrievalHit;
+use crate::domain::{CodeQueryKind, CodeRetrievalHit};
 
 use super::super::query::dedupe_sort_truncate;
 
@@ -20,12 +20,12 @@ impl ImpactHits {
     pub(super) fn push(&mut self, hit: CodeRetrievalHit) {
         self.hits.push(hit);
         if self.hits.len() >= self.limit.saturating_mul(2).max(1) {
-            dedupe_sort_truncate(&mut self.hits, self.limit);
+            dedupe_sort_truncate(&mut self.hits, CodeQueryKind::Impact, self.limit);
         }
     }
 
     pub(super) fn finish(mut self) -> Vec<CodeRetrievalHit> {
-        dedupe_sort_truncate(&mut self.hits, self.limit);
+        dedupe_sort_truncate(&mut self.hits, CodeQueryKind::Impact, self.limit);
         self.hits
     }
 }
@@ -63,7 +63,7 @@ mod tests {
             exhaustive.push(later_provenance.clone());
             bounded.push(later_provenance);
             assert!(bounded.hits.len() < 2 * limit);
-            dedupe_sort_truncate(&mut exhaustive, limit);
+            dedupe_sort_truncate(&mut exhaustive, CodeQueryKind::Impact, limit);
             assert_eq!(bounded.finish(), exhaustive);
         }
     }

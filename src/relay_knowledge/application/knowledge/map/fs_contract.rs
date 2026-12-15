@@ -197,7 +197,15 @@ pub(super) async fn safe_repository_source_path(
         return Err(KnowledgeMapServiceError::UnsafePath(relative.to_owned()));
     }
     let repository = fs::canonicalize(repository_root).await?;
-    let path = repository_root.join(relative_path);
+    // A link to another in-repository directory can also cross a reviewed
+    // bundle boundary even when the canonical file stays under the root.
+    let mut path = repository_root.to_path_buf();
+    for component in relative_path.components() {
+        path.push(component);
+        if fs::symlink_metadata(&path).await?.file_type().is_symlink() {
+            return Err(KnowledgeMapServiceError::UnsafePath(relative.to_owned()));
+        }
+    }
     let metadata = fs::symlink_metadata(&path).await?;
     if metadata.file_type().is_symlink() || !metadata.is_file() {
         return Err(KnowledgeMapServiceError::UnsafePath(relative.to_owned()));

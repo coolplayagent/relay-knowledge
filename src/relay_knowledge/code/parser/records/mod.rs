@@ -2,6 +2,7 @@
 mod call_receivers;
 mod cgo;
 mod java_receivers;
+mod rust_receivers;
 pub(super) use call_receivers::bind_call_receivers;
 
 #[cfg(test)]

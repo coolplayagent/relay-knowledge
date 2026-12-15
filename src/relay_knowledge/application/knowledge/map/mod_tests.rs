@@ -667,7 +667,17 @@ async fn shard_grace_starts_when_the_shard_becomes_unreferenced() {
     .find(|topic| topic.id == "build")
     .expect("build topic should exist");
     let shard = root.join(AGENT_CONTRACT_DIR_NAME).join(original.r#ref);
-    sleep(Duration::from_millis(20)).await;
+    let grace = HISTORY_READER_GRACE_PERIOD;
+    let old_shard = shard.clone();
+    tokio::task::spawn_blocking(move || {
+        std::fs::File::options()
+            .write(true)
+            .open(old_shard)?
+            .set_modified(SystemTime::now() - grace * 10)
+    })
+    .await
+    .expect("timestamp worker should finish")
+    .expect("shard should predate the reader grace period");
     for description in ["revision one", "revision two"] {
         service
             .update_source(
@@ -701,8 +711,7 @@ async fn shard_grace_starts_when_the_shard_becomes_unreferenced() {
         .expect("marker modified time")
         .elapsed()
         .expect("marker age");
-    assert!(shard_age > marker_age);
-    let grace = marker_age + (shard_age - marker_age) / 2;
+    assert!(shard_age > grace && marker_age < grace);
     let manifest = parse_manifest(
         &fs::read_to_string(service.map_path())
             .await

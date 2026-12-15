@@ -43,11 +43,11 @@ Elastic budgets change waiting time, not the indexing consistency contract:
 
 ### Query-index write-amplification policy
 
-The stable query-index plan is version 3 with 17 ordered slots. Unit 1 retains
+The current query-index plan is version 5 with 23 ordered slots. Unit 1 retains
 its legacy identity but is retired: the product neither creates nor drops
 `code_repository_symbols_lookup`; if the name already exists, its complete
-shape remains strict. A missing unit 1 is a stable skip only for current v3 or
-coarse scans. Canonical v1/v2 cursors retain their parsed version across writer
+shape remains strict. A missing unit 1 is a stable skip for v3 through v5 cursors or
+current coarse scans. Canonical v1/v2 cursors retain their parsed version across writer
 quanta and cannot advance through unit 1 without the physical legacy index.
 Database startup validates existing indexes and performs no query-index DDL.
 Every fresh Restart prepares only chunk units 13 and 14 while their complete
@@ -56,9 +56,10 @@ populated owner and every resume prepare neither, and all other heavy
 descriptors remain deferred.
 
 After the complete file prefix is durable, finalization creates at most one
-missing required descriptor and advances the matching `v3:<ordinal>` state in
-the same transaction. V1/v2 subphase and v2 repair tokens remain readable
-without ordinal reinterpretation; current formatters always emit v3. FTS
+missing required descriptor and advances the cursor in the same transaction.
+New tasks write `v5:<ordinal>`. Older build cursors and v2 through v4 repair
+cursors retain their ordinals and version until a new ordinal exceeds the
+validated plan. FTS
 writes, facts, staging manifests, leases, and freshness gates are unchanged.
 Direct snapshot and database-import paths have no durable finalizer, so before
 changing facts they may prepare required empty-owner indexes and then require
@@ -79,14 +80,14 @@ heavy index even for a one-path session.
 
 A retained Kubernetes `finalizing:build_query_indexes:v2:12` cursor keeps its
 original proof boundary: units 0 through 12, including physical unit 1, must
-still validate exactly before v3 continues at chunk units 13 and 14. This
+still validate exactly before continuing at chunk units 13 and 14. This
 upgrade does not drop the 420,921,344-byte legacy index or pretend the inactive
 snapshot completed; the early chunk-build benefit applies to future fresh
 Restarts whose chunks owner is empty.
 
 ### Durable incremental clone and finalization rail
 
-Every fenced clean incremental measurement now exercises the durable clone path rather than selecting a direct transaction by base size. The base checkpoint supplies the actual cumulative `committed_fact_row_count`; zero or absent proof triggers a prewrite full-staging fallback. Affected-path ownership is first committed in restart-safe pages under all three frozen file/row/byte limits; a 513-path delta under a 512-file quantum therefore stages two pages instead of failing whole-delta admission. A clone page remains bounded by the task's frozen row and byte quantum, advances a metadata-indexed keyset and checkpoint/progress CAS under the same fence, and skips affected owners without hiding their scan cost. Metadata is the authority for search copying; payload is fetched only after length admission, and each accepted page bulk-writes an exact contiguous FTS/metadata interval. The checked step proof is `5F + table_count + 4 + A`, where `F` is the persisted fact proof rather than `batch_count × row_limit` and `A` is the affected-path count. The terminal delta admission includes affected-owner cascade cleanup and the task-bound checkpoint receipt.
+Every fenced clean incremental measurement now exercises the durable clone path rather than selecting a direct transaction by base size. The base checkpoint supplies the actual cumulative `committed_fact_row_count`; zero or absent proof triggers a prewrite full-staging fallback. Affected-path ownership is first committed in restart-safe pages under all three frozen file/row/byte limits; a 513-path delta under a 512-file quantum therefore stages two pages instead of failing whole-delta admission. A clone page remains bounded by the task's frozen row and byte quantum, advances a metadata-indexed keyset and checkpoint/progress CAS under the same fence, and skips affected owners without hiding their scan cost. Metadata is the authority for search copying; payload is fetched only after length admission, and reusable documents occupy one contiguous FTS/metadata interval per page. New tasks materialize calls, reference groups and search documents for calls, imports and references after resolution. All source records consume scan budget. Staging checks each exact owner and verifies canonical grouped content within the admitted logical key range. The checked step proof is `5F + table_count + 4 + A`, where `F` is the persisted fact proof rather than `batch_count × row_limit` and `A` is the affected-path count. The terminal delta admission includes affected-owner cascade cleanup and the task-bound checkpoint receipt.
 
 Workspace-free worktree overlays keep the direct fast path only while the complete overlay mutation fits that same frozen writer quantum. An over-budget overlay stays on its original task, fence, target scope, and synthetic identity: it stages the content-addressed worktree, clones the immutable clean base, and partitions the dirty delta deterministically by file ownership. Each worker step commits no more than one dirty batch, and a lease takeover resumes from the persisted batch count. Batch planning reserves four control rows and conservative bytes for staged-manifest insert, checkpoint update, repository-status update, and manifest publication; the boundary regression rejects a fact row or byte that would consume any of that reserve and accepts the exact full surface. The terminal quantum jointly admits owner cleanup, tombstones, fixed control rows, and the multi-batch receipt before any delta batch starts. Every indivisible file and its owned facts must fit one frozen byte/row quantum or fail before delta mutation. Receipt batch count measures parsed-file data work, so deletion-only affected-path metrics remain readable after clone ownership is removed without weakening parsed-file or SQLite-row bounds. The `code_index_task_` fast/performance recovery filter includes `oversized_worktree_code_index_task_delta_batches_and_recovers_between_leases`, which forces two dirty batches, expires and reclaims the lease between them, and asserts the exact receipt, terminal path, and completed checkpoint. This is the regression rail for the worktree fallback; raising queue, transaction, or retry limits is not an accepted substitute. Auto-workspace worktree projection stays fail closed until its manifest has a separately persisted recovery protocol.
 
@@ -122,6 +123,8 @@ The lifecycle-loader regression signals are `candidate_document_count`, `candida
 
 The software-file projection has a separate storage-amplification guard. Its owner test projects 1,025 ordered paths, crossing two full 512-row pages and one tail row, and requires the exact path/role/status/version sequence with 1,025 distinct stable ids. A SQLite prepare-time authorizer must observe exactly one `software_files` insert preparation for the complete refresh. This guard fixes prepared-statement and `OFFSET` regressions locally; end-to-end acceptance still requires the existing isolated release-binary performance targets and unchanged freshness checks.
 
+The default `fast` profile and performance CI generate 256 Markdown files with 256 headings each for `index_performance_many_topics`. The budget is 15,000 ms cold and 16,000 ms with registration. The optional `cold_index_min_symbol_count` requires the summary, checkpoint and published status to agree on at least 65,536 symbols for this fixture. CI checks the exact count, zero degraded files, the first software topic and the final heading symbol. A persistence test also requires one insert preparation per projection and less than tenfold growth in SQLite instructions as the input grows from 1,025 to 8,193 rows.
+
 The current `repo index` JSON still lacks a dedicated software-projection status object, so the harness cannot report projection fact counts and last error as separate assertions. The publication barrier nevertheless guarantees that projection failure cannot produce a `completed` checkpoint or `fresh` scope, allowing strict terminal validation to reject early success indirectly.
 
 ## Parse-Stage Amplification Guardrails
@@ -134,7 +137,7 @@ A retained Kubernetes candidate provides phase evidence, not an accepted latency
 
 The first bounded persistence slice targets only the base-reference statement count: within each existing code-index batch under the bundled SQLite ceiling, one 16-bind execute per reference becomes `ceil(reference_count / 1,024)` multi-values executes with no more than 16,384 binds each; a lower connection variable limit reduces the effective row group. Bind vectors borrow record fields instead of cloning their strings, the fixed full-group SQL uses `prepare_cached`, and only the tail shape receives a one-off prepare. The direct owner regression crosses the default boundary with 1,025 ordered references, requires their two-group base facts and intermediate search documents to preserve input order, proves published-batch replay is idempotent, and injects a second-group uniqueness failure to require whole-fact-transaction rollback with a replayable staged manifest. Lower-limit cases require dynamic one-row groups at 31 variables, accept the inclusive 16-variable boundary for one row, and fail closed below it. The slice does not change FTS finalization or any other fact owner. These statement-count, allocation, and recovery guards do not claim a wall-time improvement; the unchanged isolated release-binary performance targets remain the acceptance authority.
 
-The second bounded persistence slice applies the same statement-count reduction only to base symbols. A fixed full statement contains 1,024 input-ordered 17-column rows and 17,408 borrowed binds; a lower runtime variable limit narrows that group, and at most one smaller tail shape is prepared per call. Optional role JSON is the only fact-bind string materialized for each bounded group, while symbol-search content and input order remain under the existing inserter. Direct owner regressions cross the boundary with 1,025 symbols and cover the reduced and one-row variable limits, route-role JSON, documented and null fields, second-group failure, and caller rollback of facts, FTS rows, and metadata. They protect bounded statement amplification and transaction ownership, not wall time; the unchanged isolated release-binary performance target remains authoritative.
+The second bounded persistence slice applies the same statement-count reduction only to base symbols. A fixed full statement contains 1,024 input-ordered 19-column rows and 19,456 binds; a lower runtime variable limit narrows that group, and at most one smaller tail shape is prepared per call. Each bounded group serializes optional role and type ownership JSON, while symbol-search content and input order remain under the existing inserter. Direct owner regressions cross the boundary with 1,025 symbols and cover the reduced and one-row variable limits, route-role JSON, documented and null fields, second-group failure, and caller rollback of facts, FTS rows, and metadata. They protect bounded statement amplification and transaction ownership, not wall time; the unchanged isolated release-binary performance target remains authoritative.
 
 The third bounded persistence slice removes repeated SQL construction and preparation from the shared search-document writer and now clamps each six-column group to the runtime SQLite variable limit and at most 1,024 documents/6,144 binds. The default full-shape FTS insert has one process-wide SQL allocation and uses `prepare_cached`; a lower runtime full shape is connection-cached, while the sole smaller tail is prepared without populating a row-count-keyed cache. Direct owner regressions execute 1,025 documents as exactly two main FTS inserts, cover the exact 12/6/5-variable two-row/one-row/reject boundaries, start above the highest orphan FTS rowid, preserve the three affected-row/contiguous-interval checks, and require a tail ownership conflict to roll back the already flushed full group. This is evidence for bounded prepare/statement amplification and atomic recovery only. It does not claim a measured Kubernetes or other real-repository wall-time improvement; the unchanged isolated release-binary performance target remains authoritative.
 
@@ -163,6 +166,33 @@ A separate fresh-home run polled read-only task status about every 10 seconds to
 After the final-cursor and ordinary-call ownership changes, the first fresh-home attempt was invalidated by another host wall-clock discontinuity: all 30,353 files and 4,771,612 base facts had reached the `indexing` checkpoint about 153.5 seconds after task creation, then the wall clock advanced by roughly 2,830 seconds and the publication fence correctly rejected the expired generation. Generation 2 resumed without replaying those 61 fact batches and completed the remaining finalization in 386.35 monotonic seconds. Neither number is a valid single-attempt latency result, but together they preserve exact fail-closed and checkpoint-recovery evidence.
 
 A second fresh home then produced the valid acceptance sample without status polling. One release-binary attempt completed in 564.99 monotonic seconds with task `succeeded`, checkpoint `completed`, status `fresh`, and the same 30,353 files, 1,434,001 symbols, 2,879,261 references, 268,075 chunks, and 4,771,612 committed base facts. It is 42.04 seconds (about 6.9%) faster than the immediately preceding 607.03-second sample and 27.73 seconds (about 4.7%) faster than the earlier 592.72-second sample. One sample per candidate cannot attribute that difference to the cursor/call changes, and the command was still active at 210 seconds; 564.99 seconds is 2.69 times the unchanged key budget, so the Kubernetes rail remains failed.
+
+The `code_index_persistence_performance_suite_rust_qualified_calls_keep_owners_after_publish` case verifies 98 materialized edges in SQLite. Two local calls must retain an exact target. The other 96 calls share a member name and retain their distinct external receivers. A companion context test protects representative selection across directions without expanding any result window. Both cases run in the existing fast performance suite. See the [measurement protocol](13-snapshot-graph-retrieval-2026-12-13.md).
+
+`code_index_persistence_performance_suite_java_factory_candidates_use_scoped_lookups` adds 16,384 unrelated methods on the same type and 160 same-name methods outside the requested paths. The query must return only the in-scope implementation candidate in fewer than 20,000 SQLite VM steps. Separate checks cover package and owner identity, interface visibility and generated-file filters.
+
+`code_index_persistence_performance_suite_exact_call_names_outweigh_fts_fragments` checks both directions across two Rust files with an exact endpoint and 16 similarly named functions. Repeated calls, shared name fragments and signature parameters must leave the exact endpoint first. Filtering out that endpoint must restore ordinary full-text scoring.
+
+`code_index_persistence_performance_suite_same_line_calls_keep_distinct_selector_bytes` parses, writes, publishes and reads PHP, Ruby and Swift files with Chinese path components, UTF-8 comments and CRLF endings. Each language has 16 functions that call the same target twice on one line. The check compares all 96 persisted calls by path, name and both byte offsets. A `callees` query for the first caller in each language must return both sites. This runs within the existing bounded stage and timing gate.
+
+The Rust case `code_index_persistence_performance_suite_rust_member_spans_are_unique_even_in_chains` checks 96 chained and generic invocations for exactly one fact per name, line and byte interval. In `code_index_persistence_performance_suite_repeated_caller_sites_leave_room_for_other_targets` two calls in the same caller outrank another outgoing edge. Three slots must retain the other edge and four must retain every site.
+
+Eight cases share the persistence performance gate prefix `code_index_persistence_performance_suite_`.
+
+| Case suffix | Invariant |
+| --- | --- |
+| `rust_computed_callees_keep_only_named_sites` | Keep inner calls and named fields. The last identifier in a closure, subscript, branch or returned value cannot supply a new call. |
+| `python_publishes_one_edge_per_named_call` | Compare 129 calls and references. Chained calls retain only the member range. Subscripts and returned values add no spurious edges. The `type` call in an assignment receiver survives. |
+| `definition_fallback_matches_only_one_symbol` | With two declarations starting on one line, merge lexical evidence only into the symbol covering the identifier. Preserve the declaration range. |
+| `generic_declarations_exclude_callback_calls` | Recognize ordinary and generic declarations. Exclude calls in closures, method chains and function arguments. |
+| `rust_member_filters_before_the_candidate_limit` | Report overflow for 201 matching methods. Path and generated-file filters retain the handwritten member. A type in another snapshot cannot confirm ownership. |
+| `exact_symbols_survive_small_limits` | Read five like-named declarations with both `symbol` and `definition`. Limits from six down to one keep the corresponding prefix with the handwritten definition first. |
+| `rust_macros_never_bind_value_calls` | Check 160 published sites. References and calls agree on bytes and target. Local macros and functions with the same spelling can bind separately. Qualified and cross-file macros cannot acquire function targets by name. |
+| `bounded_callees_keep_a_binding_in_the_same_caller` | Only the sixth site has a target. A limit of one preserves the first site. Limits of two through five change only the last slot, including after path or language filtering. |
+
+The `code_index_persistence_performance_suite_markdown_covers_links_beyond_the_lexical_window` case puts a fenced example and a real link after 512 KiB of multibyte text. The OKF projection must contain only the real link and must be complete. Lexical chunks must stay bounded and the file must retain its `text_only` size diagnostic.
+
+`code_index_persistence_performance_suite_projection_rechecks_lease_after_wal_conflict` uses a second SQLite connection to commit a change after the scope read and before the lifecycle phase requests the writer lock. With a valid lease the same attempt must complete. When the second writer expires the lease, the stale attempt must stop at the lifecycle checkpoint.
 
 ## Current Evaluation Example
 
@@ -275,4 +305,4 @@ The large Java case also checks configuration entries (including properties keys
 
 ---
 
-Navigation: [Benchmark and Evaluation Records](README.md) | Previous: [11. Coding-Agent E2E Evaluation Gate](11-coding-agent-e2e-evaluation.md)
+Navigation: [Benchmark and Evaluation Records](README.md) | Previous: [11. Coding-Agent E2E Evaluation Gate](11-coding-agent-e2e-evaluation.md) | [Next, 13. Snapshot Graph Retrieval Comparison](13-snapshot-graph-retrieval-2026-12-13.md)

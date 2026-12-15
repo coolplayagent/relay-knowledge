@@ -43,6 +43,7 @@ pub(super) fn paths_from_changes_with_gitlinks(
     let mut paths = Vec::new();
     for change in changes {
         match change {
+            GitChange::ModifiedFile { path } => paths.push(path),
             GitChange::Deleted { path } => push_impact_paths(ImpactPathPush {
                 paths: &mut paths,
                 expander: &mut expander,

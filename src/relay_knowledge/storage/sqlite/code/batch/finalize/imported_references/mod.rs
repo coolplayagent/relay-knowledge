@@ -1,12 +1,10 @@
 //! Resolves TypeScript references through finalized named-import bindings.
 
-use std::collections::BTreeMap;
-
 use rusqlite::{Transaction, params};
 
 use super::{
     imports::typescript,
-    symbols::{self, SymbolKey},
+    symbols::{ImportMatch, ImportSymbols},
 };
 use crate::storage::StorageError;
 
@@ -17,15 +15,13 @@ mod tests;
 pub(super) fn resolve_references(
     transaction: &Transaction<'_>,
     source_scope: &str,
-    symbol_cache: &mut Option<Vec<SymbolKey>>,
+    symbols: &mut ImportSymbols<'_>,
 ) -> Result<(), StorageError> {
     let imports = load_resolved_typescript_imports(transaction, source_scope)?;
     if imports.is_empty() {
         return Ok(());
     }
 
-    let symbols = symbols::load_once(transaction, source_scope, symbol_cache)?;
-    let symbols_by_name = symbols_by_name(symbols);
     let mut update_reference = transaction.prepare(
         "
         UPDATE code_repository_references
@@ -43,19 +39,21 @@ pub(super) fn resolve_references(
 
     for import in imports {
         for binding in typescript::named_import_bindings(&import.module) {
-            let Some(symbol) = unique_imported_symbol(
-                &symbols_by_name,
-                &import.target_hint,
+            let ImportMatch::Unique {
+                symbol_snapshot_id, ..
+            } = symbols.lookup(
                 &binding.imported_name,
-            ) else {
+                std::slice::from_ref(&import.target_hint),
+            )?
+            else {
                 continue;
             };
             update_reference.execute(params![
                 source_scope,
                 import.path.as_str(),
                 binding.local_name.as_str(),
-                symbol.symbol_snapshot_id.as_str(),
-                symbol.name.as_str(),
+                symbol_snapshot_id,
+                binding.imported_name,
             ])?;
         }
     }
@@ -95,30 +93,4 @@ fn load_resolved_typescript_imports(
 
     rows.collect::<Result<Vec<_>, _>>()
         .map_err(StorageError::from)
-}
-
-fn symbols_by_name(symbols: &[SymbolKey]) -> BTreeMap<&str, Vec<&SymbolKey>> {
-    let mut symbols_by_name = BTreeMap::<&str, Vec<&SymbolKey>>::new();
-    for symbol in symbols {
-        symbols_by_name
-            .entry(symbol.name.as_str())
-            .or_default()
-            .push(symbol);
-    }
-
-    symbols_by_name
-}
-
-fn unique_imported_symbol<'a>(
-    symbols_by_name: &BTreeMap<&'a str, Vec<&'a SymbolKey>>,
-    target_hint: &str,
-    imported_name: &str,
-) -> Option<&'a SymbolKey> {
-    let mut matches = symbols_by_name
-        .get(imported_name)?
-        .iter()
-        .copied()
-        .filter(|symbol| symbols::path_matches_candidate(&symbol.path, target_hint));
-    let symbol = matches.next()?;
-    matches.next().is_none().then_some(symbol)
 }

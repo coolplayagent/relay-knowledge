@@ -36,9 +36,9 @@
 
 ### 查询索引写放大策略
 
-稳定查询索引计划当前为 version 3，共 17 个有序 slot。Unit 1 保留 legacy identity
+查询索引计划当前为 v5，共 23 个有序位置。Unit 1 保留 legacy identity
 但已 retired：产品不创建也不删除 `code_repository_symbols_lookup`；同名索引若存在，
-完整 shape 仍严格校验。只有 current v3 cursor 或 coarse scan 才把缺失 unit 1 视为
+完整 shape 仍严格校验。v3 至 v5 游标或当前计划的整体扫描将缺失的 unit 1 视为
 stable skip。规范 v1/v2 cursor 会跨 writer quantum 保留解析出的 version，若没有物理
 legacy unit 1 就不能越过该 ordinal。Database startup 只校验既有 index，不执行
 query-index DDL。每个 fresh Restart 无论 path count 或后续 byte/row 分批如何，都仅在
@@ -46,8 +46,7 @@ query-index DDL。每个 fresh Restart 无论 path count 或后续 byte/row 分�
 预建两者，其他 heavy descriptor 继续延后。
 
 完整文件前缀 durable 后，finalization 每事务最多创建一个缺失 required descriptor，
-并在同一事务推进对应的 `v3:<ordinal>` state。V1/v2 subphase 与 v2 repair token 继续
-可读且不重新解释 ordinal；current formatter 始终输出 v3。FTS 写入、facts、staging
+并在同一事务推进检查点。新任务写入 `v5:<ordinal>`。旧版构建游标和 v2 至 v4 的修复游标保留原计划内的序号与版本，超出已校验范围时才切换到 v5。FTS 写入、facts、staging
 manifest、lease 与 freshness gate 均不改变。Direct snapshot 与 database import 没有
 durable finalizer，因此必须在 fact mutation 前预建 required empty-owner index，随后
 要求所有 required slot；populated owner 缺 required index 时 fail closed。
@@ -63,13 +62,13 @@ unit 1 被重新创建、v1/v2 completed-prefix strictness 或跨 quantum versio
 中继续延后全部其他 heavy index，门禁即失败。
 
 已保留的 Kubernetes `finalizing:build_query_indexes:v2:12` cursor 维持原证明边界：
-v3 继续进入 chunk unit 13/14 前，unit 0 到 12（包括物理 unit 1）仍必须 exact validate。
+继续进入 chunk unit 13/14 前，unit 0 到 12（包括物理 unit 1）仍必须 exact validate。
 本次升级不会删除 420,921,344-byte legacy index，也不会把 inactive snapshot 伪装成完成；
 chunk early-build 收益只适用于未来 chunks owner 为空的 fresh Restart。
 
 ### Durable incremental clone 与 finalization rail
 
-所有带 fence 的 clean incremental 测量现在都走 durable clone，而不再按 base 大小选择 direct transaction。Base checkpoint 提供实际累计 `committed_fact_row_count`；proof 为零或不存在会在写入前转入 full staging。Affected-path ownership 会先在全部受冻结 file/row/byte limits 约束、可重启的 page 中提交；因此单页 file quantum 为 512 时，513 条路径会登记为两页，而不会在 whole-delta admission 被拒绝。每个 clone page 受 task 冻结 row/byte quantum 约束，在同一 fence 下推进 metadata-indexed keyset 与 checkpoint/progress CAS，并在跳过 affected owner 时仍计入其 scan cost。Search copy 以 metadata 为权威；只有通过长度准入后才获取 payload，每个已接纳 page 会批量写入 exact contiguous FTS/metadata interval。Checked step proof 为 `5F + table_count + 4 + A`，其中 `F` 是持久 fact proof而不是 `batch_count × row_limit`，`A` 是 affected-path 数量。Terminal delta admission 还必须计入 affected-owner cascade cleanup 与 task-bound checkpoint receipt。
+所有带 fence 的 clean incremental 测量现在都走 durable clone，而不再按 base 大小选择 direct transaction。Base checkpoint 提供实际累计 `committed_fact_row_count`；proof 为零或不存在会在写入前转入 full staging。Affected-path ownership 会先在全部受冻结 file/row/byte limits 约束、可重启的 page 中提交；因此单页 file quantum 为 512 时，513 条路径会登记为两页，而不会在 whole-delta admission 被拒绝。每个 clone page 受 task 冻结 row/byte quantum 约束，在同一 fence 下推进 metadata-indexed keyset 与 checkpoint/progress CAS，并在跳过 affected owner 时仍计入其 scan cost。Search copy 以 metadata 为权威；只有通过长度准入后才获取 payload，每页将可复用的文档批量写入连续的 FTS 和元数据区间。新任务在解析后统一生成调用边、引用分组以及调用、导入和引用检索文档。全部来源记录仍消耗扫描预算，逐条验证检索归属，按已准入的逻辑键范围复核引用分组正文。Checked step proof 为 `5F + table_count + 4 + A`，其中 `F` 是持久 fact proof而不是 `batch_count × row_limit`，`A` 是 affected-path 数量。Terminal delta admission 还必须计入 affected-owner cascade cleanup 与 task-bound checkpoint receipt。
 
 不带 workspace projection 的 worktree overlay 仅在完整 overlay mutation 装得进同一冻结 writer quantum 时保留 direct fast path。超预算 overlay 继续使用原 task、fence、target scope 与 synthetic identity：先建立 content-addressed worktree staging，再 clone immutable clean base，并按 file ownership 确定性划分 dirty delta。每个 worker step 最多提交一个 dirty batch；lease takeover 从持久 batch count 继续。Batch planning 为 staged-manifest insert、checkpoint update、repository-status update 与 manifest publication 预留四条 control row 及保守字节；边界回归会拒绝侵占任一预留 row 或 byte 的 fact，并接纳精确完整 surface。任一 delta batch 启动前，terminal quantum 必须共同准入 owner cleanup、tombstone、固定 control row 与多批 receipt。每个不可分文件及其 owned facts 必须装进一个冻结 byte/row quantum，否则在 delta mutation 前 fail closed。Receipt batch count 只计 parsed-file data work，因此 clone owner 删除后，纯删除 affected-path 指标仍可读取，同时 parsed-file 和 SQLite row 上限不变。`code_index_task_` fast/performance recovery filter 包含 `oversized_worktree_code_index_task_delta_batches_and_recovers_between_leases`：该用例强制形成两个 dirty batch，在两批之间使 lease 过期并重新 claim，并断言精确 receipt、terminal path 和 completed checkpoint。这是 worktree fallback 的回归 rail；提高 queue、transaction 或 retry limit 不能替代它。在 auto-workspace manifest 具备单独的持久 recovery 协议前，对应 worktree projection 保持 fail closed。
 
@@ -102,6 +101,8 @@ Lifecycle loader 的回归信号是 `candidate_document_count`、`candidate_chun
 
 Software-file projection 另有直属存储放大 guard：owner test 投影 1,025 条有序 path，跨越两个完整的 512-row page 与一个 tail row，要求 path/role/status/version 序列逐条完全一致且得到 1,025 个不同 stable id；SQLite prepare-time authorizer 对整个 refresh 必须只观察到一次 `software_files` insert prepare。该 guard 在 owner 层固定 prepared-statement 与 `OFFSET` 回归；端到端采纳仍必须通过既有 isolated release-binary performance target 与未放宽的 freshness 检查。
 
+默认 `fast` 和性能 CI 的 `index_performance_many_topics` 生成 256 份 Markdown，每份 256 个标题。冷建预算为 15,000 ms，含注册为 16,000 ms。`cold_index_min_symbol_count` 要求摘要、检查点和发布状态中的符号计数一致且至少为 65,536。CI 核对准确数量、零降级、首条软件主题和末条标题符号。持久化测试另要求整次主题投影只准备一次写入语句，输入从 1,025 增至 8,193 行时 SQLite 执行的指令数须低于原来的十倍。
+
 当前 `repo index` JSON 尚未暴露独立的 software projection status 对象，因此 harness 不能单列 projection fact 数与 last error；publication barrier 已保证 projection 失败时 checkpoint 不会成为 `completed`、scope 不会成为 `fresh`，严格终态仍能间接拒绝提前成功。
 
 ## Parse 阶段放大回归线
@@ -114,7 +115,7 @@ Software-file projection 另有直属存储放大 guard：owner test 投影 1,02
 
 第一段受界 persistence 优化只收窄基础 reference 的 statement 数：在 bundled SQLite 变量上限下，每个既有 code-index batch 把每条 reference 一次 16-bind execute 改为 `ceil(reference_count / 1,024)` 次 multi-values execute，每次不超过 16,384 个 bind；connection 变量上限更低时，实际行分组随之收窄。Bind vector 借用 record field 而不 clone 其中的字符串，固定满组 SQL 使用 `prepare_cached`，只有 tail shape 单独 prepare。直属 owner regression 用 1,025 条有序 reference 跨过默认边界，要求两个分组的基础事实与 intermediate search document 都保持输入顺序，验证已发布 batch replay 幂等，并在第二组注入 unique 冲突，要求整个 fact transaction 回滚且 staged manifest 仍可 replay。Lower-limit case 要求 31-variable 上限动态退化为单行分组，接受单行所需 16 个变量的 inclusive 边界，并在更低上限时 fail closed。该切片不改变 FTS finalization 或任何其他 fact owner。这些 statement-count、allocation 与恢复 guard 不构成 wall-time 加速结论；采纳仍由未调整的隔离 release-binary performance target 负责。
 
-第二段受界 persistence 优化只对基础 symbol 应用相同的 statement-count 收窄。固定满组 statement 包含按输入顺序排列的 1,024 行、每行 17 列及 17,408 个借用 bind；较低的 runtime variable limit 会缩小该分组，一次调用最多另行 prepare 一个更小的 tail shape。Optional role JSON 是每个受界分组中唯一为 fact bind 物化的字符串，symbol-search 内容和输入顺序继续由既有 inserter 保持。直属 owner regression 用 1,025 条 symbol 跨过默认边界，并覆盖降低后的单行 variable limit、route-role JSON、有文档与 null field、第二组失败，以及 caller 对 facts、FTS rows 与 metadata 的整体 rollback。这些 guard 保护受界 statement amplification 与 transaction ownership，不构成 wall-time 结论；采纳仍以未调整的隔离 release-binary performance target 为准。
+第二段受界 persistence 优化只对基础 symbol 应用相同的 statement-count 收窄。固定满组 statement 包含按输入顺序排列的 1,024 行、每行 19 列及 19,456 个绑定参数；较低的 runtime variable limit 会缩小该分组，一次调用最多另行 prepare 一个更小的 tail shape。每组按需序列化角色与类型归属 JSON，symbol-search 内容和输入顺序继续由既有 inserter 保持。直属 owner regression 用 1,025 条 symbol 跨过默认边界，并覆盖降低后的单行 variable limit、route-role JSON、有文档与 null field、第二组失败，以及 caller 对 facts、FTS rows 与 metadata 的整体 rollback。这些 guard 保护受界 statement amplification 与 transaction ownership，不构成 wall-time 结论；采纳仍以未调整的隔离 release-binary performance target 为准。
 
 第三段受界 persistence 优化移除共享 search-document writer 反复构造和 prepare SQL 的开销，并把每个六列分组按 runtime SQLite variable limit 钳制到最多 1,024 个 document/6,144 个 bind。默认 full-shape FTS insert 只做一次进程级 SQL allocation 并使用 `prepare_cached`；较低 runtime full shape 进入 connection cache，唯一较小的 tail shape 则单次 prepare，不写入按 row count 扩张的 cache。直属 owner regression 要求 1,025 个 document 恰好执行两次主 FTS insert，覆盖 12/6/5-variable 对应两行/单行/拒绝的精确边界，从最高 orphan FTS rowid 之后开始，保留 affected-row/连续 interval/metadata affected-row 三重校验，并要求 tail ownership conflict 回滚已经 flush 的完整分组。该证据只保护受界 prepare/statement amplification 与原子恢复，不声称已经改善 Kubernetes 或其他真实仓库的 wall-time；采纳仍以未调整的隔离 release-binary performance target 为准。
 
@@ -143,6 +144,33 @@ Grouped reference-search finalization 具有直属的 plan 与 work 证据。Cle
 完成末游标与普通 call ownership 变更后，首次 fresh-home attempt 又被 host 墙钟不连续污染：task 创建约 153.5 秒后，30,353 个文件与 4,771,612 条基础 fact 已全部到达 `indexing` checkpoint，随后墙钟向前跳约 2,830 秒，publication fence 正确拒绝过期 generation。Generation 2 没有重放 61 个 fact batch，以单调时钟 386.35 秒完成剩余 finalization。这两个数值都不是有效的单-attempt latency 结果，但保留了精确的 fail-closed 与 checkpoint recovery 证据。
 
 随后第二个 fresh home 在不轮询 status 的情况下产生有效验收样本。单个 release-binary attempt 以单调时钟 564.99 秒正常完成，task=`succeeded`、checkpoint=`completed`、status=`fresh`，并保持相同的 30,353 files、1,434,001 symbols、2,879,261 references、268,075 chunks 与 4,771,612 committed base facts。它比紧邻的 607.03 秒样本快 42.04 秒、约 6.9%，比此前 592.72 秒样本快 27.73 秒、约 4.7%。每个候选单样本不能把差异归因于 cursor/call 变更，且命令在 210 秒时仍在运行；564.99 秒仍是未调整 key budget 的 2.69 倍，因此 Kubernetes rail 保持失败。
+
+`code_index_persistence_performance_suite_rust_qualified_calls_keep_owners_after_publish` 在 SQLite 发布后逐条核验 98 条边。两个本地调用必须保留精确目标，另外 96 个调用共享同一个成员名，但必须保留各自的外部接收者。配套上下文用例保护各个方向的代表证据，不扩大候选窗口。两项检查均纳入原有快速性能套件。详见[测量方法](13-snapshot-graph-retrieval-2026-12-13.md)。
+
+`code_index_persistence_performance_suite_java_factory_candidates_use_scoped_lookups` 在同一类型下放入 16,384 个无关方法，另在范围外放入 160 个同名方法。查询必须在 20,000 个 SQLite 虚拟机执行步骤以内仅返回获准范围内的实现候选。独立用例检查包、归属、接口可见性和生成文件限制。
+
+`code_index_persistence_performance_suite_exact_call_names_outweigh_fts_fragments` 在包含精确端点和 16 个近似名称的两个 Rust 文件上验证出入两个方向。相邻名称、重复调用和签名参数不能挤掉精确端点。范围仅包含近似名称时，全文候选必须继续按原规则参与排序。
+
+`code_index_persistence_performance_suite_same_line_calls_keep_distinct_selector_bytes` 用含中文路径、UTF-8 注释及 CRLF 换行的 PHP、Ruby、Swift 文件，通过实际解析、批写、发布和读取核对 96 条调用事实。每种语言有 16 个函数，每个函数在同一行调用同一目标两次。检查逐条比对路径、名称、起止字节，随后对每种语言的首个调用函数查询 `callees`，要求同时保留两个位置。该检查沿用现有受限阶段和计时门禁。
+
+Rust 回归用例 `code_index_persistence_performance_suite_rust_member_spans_are_unique_even_in_chains` 核对 96 次链式和泛型方法调用，要求每处恰有一条名称、行号和字节区间都正确的事实。`code_index_persistence_performance_suite_repeated_caller_sites_leave_room_for_other_targets` 让同一调用者的两次调用得分都高于另一条出向边，要求三个位置的预算保留这条边，四个位置时保留全部调用。
+
+以下八个用例与持久化性能门禁共用测试前缀 `code_index_persistence_performance_suite_`。
+
+| 用例后缀 | 必须成立的条件 |
+| --- | --- |
+| `rust_computed_callees_keep_only_named_sites` | 内层调用和带名称的字段必须保留。闭包体、下标、分支和返回值不能凭末尾标识符新增调用。 |
+| `python_publishes_one_edge_per_named_call` | 核对 129 个位置的调用表与引用表，链式调用只保留方法名范围。下标与返回值不凭空增加边，赋值左侧的 `type` 调用保留。 |
+| `definition_fallback_matches_only_one_symbol` | 同一行有两个候选声明时，只有字节范围覆盖补查标识符的对应符号可以合并词法证据。保留完整声明范围。 |
+| `generic_declarations_exclude_callback_calls` | 泛型声明和普通声明均可命中，闭包、链式调用与函数实参不能冒充声明。 |
+| `rust_member_filters_before_the_candidate_limit` | 同名固有方法超过 200 个时明确报错。先限定路径或排除生成文件可以保留手写声明。其他快照的类型不能为当前归属提供依据。 |
+| `exact_symbols_survive_small_limits` | 用五份同名定义分别执行 `symbol` 和 `definition` 查询。上限从 6 降至 1 时保留相同排序的前缀，手写实现仍居首。 |
+| `rust_macros_never_bind_value_calls` | 发布后核对 160 个位置。引用与调用的字节范围和目标相同。宏和同名函数可分别绑定，跨文件同名和带路径的宏不能借用普通函数目标。 |
+| `bounded_callees_keep_a_binding_in_the_same_caller` | 六个位置中只有第六个有目标。上限为 1 时保持第一项，上限为 2 到 5 时只替换末项。按路径、语言过滤后仍成立。 |
+
+`code_index_persistence_performance_suite_markdown_covers_links_beyond_the_lexical_window` 在 512 KiB 的多字节文本后放置围栏代码示例和正文链接。OKF 投影必须只包含正文链接且不截断。词法分块仍须遵守原有上限，文件须保留 `text_only` 大小诊断。
+
+`code_index_persistence_performance_suite_projection_rechecks_lease_after_wal_conflict` 使用第二个 SQLite 连接，在读取作用域之后、生命周期阶段获取写锁之前提交变更。租约有效时，当前尝试必须完成发布。第二个连接使租约过期时，旧尝试必须停在生命周期阶段的检查点。
 
 ## 当前测评示例
 
@@ -232,3 +260,7 @@ python tools/self_iteration/source_io_windows.py --binary target/debug/relay-kno
 大型 Java 场景同时检查规范化显示名为空的配置项（包括 properties 配置键）：保留实体、来源键和证据，仅省略缺失的可选显示名属性。
 
 上述命令为 Windows 调试验证二进制设置 8 MiB 栈。默认调试 CLI 的栈溢出在已提交基线上也可复现；该命令不修改产品默认设置。调试构建耗时仅作为验证记录，不作为发布构建性能指标。
+
+---
+
+[回到基准与评测目录](README.md) | [下一篇，快照图谱检索对照记录](13-snapshot-graph-retrieval-2026-12-13.md)

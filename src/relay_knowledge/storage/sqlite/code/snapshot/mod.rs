@@ -4,7 +4,7 @@ use rusqlite::{Connection, params, params_from_iter, types::Value};
 
 use crate::{
     domain::{CodeIndexProgressSummary, CodeIndexSnapshot, CodeIndexSummary},
-    storage::StorageError,
+    storage::{CodeIndexPublicationInput, StorageError},
 };
 
 use super::{
@@ -30,7 +30,7 @@ pub(super) use candidate_paths::{
     file_candidate_paths_for_query_scope, file_candidate_paths_for_scope,
 };
 pub(super) use fingerprints::{
-    file_fingerprints, file_fingerprints_for_paths, file_fingerprints_for_scope,
+    file_fingerprints, file_fingerprints_for_paths, file_fingerprints_for_scope, indexed_paths,
 };
 pub(super) use repository_import::import_repository_from_database;
 
@@ -46,34 +46,35 @@ pub(super) fn apply_snapshot(
     connection: &mut Connection,
     snapshot: CodeIndexSnapshot,
 ) -> Result<CodeIndexSummary, StorageError> {
-    apply_snapshot_with_fence(connection, snapshot, None)
+    apply_snapshot_attempt(connection, &snapshot, None)
 }
 
 pub(super) fn apply_snapshot_with_fence(
     connection: &mut Connection,
-    snapshot: CodeIndexSnapshot,
-    fence: Option<&super::lifecycle::publication_fence::PublicationFenceGuard>,
+    snapshot: &CodeIndexPublicationInput,
+    guard: &super::lifecycle::publication_fence::PublicationFenceGuard,
 ) -> Result<CodeIndexSummary, StorageError> {
-    let Some(guard) = fence.filter(|_| !snapshot.full_replace) else {
-        return apply_snapshot_attempt(connection, &snapshot, fence);
-    };
+    if snapshot.full_replace {
+        return apply_snapshot_attempt(connection, snapshot, Some(guard));
+    }
     if guard.is_worktree_overlay_task(connection)? {
-        match apply_snapshot_attempt(connection, &snapshot, fence) {
+        match apply_snapshot_attempt(connection, snapshot, Some(guard)) {
             Err(StorageError::DurableStagingRequired(_)) => {}
             outcome => return outcome,
         }
     }
-    if let Some(advance) = durable_delta::resume(connection, &snapshot, guard)? {
+    if let Some(advance) = durable_delta::resume(connection, snapshot, guard)? {
         return delta_advance_result(advance);
     }
-    let session = durable_clone::begin_or_resume(connection, &snapshot, guard).map_err(
-        |error| match error {
-            StorageError::CapacityExceeded(message) => {
-                StorageError::DurableStagingRequired(message)
-            }
-            other => other,
-        },
-    )?;
+    let session =
+        durable_clone::begin_or_resume(connection, snapshot, guard).map_err(
+            |error| match error {
+                StorageError::CapacityExceeded(message) => {
+                    StorageError::DurableStagingRequired(message)
+                }
+                other => other,
+            },
+        )?;
     if let Some(completed_steps) = session.pending_owner_step {
         return Err(StorageError::DurableStagingPending {
             completed_steps,
@@ -95,9 +96,7 @@ pub(super) fn apply_snapshot_with_fence(
         }
         durable_clone::CloneAdvance::CloneComplete => {}
     }
-    delta_advance_result(durable_delta::start(
-        connection, &snapshot, &session, guard,
-    )?)
+    delta_advance_result(durable_delta::start(connection, snapshot, &session, guard)?)
 }
 
 fn delta_advance_result(
@@ -205,9 +204,9 @@ fn apply_snapshot_attempt(
             "
             INSERT INTO code_repository_files (
                 repository_id, source_scope, file_id, path, language_id, blob_hash, byte_len,
-                line_count, parse_status, is_generated, degraded_reason
+                line_count, parse_status, is_generated, degraded_reason, okf_projection_v1
             )
-            VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)
+            VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)
             ",
             params![
                 file.repository_id,
@@ -221,6 +220,7 @@ fn apply_snapshot_attempt(
                 file.parse_status.as_str(),
                 file.is_generated,
                 file.degraded_reason,
+                file.okf_projection_v1,
             ],
         )?;
     }
@@ -286,13 +286,14 @@ fn apply_snapshot_attempt(
     }
     transaction.commit()?;
 
-    let status =
-        super::status::repository_scope_status_by_source_scope(connection, &snapshot.source_scope)?
-            .ok_or_else(|| {
-                StorageError::InvalidInput(
-                    "code repository scope is missing after index".to_owned(),
-                )
-            })?;
+    let status = super::status::repository_scope_status_by_source_scope(
+        connection,
+        &snapshot.source_scope,
+        None,
+    )?
+    .ok_or_else(|| {
+        StorageError::InvalidInput("code repository scope is missing after index".to_owned())
+    })?;
     let symbol_generation_counts =
         report::scope_symbol_generation_counts(connection, &snapshot.source_scope)?;
 
@@ -317,6 +318,7 @@ fn apply_snapshot_attempt(
         chunk_count: status.chunk_count,
         degraded_file_count: integrity.degraded_file_count.unwrap_or(0),
         progress: CodeIndexProgressSummary {
+            phase_timings_ms: None,
             io_skipped_file_count: integrity.io_skipped_file_count.unwrap_or(0),
             io_skipped_directory_count: integrity.io_skipped_directory_count.unwrap_or(0),
             git_file_count: if snapshot.full_replace {

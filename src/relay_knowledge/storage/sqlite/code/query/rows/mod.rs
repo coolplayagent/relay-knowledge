@@ -2,7 +2,13 @@
 
 use crate::domain::RepositoryCodeRange;
 
+pub(super) struct SymbolOwner {
+    pub(super) hint: String,
+    pub(super) state: String,
+}
+
 pub(super) struct SymbolRow {
+    pub(super) owner: Option<SymbolOwner>,
     pub(super) symbol_snapshot_id: String,
     pub(super) canonical_symbol_id: String,
     pub(super) file_id: String,

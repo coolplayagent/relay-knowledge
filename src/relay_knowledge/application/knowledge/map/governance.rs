@@ -149,7 +149,13 @@ impl KnowledgeMapService {
         ))
     }
 
-    pub(super) async fn ensure_baseline_files(&self) -> Result<(), KnowledgeMapServiceError> {
+    pub(super) async fn ensure_baseline_files(
+        &self,
+        directories: &[RepositoryMapDirectory],
+    ) -> Result<(), KnowledgeMapServiceError> {
+        if self.map_type.uses_bundle_directories(directories) {
+            return Ok(());
+        }
         let contract = self.repository_root.join(self.contract_dir_name());
         ensure_owned_directory(&self.repository_root, &contract).await?;
         for directory in self.map_type.required_directories() {

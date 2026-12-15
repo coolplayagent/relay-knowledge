@@ -93,7 +93,7 @@ pub const CODESPEC_MAP_FILE_NAME: &str = "codespec-map.yaml";
 pub const CODESPEC_MAP_RELATIVE_PATH: &str = "codespec/codespec-map.yaml";
 
 /// Repository-relative authored business glossary filename.
-pub const BUSINESS_GLOSSARY_FILE_NAME: &str = "business-glossary.yaml";
+pub const BUSINESS_GLOSSARY_FILE_NAME: &str = crate::domain::BUSINESS_GLOSSARY_FILE_NAME;
 
 /// Repository-relative authored business glossary path.
 pub const BUSINESS_GLOSSARY_RELATIVE_PATH: &str = crate::domain::BUSINESS_GLOSSARY_RELATIVE_PATH;

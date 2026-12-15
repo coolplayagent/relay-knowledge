@@ -62,6 +62,9 @@ impl KnowledgeMapService {
             Err(error) => diagnostics.push(format!("failed to read AGENTS.md: {error}")),
         }
 
+        // Multiple independent checks can encounter the same invalid root.
+        let mut seen = std::collections::HashSet::new();
+        diagnostics.retain(|message| seen.insert(message.clone()));
         Ok(KnowledgeMapValidationResponse {
             metadata: metadata(context),
             path: self.relative_path().to_owned(),
@@ -240,6 +243,7 @@ impl KnowledgeMapService {
             && self.map_type == crate::domain::RepositoryMapType::Knowledge
         {
             map.validate_reserved_repository_routes()?;
+            KnowledgeMap::validate_glossary_layout(&map.sources, &manifest.directories)?;
         }
         Ok(())
     }
@@ -318,16 +322,24 @@ impl KnowledgeMapService {
             )
         })?;
         if source.kind != KnowledgeMapSourceKind::File
-            || !matches!(
-                source.uri.as_str(),
-                BUSINESS_GLOSSARY_RELATIVE_PATH | LEGACY_BUSINESS_GLOSSARY_RELATIVE_PATH
-            )
             || source.source_scope.as_deref() != Some("repo")
         {
             return Err(KnowledgeMapServiceError::Integrity(
                 "reserved source 'repository-business-glossary' must use topic 'business-knowledge', kind file, a recognized glossary URI, and source scope repo"
                     .to_owned(),
             ));
+        }
+        if source.uri != LEGACY_BUSINESS_GLOSSARY_RELATIVE_PATH
+            || root.contract_dir != crate::project::LEGACY_AGENT_CONTRACT_DIR_NAME
+        {
+            let directories = match serde_norway::from_str::<KnowledgeMapSchemaProbe>(&root.content)
+            {
+                Ok(probe) if probe.schema_version == ARTIFACT_SCHEMA_VERSION => {
+                    parse_manifest(&root.content)?.directories
+                }
+                _ => Vec::new(),
+            };
+            KnowledgeMap::validate_glossary_layout(std::slice::from_ref(&source), &directories)?;
         }
         let path = safe_repository_source_path(&self.repository_root, &source.uri).await?;
         let content = fs::read(path).await?;

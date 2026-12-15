@@ -26,11 +26,18 @@ pub(in crate::code) struct GitTreeLookup {
     pub(in crate::code) kind: String,
 }
 
+#[cfg(test)]
+thread_local! {
+    pub(in crate::code) static TREE_PATH_PROBES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 pub(in crate::code) fn git_tree_entry(
     root: &Path,
     commit: &str,
     path: &str,
 ) -> Result<Option<GitTreeLookup>, CodeIndexError> {
+    #[cfg(test)]
+    TREE_PATH_PROBES.set(TREE_PATH_PROBES.get() + 1);
     let bytes = git_bytes(root, ["ls-tree", "-z", commit, "--", path])?;
     parse_git_tree_lookup(&bytes)
 }

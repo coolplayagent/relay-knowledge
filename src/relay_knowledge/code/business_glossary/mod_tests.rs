@@ -254,26 +254,7 @@ fn rejects_a_v4_reserved_glossary_source_with_a_noncanonical_uri() {
         "schema_version: 1\ndomains: []\nterms: []\n",
     )
     .expect("noncanonical glossary should write");
-    let shard = concat!(
-        "schema_version: 4\n",
-        "topic:\n",
-        "  id: business-knowledge\n",
-        "  title: Business knowledge\n",
-        "  description: Authored glossary\n",
-        "sources:\n",
-        "  - id: repository-business-glossary\n",
-        "    topic: business-knowledge\n",
-        "    kind: file\n",
-        "    uri: docs/glossary.yaml\n",
-        "    read_policy: direct\n",
-        "    write_policy: manual-review\n",
-        "    status: active\n",
-        "    version: 1\n",
-        "    source_scope: repo\n",
-        "route:\n",
-        "  topic: business-knowledge\n",
-        "  source_order: [repository-business-glossary]\n",
-    );
+    let shard = business_shard("docs/glossary.yaml");
     let digest = super::sha256(shard.as_bytes());
     let shard_ref = format!("topics/topic-business-knowledge-{digest}.yaml");
     let manifest = format!(
@@ -284,7 +265,7 @@ fn rejects_a_v4_reserved_glossary_source_with_a_noncanonical_uri() {
         manifest,
     )
     .expect("v4 manifest should write");
-    fs::write(repository.path().join("knowledge").join(&shard_ref), shard)
+    fs::write(repository.path().join("knowledge").join(&shard_ref), &shard)
         .expect("v4 topic shard should write");
     git(&repository, &["init"]);
     git(
@@ -519,4 +500,93 @@ fn git_path(repository: &Path, arguments: &[&str]) -> String {
         .expect("UTF-8 git output")
         .trim()
         .to_owned()
+}
+
+fn business_shard(uri: &str) -> String {
+    concat!(
+        "schema_version: 4\n",
+        "topic:\n",
+        "  id: business-knowledge\n",
+        "  title: Business knowledge\n",
+        "  description: Authored glossary\n",
+        "sources:\n",
+        "  - id: repository-business-glossary\n",
+        "    topic: business-knowledge\n",
+        "    kind: file\n",
+        "    uri: docs/glossary.yaml\n",
+        "    read_policy: direct\n",
+        "    write_policy: manual-review\n",
+        "    status: active\n",
+        "    version: 1\n",
+        "    source_scope: repo\n",
+        "route:\n",
+        "  topic: business-knowledge\n",
+        "  source_order: [repository-business-glossary]\n",
+    )
+    .replace("docs/glossary.yaml", uri)
+}
+
+#[test]
+fn only_a_reviewed_bundle_owner_can_supply_a_snapshot_bound_glossary() {
+    let repository = TestRepository::new();
+    let root = repository.path().join("knowledge");
+    fs::create_dir_all(root.join("topics")).unwrap();
+    fs::create_dir_all(root.join("operations/terms")).unwrap();
+    fs::write(root.join("operations/index.md"), "# Operations").unwrap();
+    let uri = "knowledge/operations/terms/business-glossary.yaml";
+    let shard = business_shard(uri);
+    let digest = super::sha256(shard.as_bytes());
+    let shard_ref = format!("topics/topic-business-knowledge-{digest}.yaml");
+    fs::write(root.join(&shard_ref), &shard).unwrap();
+    let manifest = format!(
+        r#"schema_version: 4
+artifact_kind: map
+map_type: knowledge
+directories:
+  - directory: operations
+    purpose: Reviewed operational terms
+    content_scope: [knowledge/operations/**]
+    key_files: [knowledge/operations/index.md]
+    load_hint: task_match
+    relations: []
+    update_rule: reviewed
+topics:
+  - id: business-knowledge
+    title: Business knowledge
+    description: Authored glossary
+    source_ids: [repository-business-glossary]
+    ref: {shard_ref}
+    digest: {digest}
+"#
+    );
+    let manifest_path = root.join("knowledge-map.yaml");
+    fs::write(&manifest_path, &manifest).unwrap();
+    fs::write(
+        repository.path().join(uri),
+        "schema_version: 1\ndomains: [{id: ops, name: Operations}]\nterms: []\n",
+    )
+    .unwrap();
+    git(&repository, &["init"]);
+    git(
+        &repository,
+        &["config", "user.email", "test@example.invalid"],
+    );
+    git(&repository, &["config", "user.name", "Test"]);
+    git(&repository, &["add", "knowledge"]);
+    git(&repository, &["commit", "-m", "Declare bundle"]);
+    let commit = git(&repository, &["rev-parse", "HEAD"]);
+    fs::write(repository.path().join(uri), "invalid").unwrap();
+    let loaded =
+        load_business_knowledge_projection(&registration(&repository), "snapshot", &commit)
+            .unwrap();
+    assert_eq!(loaded.sources.len(), 1);
+    assert_eq!(loaded.sources[0].source_path, uri);
+    assert_eq!(loaded.sources[0].glossary.domains[0].id, "ops");
+    fs::write(&manifest_path, manifest.replace("operations", "operation")).unwrap();
+    git(&repository, &["add", "knowledge/knowledge-map.yaml"]);
+    git(&repository, &["commit", "-m", "Move owner only"]);
+    let mismatch = git(&repository, &["rev-parse", "HEAD"]);
+    let error = load_business_knowledge_projection(&registration(&repository), "moved", &mismatch)
+        .unwrap_err();
+    assert!(error.to_string().contains("reviewed bundle"), "{error}");
 }

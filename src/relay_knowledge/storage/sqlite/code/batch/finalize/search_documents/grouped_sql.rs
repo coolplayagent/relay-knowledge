@@ -1,4 +1,22 @@
-//! Static first-page and continuation SQL for grouped reference-search finalization.
+//! Static progress and page SQL for grouped reference-search finalization.
+
+pub(super) const INITIALIZE_PROGRESS: &str =
+    "INSERT INTO code_repository_reference_search_progress (
+             source_scope, projection_version, stage, completed_page_ordinal, cleanup_cursor_rowid,
+             cleanup_cursor_record_id,
+             discovery_cursor_reference_id, build_cursor_group_id,
+             expected_reference_count, cleanup_total_count, discovered_reference_count,
+             discovered_group_count, build_total_count, cleaned_count, built_count,
+             page_document_limit, page_byte_limit
+         ) VALUES (?1, ?2, 'cleanup', 0, NULL, NULL, NULL, NULL, ?3, 0, 0, 0, 0, 0, 0, ?4, ?5)";
+
+pub(super) const LOAD_PROGRESS: &str =
+    "SELECT projection_version, stage, completed_page_ordinal, cleanup_cursor_rowid,
+                    cleanup_cursor_record_id, discovery_cursor_reference_id, build_cursor_group_id,
+                    expected_reference_count, cleanup_total_count,
+                    discovered_reference_count, discovered_group_count, build_total_count,
+                    cleaned_count, built_count, page_document_limit, page_byte_limit
+             FROM code_repository_reference_search_progress WHERE source_scope = ?1";
 
 pub(super) const CLEANUP_SCAN_FIRST: &str = "SELECT metadata.search_rowid,
          length(CAST(metadata.record_id AS BLOB)),
@@ -171,44 +189,50 @@ pub(super) const CLEANUP_METADATA_AFTER: &str = "DELETE FROM code_repository_sea
      WHERE source_scope = ?1 AND document_kind = 'reference'
        AND record_id > ?2 AND record_id <= ?3";
 
+// Each path has a single language in this frozen scope. Join it once per
+// group, after aggregating the admitted page. The first page requires a
+// clean owner set, so an unexpected pre-existing group fails the insert.
 pub(super) const DISCOVERY_UPSERT_FIRST: &str =
     "INSERT INTO code_repository_reference_search_groups (
          source_scope, group_id, name, kind, path, target_hint, language_id, occurrence_count
      )
-     SELECT ?1, MIN(reference.reference_id), reference.name, reference.kind,
-            reference.path, coalesce(reference.target_hint, ''),
-            coalesce(file.language_id, ''), COUNT(*)
-     FROM code_repository_references reference
+     SELECT ?1, grouped.group_id, grouped.name, grouped.kind, grouped.path,
+            grouped.hint, coalesce(file.language_id, ''), grouped.occurrences
+     FROM (
+         SELECT min(reference_id) AS group_id, name, kind, path,
+                coalesce(target_hint, '') AS hint, count(*) AS occurrences
+         FROM code_repository_references
+         WHERE source_scope = ?1 AND reference_id <= ?2
+         GROUP BY name, kind, path, coalesce(target_hint, '')
+     ) grouped
      LEFT JOIN code_repository_files file
-       ON file.source_scope = reference.source_scope AND file.path = reference.path
-     WHERE reference.source_scope = ?1 AND reference.reference_id <= ?2
-     GROUP BY reference.name, reference.kind, reference.path,
-              coalesce(reference.target_hint, ''), coalesce(file.language_id, '')
-     ON CONFLICT (source_scope, name, kind, path, target_hint) DO UPDATE SET
-         group_id = min(group_id, excluded.group_id),
-         language_id = excluded.language_id,
-         occurrence_count = occurrence_count + excluded.occurrence_count
-     RETURNING group_id";
+       ON file.source_scope = ?1 AND file.path = grouped.path
+     RETURNING 1";
 
+// A previous page already owns the minimum ID. Reassigning group_id even
+// to itself rewrites both its primary and path indexes. Reject an owner
+// ahead of the cursor via the NOT NULL count constraint. WHERE 1 separates
+// the JOIN from SQLite's UPSERT clause. Return one bit per affected group.
 pub(super) const DISCOVERY_UPSERT_AFTER: &str =
     "INSERT INTO code_repository_reference_search_groups (
          source_scope, group_id, name, kind, path, target_hint, language_id, occurrence_count
      )
-     SELECT ?1, MIN(reference.reference_id), reference.name, reference.kind,
-            reference.path, coalesce(reference.target_hint, ''),
-            coalesce(file.language_id, ''), COUNT(*)
-     FROM code_repository_references reference
+     SELECT ?1, grouped.group_id, grouped.name, grouped.kind, grouped.path,
+            grouped.hint, coalesce(file.language_id, ''), grouped.occurrences
+     FROM (
+         SELECT min(reference_id) AS group_id, name, kind, path,
+                coalesce(target_hint, '') AS hint, count(*) AS occurrences
+         FROM code_repository_references
+         WHERE source_scope = ?1 AND reference_id > ?2 AND reference_id <= ?3
+         GROUP BY name, kind, path, coalesce(target_hint, '')
+     ) grouped
      LEFT JOIN code_repository_files file
-       ON file.source_scope = reference.source_scope AND file.path = reference.path
-     WHERE reference.source_scope = ?1 AND reference.reference_id > ?2
-       AND reference.reference_id <= ?3
-     GROUP BY reference.name, reference.kind, reference.path,
-              coalesce(reference.target_hint, ''), coalesce(file.language_id, '')
+       ON file.source_scope = ?1 AND file.path = grouped.path
+     WHERE 1
      ON CONFLICT (source_scope, name, kind, path, target_hint) DO UPDATE SET
-         group_id = min(group_id, excluded.group_id),
-         language_id = excluded.language_id,
-         occurrence_count = occurrence_count + excluded.occurrence_count
-     RETURNING group_id";
+         occurrence_count = CASE WHEN group_id <= ?2
+                                 THEN occurrence_count + excluded.occurrence_count END
+     RETURNING group_id > ?2";
 
 pub(super) const BUILD_INSERT_SEARCH_FIRST: &str = "INSERT INTO code_repository_search (
          source_scope, document_kind, record_id, path, language_id, content

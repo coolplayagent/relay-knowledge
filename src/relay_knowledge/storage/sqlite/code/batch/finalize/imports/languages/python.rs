@@ -1,6 +1,7 @@
+use crate::storage::StorageError;
 use std::collections::BTreeMap;
 
-use super::super::{super::symbols::SymbolKey, ImportResolution, module_paths, symbol_targets};
+use super::super::{super::symbols::ImportSymbols, ImportResolution, module_paths, symbol_targets};
 use crate::code::source_roots::source_relative_path;
 
 #[cfg(test)]
@@ -11,29 +12,24 @@ pub(super) fn resolve(
     import_path: &str,
     statement: &str,
     indexed_module_paths: &BTreeMap<String, Vec<String>>,
-    symbols_by_name: &BTreeMap<String, Vec<SymbolKey>>,
-) -> ImportResolution {
+    symbols: &mut ImportSymbols<'_>,
+) -> Result<ImportResolution, StorageError> {
     if !(import_path.ends_with(".py") || import_path.ends_with(".pyw")) {
-        return ImportResolution::Unresolved;
+        return Ok(ImportResolution::Unresolved);
     }
     let statement = statement.trim().trim_end_matches(';').trim();
     if let Some(body) = statement.strip_prefix("from ") {
         let Some((module, names)) = body.split_once(" import ") else {
-            return ImportResolution::Unresolved;
+            return Ok(ImportResolution::Unresolved);
         };
         let module_paths = module_path_candidates(import_path, module.trim());
         if module_paths.is_empty() {
-            return ImportResolution::Unresolved;
+            return Ok(ImportResolution::Unresolved);
         }
         let imported_names = parse_imported_names(names);
         return combined_resolution(
             imported_names.iter().map(|name| {
-                resolve_imported_name(
-                    name,
-                    module_paths.as_slice(),
-                    indexed_module_paths,
-                    symbols_by_name,
-                )
+                resolve_imported_name(name, module_paths.as_slice(), indexed_module_paths, symbols)
             }),
             statement,
         );
@@ -49,66 +45,68 @@ pub(super) fn resolve(
                 absolute_module_path(module)
             })
             .any(|module_path| module_exists(&module_path, indexed_module_paths));
-        return if resolved {
+        return Ok(if resolved {
             ImportResolution::Resolved(statement.to_owned())
         } else {
             ImportResolution::Unresolved
-        };
+        });
     }
 
-    ImportResolution::Unresolved
+    Ok(ImportResolution::Unresolved)
 }
 
 fn resolve_imported_name(
     name: &str,
     module_paths: &[String],
     indexed_module_paths: &BTreeMap<String, Vec<String>>,
-    symbols_by_name: &BTreeMap<String, Vec<SymbolKey>>,
-) -> ImportResolution {
+    symbols: &mut ImportSymbols<'_>,
+) -> Result<ImportResolution, StorageError> {
     let symbol_paths = module_paths
         .iter()
         .flat_map(|module_path| module_files(module_path))
         .collect::<Vec<_>>();
-    match symbol_targets::resolve_name_in_paths(name, &symbol_paths, symbols_by_name) {
-        ImportResolution::Unresolved => {
-            if module_paths.iter().any(|module_path| {
-                module_exists(&format!("{module_path}/{name}"), indexed_module_paths)
-            }) {
-                ImportResolution::Resolved(name.to_owned())
-            } else {
-                ImportResolution::Unresolved
+    Ok(
+        match symbol_targets::resolve_name_in_paths(name, &symbol_paths, symbols)? {
+            ImportResolution::Unresolved => {
+                if module_paths.iter().any(|module_path| {
+                    module_exists(&format!("{module_path}/{name}"), indexed_module_paths)
+                }) {
+                    ImportResolution::Resolved(name.to_owned())
+                } else {
+                    ImportResolution::Unresolved
+                }
             }
-        }
-        resolution => resolution,
-    }
+            resolution => resolution,
+        },
+    )
 }
 
 fn combined_resolution(
-    results: impl IntoIterator<Item = ImportResolution>,
+    results: impl IntoIterator<Item = Result<ImportResolution, StorageError>>,
     statement: &str,
-) -> ImportResolution {
+) -> Result<ImportResolution, StorageError> {
     let mut total = 0usize;
     let mut resolved = 0usize;
     let mut ambiguous = false;
     for result in results {
         total += 1;
-        match result {
+        match result? {
             ImportResolution::Resolved(_) => resolved += 1,
             ImportResolution::Ambiguous => ambiguous = true,
             ImportResolution::Unresolved => {}
         }
     }
     if total == 0 {
-        return ImportResolution::Unresolved;
+        return Ok(ImportResolution::Unresolved);
     }
     if ambiguous || (resolved > 0 && resolved < total) {
-        return ImportResolution::Ambiguous;
+        return Ok(ImportResolution::Ambiguous);
     }
     if resolved == total {
-        return ImportResolution::Resolved(statement.to_owned());
+        return Ok(ImportResolution::Resolved(statement.to_owned()));
     }
 
-    ImportResolution::Unresolved
+    Ok(ImportResolution::Unresolved)
 }
 
 fn module_exists(module_path: &str, indexed_module_paths: &BTreeMap<String, Vec<String>>) -> bool {

@@ -255,6 +255,21 @@ fn extract_tag_captures(
         if let (Some(name_node), Some((capture_kind, target_node))) =
             (name_capture, primary_capture)
         {
+            // QueryCursor does not evaluate Ruby's local-variable predicate.
+            // Use explicit method sends here and classify bare names in source order.
+            // The Python walk records a single terminal for wrapped and
+            // unwrapped names, including calls in assignment targets.
+            // The Rust source-order pass records both qualified and bare
+            // macros with textual scope before name-based call resolution.
+            if capture_kind == "reference.call"
+                && ((language.id == "python" && target_node.kind() == "call")
+                    || (language.id == "rust" && target_node.kind() == "macro_invocation")
+                    || (language.id == "ruby" && target_node == name_node)
+                    || (language.id == "php"
+                        && super::languages::php::first_class_callable(target_node)))
+            {
+                continue;
+            }
             let doc_owner_node = capture_doc_owner_node(language.id, &capture_kind, target_node);
             captures.push(TagCapture {
                 name: node_text(content, name_node),

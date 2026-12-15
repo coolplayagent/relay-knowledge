@@ -3,30 +3,23 @@
 use crate::{
     domain::{
         CodeIndexPublicationFence, CodeSoftwareProjectionPhase, SoftwareGlobalProjection,
-        SoftwareGlobalRequest,
+        SoftwareGlobalRequest, SoftwareGlobalStatus,
     },
     storage::{SoftwareProjectionStore, StorageError, StorageFuture},
 };
 
 use super::{ensure_queryable_code_scope, lifecycle};
-use crate::storage::sqlite::{SqliteGraphStore, software};
+use crate::storage::sqlite::{
+    SqliteGraphStore, connection_runtime::retry::retry_sqlite_transient, software,
+};
 
-impl SoftwareProjectionStore for SqliteGraphStore {
-    fn refresh_software_global_projection(
-        &self,
-        source_scope: String,
-    ) -> StorageFuture<'_, SoftwareGlobalProjection> {
-        self.run(move |connection| {
-            ensure_queryable_code_scope(connection, &source_scope)?;
-            software::refresh_projection(connection, &source_scope)
-        })
-    }
-
-    fn refresh_software_global_projection_with_fence(
+impl SqliteGraphStore {
+    fn refresh_fenced_software<T: Send + 'static>(
         &self,
         source_scope: String,
         fence: CodeIndexPublicationFence,
-    ) -> StorageFuture<'_, SoftwareGlobalProjection> {
+        read_result: fn(&rusqlite::Connection, SoftwareGlobalStatus) -> Result<T, StorageError>,
+    ) -> StorageFuture<'_, T> {
         let this = self.clone();
         Box::pin(async move {
             let mut completed_phases = 0usize;
@@ -46,7 +39,12 @@ impl SoftwareProjectionStore for SqliteGraphStore {
                             step_fence,
                             authority_path.as_deref(),
                         )?;
-                        software::advance_fenced_projection(connection, &step_scope, &guard)
+                        // A concurrent commit can invalidate the read snapshot before
+                        // the fence obtains its writer lock. Retry one whole transaction
+                        // so both the live lease and the durable phase are read anew.
+                        retry_sqlite_transient(|| {
+                            software::advance_fenced_projection(connection, &step_scope, &guard)
+                        })
                     })
                     .await?;
                 match advance {
@@ -65,10 +63,43 @@ impl SoftwareProjectionStore for SqliteGraphStore {
                 }
             }
             this.run_read_snapshot(move |connection| {
-                software::refreshed_fenced_projection(connection, &source_scope)
+                let status = software::refreshed_fenced_status(
+                    connection,
+                    &source_scope,
+                    &fence.repository_id,
+                )?;
+                read_result(connection, status)
             })
             .await
         })
+    }
+}
+
+impl SoftwareProjectionStore for SqliteGraphStore {
+    fn refresh_software_global_projection(
+        &self,
+        source_scope: String,
+    ) -> StorageFuture<'_, SoftwareGlobalProjection> {
+        self.run(move |connection| {
+            ensure_queryable_code_scope(connection, &source_scope)?;
+            software::refresh_projection(connection, &source_scope)
+        })
+    }
+
+    fn refresh_software_global_projection_with_fence(
+        &self,
+        source_scope: String,
+        fence: CodeIndexPublicationFence,
+    ) -> StorageFuture<'_, SoftwareGlobalProjection> {
+        self.refresh_fenced_software(source_scope, fence, software::refreshed_fenced_projection)
+    }
+
+    fn refresh_software_global_status_with_fence(
+        &self,
+        source_scope: String,
+        fence: CodeIndexPublicationFence,
+    ) -> StorageFuture<'_, SoftwareGlobalStatus> {
+        self.refresh_fenced_software(source_scope, fence, |_, status| Ok(status))
     }
 
     fn software_global_projection(

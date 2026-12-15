@@ -317,6 +317,7 @@ fn chunk(
 
 fn file(source_scope: &str, file_id: &str, path: &str) -> RepositoryCodeFileRecord {
     RepositoryCodeFileRecord {
+        okf_projection_v1: None,
         repository_id: "repo".to_owned(),
         source_scope: source_scope.to_owned(),
         file_id: file_id.to_owned(),

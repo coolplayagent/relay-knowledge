@@ -17,6 +17,7 @@ fn degraded_status_records_one_file_and_one_diagnostic() {
     record_file_status(
         &mut build,
         FileStatusInput {
+            document: None,
             path: "src/lib.rs",
             file_id: "file-id",
             language_id: "rust",

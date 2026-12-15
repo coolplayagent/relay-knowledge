@@ -1,12 +1,12 @@
 //! Deterministically partitions an in-memory incremental snapshot into file-owned fact batches.
 
-use std::{collections::BTreeMap, ops::Range};
+use std::collections::BTreeMap;
 
 use serde::Serialize;
 
 use crate::{
     domain::{CodeIndexBatch, CodeIndexResourceBudget, CodeIndexSnapshot},
-    storage::StorageError,
+    storage::{CodeIndexPublicationInput, StorageError},
 };
 
 // Each searchable fact writes one FTS row and one exact-owner metadata row.
@@ -23,46 +23,44 @@ const PUBLISHED_STATE: &str = "published";
 
 pub(super) struct DeltaBatchPlan<'a> {
     snapshot: &'a CodeIndexSnapshot,
-    paths: Vec<&'a str>,
-    ranges: Vec<Range<usize>>,
+    last_paths: &'a [String],
+    path_ordered: bool,
 }
 
 impl<'a> DeltaBatchPlan<'a> {
     pub(super) fn new(
-        snapshot: &'a CodeIndexSnapshot,
+        snapshot: &'a CodeIndexPublicationInput,
         budget: CodeIndexResourceBudget,
     ) -> Result<Self, StorageError> {
-        // Preserve every previously admissible plan: batch_count is its durable
-        // replay cursor. A legacy plan with an oversized owner could never have
-        // written its first delta batch, so only that case can use staged-edge
-        // accounting without changing an already committed batch's membership.
-        match Self::partition(snapshot, budget, file_surfaces(snapshot, true)?) {
-            Err(StorageError::ResourceBudgetExceeded(_)) => {
-                Self::partition(snapshot, budget, file_surfaces(snapshot, false)?)
+        let (last_paths, path_ordered) = snapshot.delta_batch_bounds(budget, |snapshot| {
+            // Batch count is the replay cursor. Keep the existing partition
+            // if admissible, otherwise no legacy batch could have committed.
+            match Self::partition(snapshot, budget, file_surfaces(snapshot, true)?) {
+                Err(StorageError::ResourceBudgetExceeded(_)) => {
+                    Self::partition(snapshot, budget, file_surfaces(snapshot, false)?)
+                }
+                result => result,
             }
-            result => result,
-        }
+        })?;
+        Ok(Self {
+            snapshot,
+            last_paths,
+            path_ordered,
+        })
     }
 
     fn partition(
-        snapshot: &'a CodeIndexSnapshot,
+        snapshot: &CodeIndexSnapshot,
         budget: CodeIndexResourceBudget,
-        surfaces: BTreeMap<&'a str, FileSurface>,
-    ) -> Result<Self, StorageError> {
-        let paths = surfaces.keys().copied().collect::<Vec<_>>();
+        surfaces: BTreeMap<&str, FileSurface>,
+    ) -> Result<Vec<String>, StorageError> {
         let control_bytes = batch_control_bytes(snapshot)?;
-        let mut ranges = Vec::new();
-        let mut start = 0usize;
+        let mut last_paths = Vec::new();
+        let mut previous_path = "";
         let mut files = 0usize;
         let mut bytes = control_bytes;
         let mut rows = DURABLE_BATCH_CONTROL_ROW_COUNT;
-        for (index, path) in paths.iter().enumerate() {
-            let surface = surfaces.get(path).ok_or_else(|| {
-                StorageError::Invariant(format!(
-                    "durable delta file '{}' lost its owned-fact surface",
-                    path
-                ))
-            })?;
+        for (path, surface) in surfaces {
             let file_bytes = surface.bytes;
             let file_rows = surface.rows;
             if file_bytes
@@ -98,8 +96,7 @@ impl<'a> DeltaBatchPlan<'a> {
                     || next_bytes > budget.max_bytes_per_batch
                     || next_rows > budget.max_rows_per_batch)
             {
-                ranges.push(start..index);
-                start = index;
+                last_paths.push(previous_path.to_owned());
                 files = 1;
                 bytes = control_bytes
                     .checked_add(file_bytes)
@@ -112,19 +109,16 @@ impl<'a> DeltaBatchPlan<'a> {
                 bytes = next_bytes;
                 rows = next_rows;
             }
+            previous_path = path;
         }
-        if start < paths.len() {
-            ranges.push(start..paths.len());
+        if files > 0 {
+            last_paths.push(previous_path.to_owned());
         }
-        Ok(Self {
-            snapshot,
-            paths,
-            ranges,
-        })
+        Ok(last_paths)
     }
 
     pub(super) fn len(&self) -> usize {
-        self.ranges.len()
+        self.last_paths.len()
     }
 
     pub(super) fn batch(
@@ -132,24 +126,20 @@ impl<'a> DeltaBatchPlan<'a> {
         ordinal: usize,
         batch_index: usize,
     ) -> Result<CodeIndexBatch, StorageError> {
-        let range = self.ranges.get(ordinal).cloned().ok_or_else(|| {
+        let upper = self.last_paths.get(ordinal).ok_or_else(|| {
             StorageError::Invariant(format!(
                 "durable delta batch ordinal {ordinal} exceeds its {}-batch plan",
-                self.ranges.len()
+                self.len()
             ))
         })?;
-        let selected = self.paths[range]
-            .iter()
-            .copied()
-            .collect::<std::collections::BTreeSet<_>>();
-        let files = self
-            .snapshot
-            .files
-            .iter()
-            .filter(|file| selected.contains(file.path.as_str()))
-            .cloned()
-            .collect::<Vec<_>>();
-        let owns = |path: &str| selected.contains(path);
+        let owners = BatchOwners {
+            lower: ordinal
+                .checked_sub(1)
+                .map(|index| self.last_paths[index].as_str()),
+            upper,
+            path_ordered: self.path_ordered,
+        };
+        let files = owners.select(&self.snapshot.files, |row| &row.path);
         let parsed_byte_count = files.iter().try_fold(0usize, |total, file| {
             total
                 .checked_add(file.byte_len)
@@ -161,77 +151,46 @@ impl<'a> DeltaBatchPlan<'a> {
             batch_index,
             parsed_byte_count,
             files,
-            symbols: self
-                .snapshot
-                .symbols
-                .iter()
-                .filter(|record| owns(&record.path))
-                .cloned()
-                .collect(),
-            references: self
-                .snapshot
-                .references
-                .iter()
-                .filter(|record| owns(&record.path))
-                .cloned()
-                .collect(),
-            imports: self
-                .snapshot
-                .imports
-                .iter()
-                .filter(|record| owns(&record.path))
-                .cloned()
-                .collect(),
-            dependencies: self
-                .snapshot
-                .dependencies
-                .iter()
-                .filter(|record| owns(&record.path))
-                .cloned()
-                .collect(),
-            feature_flags: self
-                .snapshot
-                .feature_flags
-                .iter()
-                .filter(|record| owns(&record.path))
-                .cloned()
-                .collect(),
-            framework_nodes: self
-                .snapshot
-                .framework_nodes
-                .iter()
-                .filter(|record| owns(&record.path))
-                .cloned()
-                .collect(),
-            framework_edges: self
-                .snapshot
-                .framework_edges
-                .iter()
-                .filter(|record| owns(&record.path))
-                .cloned()
-                .collect(),
-            routes: self
-                .snapshot
-                .routes
-                .iter()
-                .filter(|record| owns(&record.path))
-                .cloned()
-                .collect(),
-            chunks: self
-                .snapshot
-                .chunks
-                .iter()
-                .filter(|record| owns(&record.path))
-                .cloned()
-                .collect(),
-            diagnostics: self
-                .snapshot
-                .diagnostics
-                .iter()
-                .filter(|record| owns(&record.path))
-                .cloned()
-                .collect(),
+            symbols: owners.select(&self.snapshot.symbols, |row| &row.path),
+            references: owners.select(&self.snapshot.references, |row| &row.path),
+            imports: owners.select(&self.snapshot.imports, |row| &row.path),
+            dependencies: owners.select(&self.snapshot.dependencies, |row| &row.path),
+            feature_flags: owners.select(&self.snapshot.feature_flags, |row| &row.path),
+            framework_nodes: owners.select(&self.snapshot.framework_nodes, |row| &row.path),
+            framework_edges: owners.select(&self.snapshot.framework_edges, |row| &row.path),
+            routes: owners.select(&self.snapshot.routes, |row| &row.path),
+            chunks: owners.select(&self.snapshot.chunks, |row| &row.path),
+            diagnostics: owners.select(&self.snapshot.diagnostics, |row| &row.path),
         })
+    }
+}
+
+// Every fact has a validated owner. Consecutive groups of sorted unique
+// owners therefore define the same (lower, upper] interval in every vector.
+struct BatchOwners<'a> {
+    lower: Option<&'a str>,
+    upper: &'a str,
+    path_ordered: bool,
+}
+
+impl BatchOwners<'_> {
+    fn select<T: Clone>(&self, records: &[T], path: impl Fn(&T) -> &str) -> Vec<T> {
+        if self.path_ordered {
+            let start = self
+                .lower
+                .map_or(0, |lower| records.partition_point(|row| path(row) <= lower));
+            let end = records.partition_point(|row| path(row) <= self.upper);
+            return records[start..end].to_vec();
+        }
+        // Owned or imported snapshots can interleave paths. Keep input order.
+        records
+            .iter()
+            .filter(|row| {
+                let key = path(row);
+                self.lower.is_none_or(|lower| key > lower) && key <= self.upper
+            })
+            .cloned()
+            .collect()
     }
 }
 
@@ -466,14 +425,14 @@ fn serialized_bytes<T: Serialize>(
     value: &T,
     snapshot: &CodeIndexSnapshot,
 ) -> Result<usize, StorageError> {
-    serde_json::to_vec(value)
-        .map(|encoded| encoded.len())
-        .map_err(|error| {
-            StorageError::Invariant(format!(
-                "durable delta surface for scope '{}' could not be serialized: {error}",
-                snapshot.source_scope
-            ))
-        })
+    // Measure only. The complete size feeds the existing admission error
+    // and staged-edge fallback, including for an oversized single owner.
+    super::super::admission::serialized_size(value, usize::MAX).map_err(|error| {
+        StorageError::Invariant(format!(
+            "durable delta surface for scope '{}' could not be serialized: {error}",
+            snapshot.source_scope
+        ))
+    })
 }
 
 fn persisted_bytes(

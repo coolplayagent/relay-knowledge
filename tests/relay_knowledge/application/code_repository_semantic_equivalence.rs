@@ -114,6 +114,14 @@ async fn leased_incremental_finalization_rebinds_an_unchanged_reference_like_cle
         .index_code_repository(full_request(), context("full-reference-base-through-task"))
         .await
         .expect("leased base full index should complete");
+    let cold_times = base
+        .summary
+        .progress
+        .phase_timings_ms
+        .as_deref()
+        .expect("cold workflow timings");
+    assert_eq!(cold_times.incremental_apply, 0);
+    assert!(cold_times.workflow >= cold_times.parse_and_write + cold_times.software_projection);
     let base_binding = reference_binding(&incremental_database, &base.summary.source_scope);
     assert_resolved_target(&base_binding, "u32");
 
@@ -140,6 +148,24 @@ async fn leased_incremental_finalization_rebinds_an_unchanged_reference_like_cle
     assert_eq!(incremental.summary.changed_path_count, 1);
     assert_eq!(incremental.summary.skipped_unchanged_count, 0);
     assert_eq!(incremental.summary.deleted_path_count, 0);
+    let times = incremental
+        .summary
+        .progress
+        .phase_timings_ms
+        .as_deref()
+        .expect("incremental workflow timings");
+    assert_eq!(times.parse_and_write, 0);
+    assert!(
+        times.workflow
+            >= times.snapshot
+                + times.incremental_apply
+                + times.reference_groups
+                + times.calls_and_search
+                + times.other_finalization
+                + times.business_projection
+                + times.software_projection
+                + times.maintenance
+    );
     assert_eq!(incremental.summary.progress.blob_read_count, 1);
     assert_eq!(incremental.summary.progress.parsed_file_count, 1);
     assert_eq!(incremental_checkpoint.state, "completed");
@@ -268,6 +294,7 @@ async fn second_task_adopts_the_same_content_scope_without_reusing_the_first_rec
     assert_eq!(second.summary.progress.parsed_file_count, 0);
     assert_eq!(second.summary.progress.sqlite_write_count, 0);
     assert_eq!(second.summary.progress.batch_count, 0);
+    assert!(second.summary.progress.phase_timings_ms.is_none());
     let adopted_checkpoint = store
         .code_index_checkpoint(second.summary.source_scope.clone())
         .await

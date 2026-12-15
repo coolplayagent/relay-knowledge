@@ -1,5 +1,7 @@
 //! Cross-language manual syntax-node extraction.
 
+mod rust_macros;
+
 use tree_sitter::Node;
 
 use crate::code::config_files::{self, ConfigFact, ConfigReference};
@@ -21,6 +23,8 @@ pub(super) fn collect_manual_nodes(
     config_references: &[ConfigReference],
     output: &mut FileParseOutput,
 ) -> Result<(), CodeIndexError> {
+    let mut macros = (context.language_id == "rust").then(|| rust_macros::MacroScopes::new(output));
+    let mut ruby = (context.language_id == "ruby").then(languages::ruby::LocalBindings::default);
     let mut stack = Vec::with_capacity(root.child_count().saturating_add(1));
     stack.push(root);
     while let Some(node) = stack.pop() {
@@ -36,7 +40,18 @@ pub(super) fn collect_manual_nodes(
         {
             upsert_symbol(output, symbol_record(context, &name, kind, &range)?);
         }
-        if let Some((name, range)) = manual_call(context, node) {
+        if let Some(scopes) = &mut macros {
+            match node.kind() {
+                "macro_definition" => scopes.define(node, context.content),
+                "macro_invocation" => scopes.record(context, node, output)?,
+                _ => {}
+            }
+        }
+        let call = match &mut ruby {
+            Some(locals) => locals.bare_call(context.content, node),
+            None => manual_call(context, node),
+        };
+        if let Some((name, range)) = call {
             upsert_reference(output, reference_record(context, &name, "call", &range)?);
         }
         for (name, kind, range) in manual_references(context, node) {
@@ -168,7 +183,30 @@ fn manual_call(context: &FileParseContext<'_>, node: Node<'_>) -> Option<(String
         .or_else(|| node.child_by_field_name("constructor"))
         .or_else(|| node.child(0))?;
 
-    callable_expression_name(context.content, function)
+    if !matches!(context.language_id, "rust" | "python") {
+        return callable_expression_name(context.content, function);
+    }
+    // An anonymous closure, a computed value or the result of another
+    // call has no named selector. The tree walk visits its inner calls
+    // independently. Taking its last identifier would invent an extra edge.
+    let selector = super::nodes::call_selector(function, context.language_id)?;
+    let (name, site) = match selector.kind() {
+        "identifier" => (selector, selector),
+        "attribute" if context.language_id == "python" => {
+            // Match Python's terminal identifier even in a chained receiver.
+            let member = selector.child_by_field_name("attribute")?;
+            (member, member)
+        }
+        "scoped_identifier" => (selector.child_by_field_name("name")?, selector),
+        "field_expression" => {
+            // Match the Rust tags capture without rescanning a receiver chain.
+            let field = selector.child_by_field_name("field")?;
+            (field, field)
+        }
+        _ => return None,
+    };
+    (matches!(name.kind(), "identifier" | "field_identifier") && !name.is_missing())
+        .then(|| (node_text(context.content, name), syntax_range(site)))
 }
 
 fn callable_expression_name(content: &str, function: Node<'_>) -> Option<(String, SyntaxRange)> {

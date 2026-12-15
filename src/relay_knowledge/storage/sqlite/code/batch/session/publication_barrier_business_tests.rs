@@ -63,7 +63,7 @@ async fn software_relationship_storage_rejects_invalid_public_flags_before_fence
     .await
     .unwrap();
     let error = store
-        .refresh_software_global_projection_with_fence(SOURCE_SCOPE.into(), fence)
+        .refresh_software_global_status_with_fence(SOURCE_SCOPE.into(), fence)
         .await
         .expect_err("invalid relationship facts must prevent fresh publication");
     assert!(matches!(
@@ -136,7 +136,7 @@ async fn code_index_persistence_performance_suite_fenced_projection_resumes_betw
         .await
         .expect("fenced full session should begin");
     store
-        .finalize_code_index_session_with_fence(session, fence.clone())
+        .finalize_code_index_session_with_fence(session.clone(), fence.clone())
         .await
         .expect("fenced code facts should stage");
     store
@@ -249,14 +249,61 @@ async fn code_index_persistence_performance_suite_fenced_projection_resumes_betw
         resumed_checkpoint.state,
         "finalizing:software_projection:v3:sdk_usages"
     );
-    let projection = store
-        .refresh_software_global_projection_with_fence(SOURCE_SCOPE.to_owned(), fence)
+    let reopened = store
+        .begin_code_index_session_with_fence(session, fence.clone())
+        .await
+        .expect("a new full-index session must resume the versioned projection");
+    assert_eq!(reopened, resumed_checkpoint);
+    let published = store
+        .refresh_software_global_status_with_fence(SOURCE_SCOPE.to_owned(), fence.clone())
         .await
         .expect("software facts should complete fenced publication");
-    assert!(!projection.status.stale);
-    assert_eq!(projection.status.file_count, PROJECTED_FILE_COUNT);
-    assert_eq!(projection.status.sdk_usage_count, PROJECTED_FILE_COUNT);
-    assert_eq!(projection.status.relationship_count, PROJECTED_FILE_COUNT);
+    assert!(!published.stale);
+    assert_eq!(published.file_count, PROJECTED_FILE_COUNT);
+    assert_eq!(published.sdk_usage_count, PROJECTED_FILE_COUNT);
+    assert_eq!(published.relationship_count, PROJECTED_FILE_COUNT);
+
+    // A retry keeps the real checkpoint and lease checks. Trace that final
+    // read snapshot separately from the writer phases on this in-memory store.
+    static READS: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+    store
+        .run(|connection| {
+            connection.trace(Some(|sql| {
+                let sql = sql.trim().to_ascii_lowercase();
+                let mut reads = READS.lock().unwrap();
+                if sql.starts_with("begin deferred") {
+                    reads.clear();
+                } else if sql.starts_with("select") || sql.starts_with("with") {
+                    reads.push(sql);
+                }
+            }));
+            Ok(())
+        })
+        .await
+        .unwrap();
+    let replay = store
+        .refresh_software_global_status_with_fence(SOURCE_SCOPE.into(), fence.clone())
+        .await
+        .expect("the same attempt can verify a completed publication");
+    store
+        .run(|connection| {
+            connection.trace(None);
+            Ok(())
+        })
+        .await
+        .unwrap();
+    let reads = std::mem::take(&mut *READS.lock().unwrap());
+    assert_eq!(reads.len(), 1, "unexpected projection reads: {reads:?}");
+    assert!(reads[0].contains("from software_global_status"));
+    assert_eq!(published, replay);
+    let projection = store
+        .refresh_software_global_projection_with_fence(SOURCE_SCOPE.into(), fence)
+        .await
+        .expect("explicit full refresh must still load the published rows");
+    assert_eq!(projection.status, published);
+    assert_eq!(projection.sdk_usages.len(), PROJECTED_FILE_COUNT);
+    assert_eq!(projection.entities.len(), published.entity_count);
+    assert_eq!(projection.statements.len(), published.statement_count);
     let stored_edges = store
         .run(|connection| {
             connection
@@ -388,4 +435,169 @@ async fn maven_legacy_projection_phases_replay_reactor_before_fenced_publication
             "legacy phase {phase} must not skip reactor refresh"
         );
     }
+}
+
+#[tokio::test]
+async fn code_index_persistence_performance_suite_projection_rechecks_lease_after_wal_conflict() {
+    use crate::{
+        domain::{CodeRepositoryRegistration, CodeSoftwareProjectionPhase},
+        storage::{SqliteGraphStore, StorageError},
+    };
+    use rusqlite::hooks::{AuthAction, AuthContext, Authorization};
+
+    for expire in [false, true] {
+        // Two independent connections need a private, file-backed WAL.
+        let (dir, store) = tokio::task::spawn_blocking(move || {
+            let dir = std::env::temp_dir().join(format!(
+                "projection-wal-{}-{}-{expire}",
+                std::process::id(),
+                now_millis()
+            ));
+            std::fs::create_dir(&dir).unwrap();
+            let store = SqliteGraphStore::open(dir.join("test.sqlite")).unwrap();
+            (dir, store)
+        })
+        .await
+        .unwrap();
+        store
+            .upsert_code_repository(
+                CodeRepositoryRegistration::new("repo", "fixture", "/tmp/repo", vec![], vec![])
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let (_, fence) = staged_publication_session(&store, LEASE_OWNER).await;
+        crate::storage::stage_empty_business_projection_with_fence_for_test(
+            &store,
+            "repo",
+            SOURCE_SCOPE,
+            "commit",
+            fence.clone(),
+        )
+        .await
+        .unwrap();
+
+        let initial_fence = fence.clone();
+        let (sent, received) = std::sync::mpsc::sync_channel(1);
+        store
+            .run(move |connection| {
+                let guard =
+                    lifecycle::publication_fence::prepare_guard(connection, initial_fence, None)?;
+                for expected in [
+                    CodeSoftwareProjectionPhase::Dependencies,
+                    CodeSoftwareProjectionPhase::SdkUsages,
+                    CodeSoftwareProjectionPhase::Lifecycle,
+                ] {
+                    let advance =
+                        software::advance_fenced_projection(connection, SOURCE_SCOPE, &guard)?;
+                    assert!(matches!(
+                        advance,
+                        software::FencedProjectionAdvance::Pending { checkpoint_state }
+                            if checkpoint_state == expected.checkpoint_state()
+                    ));
+                }
+
+                // Commit once after the scope read but before the writer upgrade.
+                // This forces SQLITE_BUSY_SNAPSHOT without racing a timer.
+                let mut other = Some(rusqlite::Connection::open(connection.path().unwrap())?);
+                connection.authorizer(Some(move |context: AuthContext<'_>| {
+                    if matches!(
+                        context.action,
+                        AuthAction::Update {
+                            table_name: "code_repository_publication_fences",
+                            ..
+                        }
+                    ) && let Some(writer) = other.take()
+                    {
+                        let changed = writer.execute(
+                            "UPDATE code_repository_index_tasks
+                             SET lease_expires_at_ms =
+                                 CASE WHEN ?1 THEN 1 ELSE lease_expires_at_ms + 1 END
+                             WHERE task_id = ?2 AND state = 'running'",
+                            rusqlite::params![expire, guard.task_id()],
+                        );
+                        let _ = sent.try_send(changed);
+                    }
+                    Authorization::Allow
+                }));
+                Ok(())
+            })
+            .await
+            .unwrap();
+        let result = store
+            .refresh_software_global_projection_with_fence(SOURCE_SCOPE.to_owned(), fence)
+            .await;
+        let checkpoint = store
+            .code_index_checkpoint(SOURCE_SCOPE.to_owned())
+            .await
+            .unwrap()
+            .unwrap();
+        drop(store);
+        tokio::task::spawn_blocking(move || std::fs::remove_dir_all(dir))
+            .await
+            .unwrap()
+            .unwrap();
+
+        assert_eq!(received.try_recv().unwrap().unwrap(), 1);
+        if expire {
+            assert!(matches!(
+                result,
+                Err(StorageError::InvalidInput(message)) if message.contains("no longer active")
+            ));
+            assert_eq!(
+                checkpoint.state,
+                CodeSoftwareProjectionPhase::Lifecycle.checkpoint_state()
+            );
+        } else {
+            assert!(!result.unwrap().status.stale);
+            assert_eq!(checkpoint.state, "completed");
+        }
+    }
+}
+
+#[tokio::test]
+async fn fenced_status_rejects_missing_stale_and_wrong_repository_after_publication() {
+    let store = registered_store().await;
+    let (session, fence) = staged_publication_session(&store, LEASE_OWNER).await;
+    crate::storage::stage_empty_business_projection_with_fence_for_test(
+        &store,
+        session.repository_id.clone(),
+        SOURCE_SCOPE,
+        session.resolved_commit_sha,
+        fence.clone(),
+    )
+    .await
+    .unwrap();
+    store
+        .refresh_software_global_status_with_fence(SOURCE_SCOPE.into(), fence)
+        .await
+        .unwrap();
+    store
+        .run(|connection| {
+            assert!(
+                software::refreshed_fenced_status(connection, "absent", "repo")
+                    .unwrap_err()
+                    .to_string()
+                    .contains("disappeared")
+            );
+            assert!(
+                software::refreshed_fenced_status(connection, SOURCE_SCOPE, "elsewhere")
+                    .unwrap_err()
+                    .to_string()
+                    .contains("no longer belongs")
+            );
+            connection.execute(
+                "UPDATE software_global_status SET stale=1 WHERE source_scope=?1",
+                [SOURCE_SCOPE],
+            )?;
+            assert!(
+                software::refreshed_fenced_status(connection, SOURCE_SCOPE, "repo")
+                    .unwrap_err()
+                    .to_string()
+                    .contains("remained stale")
+            );
+            Ok(())
+        })
+        .await
+        .unwrap();
 }

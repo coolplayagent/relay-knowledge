@@ -135,6 +135,77 @@ fn single_symbol_identity_miss_skips_broad_fts_for_exact_symbol_kinds() {
     ));
 }
 
+#[test]
+fn exact_typed_names_skip_fts_only_for_nonempty_complete_candidate_windows() {
+    for name in ["BuildLayer", "run_action"] {
+        let identity = SymbolIdentityQuery::from_query(name).unwrap();
+        for kind in [CodeQueryKind::Symbol, CodeQueryKind::Definition] {
+            let request = make_request(name, kind);
+            let hits = request.limit + 1;
+            assert!(identity_hits_can_answer_without_fts(
+                &request, &identity, hits, false
+            ));
+            assert!(!identity_hits_can_answer_without_fts(
+                &request, &identity, 0, false
+            ));
+            assert!(!identity_hits_can_answer_without_fts(
+                &request, &identity, hits, true
+            ));
+        }
+        let hybrid = make_request(name, CodeQueryKind::Hybrid);
+        assert!(!identity_hits_can_answer_without_fts(
+            &hybrid,
+            &identity,
+            hybrid.limit + 1,
+            false
+        ));
+    }
+    let lower = make_request("build", CodeQueryKind::Symbol);
+    let identity = SymbolIdentityQuery::from_query("build").unwrap();
+    assert!(!identity_hits_can_answer_without_fts(
+        &lower,
+        &identity,
+        lower.limit + 1,
+        false
+    ));
+}
+
+#[test]
+fn multiword_names_only_shortcut_complete_explicit_symbol_matches() {
+    let name = "Index source configuration";
+    let request = make_request(name, CodeQueryKind::Symbol);
+    let identity = SymbolIdentityQuery::for_symbol_search(&request).unwrap();
+    assert_eq!(identity.leaf_name(), name);
+    assert!(identity_hits_can_answer_without_fts(
+        &request, &identity, 1, false
+    ));
+    assert!(!identity_hits_can_answer_without_fts(
+        &request,
+        &identity,
+        request.limit + 1,
+        false
+    ));
+    assert!(!identity_hits_can_answer_without_fts(
+        &request, &identity, 1, true
+    ));
+    assert!(!identity_hits_can_answer_without_fts(
+        &request, &identity, 0, false
+    ));
+    assert!(!identity_miss_can_answer_without_fts(
+        &request, false, &identity
+    ));
+    for kind in [CodeQueryKind::Hybrid, CodeQueryKind::Definition] {
+        assert!(SymbolIdentityQuery::for_symbol_search(&make_request(name, kind)).is_none());
+    }
+    let scoped = make_request("Processor::run usage", CodeQueryKind::Symbol);
+    assert_eq!(
+        SymbolIdentityQuery::for_symbol_search(&scoped)
+            .unwrap()
+            .leaf_name(),
+        "run"
+    );
+}
+
 fn make_request(query: &str, kind: CodeQueryKind) -> CodeRetrievalRequest {
     CodeRetrievalRequest::new(
         query,

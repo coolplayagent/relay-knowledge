@@ -114,6 +114,32 @@ impl IndexExpectation {
     }
 }
 
+struct IndexFactCounts {
+    summary: Option<u64>,
+    committed: Option<u64>,
+    published: Option<u64>,
+}
+
+impl IndexFactCounts {
+    fn from_payload(payload: &Value, field: &str) -> Self {
+        Self {
+            summary: payload["summary"][field].as_u64(),
+            committed: payload["checkpoint"][format!("committed_{field}")].as_u64(),
+            published: payload["status"][field].as_u64(),
+        }
+    }
+
+    fn satisfy(&self, minimum: Option<&Value>) -> bool {
+        minimum.is_none_or(|value| {
+            value.as_u64().is_some_and(|floor| {
+                self.summary.is_some_and(|count| count >= floor)
+                    && self.summary == self.committed
+                    && self.summary == self.published
+            })
+        })
+    }
+}
+
 pub(super) fn cold_index_completion_validation(
     repo_name: &str,
     repo_config: &Value,
@@ -124,6 +150,12 @@ pub(super) fn cold_index_completion_validation(
         .get("cold_index_min_file_count")
         .and_then(Value::as_u64)
         .unwrap_or(1);
+    let minimum_symbols = repo_config.get("cold_index_min_symbol_count");
+    let symbols = IndexFactCounts::from_payload(payload, "symbol_count");
+    let symbols_match = symbols.satisfy(minimum_symbols);
+    let minimum_references = repo_config.get("cold_index_min_reference_count");
+    let references = IndexFactCounts::from_payload(payload, "reference_count");
+    let references_match = references.satisfy(minimum_references);
     let identity = IndexResultIdentity::from_payload(payload);
     let indexed_files = u64_at(payload, "/status/indexed_file_count");
     let task_state = str_at(payload, "/task/state").unwrap_or("missing");
@@ -135,7 +167,9 @@ pub(super) fn cold_index_completion_validation(
     let repository_stale = payload.pointer("/status/stale").and_then(Value::as_bool);
     let identity_matches = identity.matches_without_checkpoint(expectation)
         && identity.checkpoint_matches(expectation);
-    let passed = expectation.selected_file_count >= minimum_files
+    let passed = references_match
+        && symbols_match
+        && expectation.selected_file_count >= minimum_files
         && indexed_files == expectation.selected_file_count
         && task_state == "succeeded"
         && task_mode == "full"
@@ -147,6 +181,16 @@ pub(super) fn cold_index_completion_validation(
         && identity_matches;
     let evidence = serde_json::json!({
         "minimum_files": minimum_files,
+        "minimum_symbols": minimum_symbols,
+        "summary_symbols": symbols.summary,
+        "committed_symbols": symbols.committed,
+        "published_symbols": symbols.published,
+        "symbols_match": symbols_match,
+        "minimum_references": minimum_references,
+        "summary_references": references.summary,
+        "committed_references": references.committed,
+        "published_references": references.published,
+        "references_match": references_match,
         "selected_file_count": expectation.selected_file_count,
         "indexed_files": indexed_files,
         "task_state": task_state,
@@ -176,6 +220,19 @@ pub(super) fn incremental_index_completion_validation(
     expectation: &IndexExpectation,
     payload: &Value,
 ) -> CommandResult {
+    let minimum_references = repo_config.get("incremental_min_reference_count");
+    let references = IndexFactCounts::from_payload(payload, "reference_count");
+    let references_match = references.satisfy(minimum_references);
+    let minimum_batches = repo_config.get("incremental_min_batches");
+    let delta_batches = optional_u64_at(payload, "/summary/progress/batch_count");
+    // The outer checkpoint may also include the cloned base. Compare the
+    // dirty work to its own task-bound receipt, never to the outer count.
+    let receipt_batches = optional_u64_at(payload, "/checkpoint/incremental_summary/batch_count");
+    let batches_match = minimum_batches.is_none_or(|value| {
+        value.as_u64().is_some_and(|floor| {
+            delta_batches.is_some_and(|count| count >= floor) && delta_batches == receipt_batches
+        })
+    });
     let changed_paths = u64_at(payload, "/summary/changed_path_count");
     let blob_reads =
         optional_u64_at(payload, "/summary/progress/blob_read_count").unwrap_or(u64::MAX);
@@ -231,7 +288,9 @@ pub(super) fn incremental_index_completion_validation(
             && checkpoint_total_paths == expectation.selected_file_count
             && receipt_matches
             && identity.checkpoint_matches(expectation));
-    let passed = changed_paths == expected_changed_paths as u64
+    let passed = references_match
+        && batches_match
+        && changed_paths == expected_changed_paths as u64
         && blob_reads <= max_blob_reads
         && parsed_files <= max_parsed_files
         && task_state == "succeeded"
@@ -242,6 +301,19 @@ pub(super) fn incremental_index_completion_validation(
         && incremental_identity_matches
         && checkpoint_matches;
     let evidence = serde_json::json!({
+        "reference_proof": {
+            "required": minimum_references,
+            "summary": references.summary,
+            "committed": references.committed,
+            "published": references.published,
+            "matches": references_match,
+        },
+        "batch_proof": {
+            "required": minimum_batches,
+            "delta": delta_batches,
+            "receipt": receipt_batches,
+            "matches": batches_match,
+        },
         "expected_changed_paths": expected_changed_paths,
         "changed_paths": changed_paths,
         "blob_reads": blob_reads,

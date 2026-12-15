@@ -1,9 +1,12 @@
 //! Durable snapshot publication, fallback, and finalization-fence stage.
 
+use std::time::Instant;
+
 use crate::{
     api::{ApiError, CodeRepositoryIndexResponse},
+    application::service::duration_millis,
     domain::{CodeIndexMode, CodeIndexSnapshot, CodeIndexSummary},
-    storage::{CodeIndexPublicationTarget, StorageError},
+    storage::{CodeIndexPublicationInput, CodeIndexPublicationTarget, StorageError},
 };
 
 use super::{
@@ -115,6 +118,8 @@ async fn publish_incremental(
         &snapshot,
         workflow.task_lease.as_ref(),
     );
+    let started = Instant::now();
+    let snapshot = CodeIndexPublicationInput::from(snapshot);
     let mut previous_clone_step = None;
     let mut clone_attempt_count = 0usize;
     loop {
@@ -127,7 +132,7 @@ async fn publish_incremental(
                     Some(lease) => {
                         workflow
                             .store
-                            .apply_code_index_snapshot_with_fence(
+                            .apply_code_index_snapshot_page(
                                 attempt_snapshot,
                                 lease.publication_fence.clone(),
                             )
@@ -136,7 +141,12 @@ async fn publish_incremental(
                     None => {
                         workflow
                             .store
-                            .apply_code_index_snapshot(attempt_snapshot)
+                            .apply_code_index_snapshot(
+                                attempt_snapshot
+                                    .into_owned()
+                                    .await
+                                    .map_err(storage_api_error)?,
+                            )
                             .await
                     }
                 };
@@ -161,7 +171,14 @@ async fn publish_incremental(
         )
         .await?;
         match advance {
-            IncrementalSnapshotApply::Complete(summary) => return Ok(Some(*summary)),
+            IncrementalSnapshotApply::Complete(mut summary) => {
+                summary
+                    .progress
+                    .phase_timings_ms
+                    .get_or_insert_default()
+                    .incremental_apply = duration_millis(started.elapsed());
+                return Ok(Some(*summary));
+            }
             IncrementalSnapshotApply::FullFallback => return Ok(None),
             IncrementalSnapshotApply::FinalizationRequired { checkpoint_state } => {
                 let checkpoint = workflow
@@ -191,7 +208,8 @@ async fn publish_incremental(
                         )
                     })
                     .transpose()?;
-                let summary = resume_finalization(
+                let incremental_apply = duration_millis(started.elapsed());
+                let mut summary = resume_finalization(
                     &workflow.store,
                     actual_lease.as_ref(),
                     checkpoint.as_ref(),
@@ -203,6 +221,11 @@ async fn publish_incremental(
                         snapshot.source_scope
                     ))
                 })?;
+                summary
+                    .progress
+                    .phase_timings_ms
+                    .get_or_insert_default()
+                    .incremental_apply = incremental_apply;
                 return Ok(Some(summary));
             }
             IncrementalSnapshotApply::DurablePending {

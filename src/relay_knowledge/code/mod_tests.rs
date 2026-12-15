@@ -61,7 +61,7 @@ fn historical_reuse_budget_counts_files_expanded_from_gitlinks() {
 use crate::domain::CodeIndexResourceBudget;
 use std::fs;
 
-use super::changes::{GitChange, parse_name_status_z, tracked_entries};
+use super::changes::{GitChange, parse_diff_z, tracked_entries};
 use super::git::git_batch_blobs;
 use super::source::{
     reset_source_read_counts_for_root, source_language_filter_allows, source_read_counts_for_root,
@@ -495,7 +495,8 @@ fn incremental_deletions_survive_new_gitignore_rules() {
 }
 
 #[test]
-fn incremental_regular_changes_use_a_bounded_batch_blob_read() {
+fn code_index_persistence_performance_suite_incremental_edits_batch_blobs_without_path_probes() {
+    use source::gitlink::commands::TREE_PATH_PROBES;
     let repo = TempGitRepo::create("incremental-batch-blob-read");
     for index in 0..48 {
         repo.write(
@@ -515,6 +516,9 @@ fn incremental_regular_changes_use_a_bounded_batch_blob_read() {
     repo.git(["add", "."]);
     repo.git(["commit", "-m", "update files"]);
     reset_source_read_counts_for_root(repo.path.clone());
+    TREE_PATH_PROBES.set(0);
+    assert!(index::historical_reuse_diff_fits_budget(&repo.path, &base, "HEAD", &[], &[]).unwrap());
+    assert_eq!(TREE_PATH_PROBES.get(), 0);
 
     let snapshot = build_index_snapshot(
         &repo.registration(),
@@ -525,6 +529,10 @@ fn incremental_regular_changes_use_a_bounded_batch_blob_read() {
     .expect("incremental changes should index");
 
     assert_eq!(snapshot.files.len(), 48);
+    for (index, file) in snapshot.files.iter().enumerate() {
+        assert_eq!(file.path, format!("src/file_{index:02}.rs"));
+    }
+    assert_eq!(TREE_PATH_PROBES.get(), 0);
     assert_eq!(source_read_counts_for_root(&repo.path), (0, 1));
 }
 
@@ -774,7 +782,7 @@ fn diff_refs_reject_dash_prefixed_values() {
 #[test]
 fn parses_git_name_status_for_rename_copy_and_delete() {
     let changes =
-        parse_name_status_z(b"M\0src/lib.rs\0R100\0old.rs\0new.rs\0C100\0a.py\0b.py\0D\0gone.ts\0")
+        parse_diff_z(b"M\0src/lib.rs\0R100\0old.rs\0new.rs\0C100\0a.py\0b.py\0D\0gone.ts\0")
             .expect("name-status should parse");
 
     assert_eq!(

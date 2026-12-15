@@ -633,3 +633,59 @@ fn finalization_checkpoint(
         updated_at_ms: 1,
     }
 }
+
+#[test]
+fn code_index_persistence_performance_suite_groups_pages_before_rounding_elapsed_times() {
+    let mut times = FinalizationTimes::default();
+    let pending = |next: &str| CodeIndexFinalizationStep::Pending {
+        checkpoint_state: next.to_owned(),
+    };
+    for (from, to) in [
+        (
+            "finalizing:rebuild_reference_search:v2:discover:0",
+            "finalizing:rebuild_reference_search:v2:build:1",
+        ),
+        (
+            "finalizing:rebuild_reference_search:v2:build:1",
+            "finalizing:rebuild_reference_search",
+        ),
+    ] {
+        times.record(from, &pending(to), Duration::from_micros(600));
+    }
+    times.record(
+        "finalizing:rebuild_reference_search",
+        &pending("finalizing:rebuild_calls"),
+        Duration::from_millis(14),
+    );
+    times.record(
+        "finalizing:rebuild_calls",
+        &pending("finalizing:publish_scope"),
+        Duration::from_millis(3),
+    );
+    times.record(
+        "finalizing:rebuild_reference_search",
+        &pending("repair"),
+        Duration::from_millis(5),
+    );
+    assert_eq!(duration_millis(times.reference_groups), 1);
+    assert_eq!(duration_millis(times.calls_and_search), 14);
+    assert_eq!(duration_millis(times.other), 8);
+}
+
+#[test]
+fn index_timing_is_optional_for_old_payloads_and_round_trips_when_measured() {
+    let mut progress = test_summary().progress;
+    let old = serde_json::to_value(&progress).unwrap();
+    assert!(old.get("phase_timings_ms").is_none());
+    assert_eq!(
+        serde_json::from_value::<crate::domain::CodeIndexProgressSummary>(old).unwrap(),
+        progress
+    );
+    progress.phase_timings_ms.get_or_insert_default().workflow = 431;
+    let measured = serde_json::to_value(&progress).unwrap();
+    assert_eq!(measured["phase_timings_ms"]["workflow"], 431);
+    assert_eq!(
+        serde_json::from_value::<crate::domain::CodeIndexProgressSummary>(measured).unwrap(),
+        progress
+    );
+}

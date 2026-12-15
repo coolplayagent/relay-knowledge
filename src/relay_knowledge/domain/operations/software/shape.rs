@@ -164,26 +164,30 @@ pub fn reconcile_software_statements(
         }
     }
 
-    let mut competing = BTreeMap::<(String, SoftwarePredicate), BTreeSet<String>>::new();
+    // Supersedes is the only single-valued predicate here. The first
+    // distinct pair proves a conflict, regardless of later duplicates.
+    let mut previous_by_subject = HashMap::new();
+    let mut conflicts = BTreeSet::new();
     for statement in statements
         .iter()
         .filter(|statement| statement.fact_state == SoftwareFactState::Active)
         .filter(|statement| statement.predicate == SoftwarePredicate::Supersedes)
     {
-        if let Some(object) = statement.object_identity() {
-            competing
-                .entry((statement.subject_id.clone(), statement.predicate))
-                .or_default()
-                .insert(object.to_owned());
+        if let Some(object) = statement.object_identity()
+            && let Some(previous) =
+                previous_by_subject.insert(statement.subject_id.as_str(), object)
+            && previous != object
+        {
+            conflicts.insert(statement.subject_id.clone());
         }
     }
-    let conflicts = competing
-        .into_iter()
-        .filter_map(|(key, objects)| (objects.len() > 1).then_some(key))
-        .collect::<BTreeSet<_>>();
+    if conflicts.is_empty() {
+        return (statements, report);
+    }
     for statement in &mut statements {
         if statement.fact_state == SoftwareFactState::Active
-            && conflicts.contains(&(statement.subject_id.clone(), statement.predicate))
+            && statement.predicate == SoftwarePredicate::Supersedes
+            && conflicts.contains(statement.subject_id.as_str())
         {
             statement.fact_state = SoftwareFactState::Conflicting;
             statement.resolution_state = SoftwareStatementResolution::Conflicting;
@@ -193,15 +197,24 @@ pub fn reconcile_software_statements(
 }
 
 #[derive(Debug)]
-struct EntityShapeIndex {
+struct EntityShapeIndex<'a> {
     kind: SoftwareEntityKind,
-    source_scopes: BTreeSet<String>,
+    // A publication normally validates one scope. Allocate tree nodes only
+    // for identities that also occur in another scope.
+    first_scope: &'a str,
+    additional_scopes: BTreeSet<&'a str>,
 }
 
-fn entity_kind_index(
-    entities: &[SoftwareEntity],
+impl EntityShapeIndex<'_> {
+    fn occurs_in(&self, scope: &str) -> bool {
+        self.first_scope == scope || self.additional_scopes.contains(scope)
+    }
+}
+
+fn entity_kind_index<'a>(
+    entities: &'a [SoftwareEntity],
     diagnostics: &mut Vec<SoftwareShapeDiagnostic>,
-) -> HashMap<String, EntityShapeIndex> {
+) -> HashMap<&'a str, EntityShapeIndex<'a>> {
     let mut kinds = HashMap::new();
     for entity in entities {
         if entity
@@ -217,11 +230,12 @@ fn entity_kind_index(
                 "entity evidence must belong to the entity occurrence source scope",
             ));
         }
-        match kinds.entry(entity.entity_key.clone()) {
+        match kinds.entry(entity.entity_key.as_str()) {
             std::collections::hash_map::Entry::Vacant(entry) => {
                 entry.insert(EntityShapeIndex {
                     kind: entity.entity_kind,
-                    source_scopes: BTreeSet::from([entity.source_scope.clone()]),
+                    first_scope: entity.source_scope.as_str(),
+                    additional_scopes: BTreeSet::new(),
                 });
             }
             std::collections::hash_map::Entry::Occupied(mut entry) => {
@@ -234,10 +248,12 @@ fn entity_kind_index(
                         "one stable entity key cannot identify multiple entity kinds",
                     ));
                 }
-                entry
-                    .get_mut()
-                    .source_scopes
-                    .insert(entity.source_scope.clone());
+                if entry.get().first_scope != entity.source_scope {
+                    entry
+                        .get_mut()
+                        .additional_scopes
+                        .insert(entity.source_scope.as_str());
+                }
             }
         }
     }
@@ -248,19 +264,18 @@ fn validate_stable_identities(
     entities: &[SoftwareEntity],
     diagnostics: &mut Vec<SoftwareShapeDiagnostic>,
 ) {
-    let mut stable =
-        BTreeMap::<(String, SoftwareEntityKind, String, Option<String>), String>::new();
+    let mut stable = BTreeMap::new();
     for entity in entities
         .iter()
         .filter(|entity| !entity.entity_kind.is_occurrence_kind())
     {
         let identity = (
-            entity.repository_id.clone(),
+            entity.repository_id.as_str(),
             entity.entity_kind,
-            entity.name.clone(),
-            entity.namespace.clone(),
+            entity.name.as_str(),
+            entity.namespace.as_deref(),
         );
-        if let Some(previous) = stable.insert(identity, entity.entity_key.clone())
+        if let Some(previous) = stable.insert(identity, entity.entity_key.as_str())
             && previous != entity.entity_key
         {
             diagnostics.push(entity_diagnostic(
@@ -276,7 +291,7 @@ fn validate_stable_identities(
 
 fn validate_statement(
     statement: &SoftwareStatement,
-    entity_kinds: &HashMap<String, EntityShapeIndex>,
+    entity_kinds: &HashMap<&str, EntityShapeIndex<'_>>,
     diagnostics: &mut Vec<SoftwareShapeDiagnostic>,
 ) {
     if statement.evidence_refs.is_empty() {
@@ -361,7 +376,7 @@ fn validate_statement(
         ));
     }
 
-    let Some(subject) = entity_kinds.get(&statement.subject_id) else {
+    let Some(subject) = entity_kinds.get(statement.subject_id.as_str()) else {
         diagnostics.push(statement_diagnostic(
             statement,
             "software:RelationShape",
@@ -371,7 +386,7 @@ fn validate_statement(
         ));
         return;
     };
-    if !subject.source_scopes.contains(&statement.source_scope) {
+    if !subject.occurs_in(&statement.source_scope) {
         diagnostics.push(statement_diagnostic(
             statement,
             "software:RelationShape",
@@ -401,7 +416,7 @@ fn validate_statement(
             ));
             return;
         };
-        if !object.source_scopes.contains(&statement.source_scope) {
+        if !object.occurs_in(&statement.source_scope) {
             diagnostics.push(statement_diagnostic(
                 statement,
                 "software:RelationShape",

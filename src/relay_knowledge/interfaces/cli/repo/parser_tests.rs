@@ -541,9 +541,11 @@ fn parses_repo_command_forms_and_validation_errors() {
     );
     assert_eq!(
         parse_repo(&["status".to_owned(), "core".to_owned()]).expect("status command should parse"),
-        RepoCommand::Status {
-            alias: "core".to_owned()
-        }
+        RepoCommand::Status(crate::domain::CodeRepositoryStatusRequest {
+            expect_commit: None,
+            required_paths: Vec::new(),
+            repository: "core".to_owned()
+        })
     );
 
     assert_eq!(parse_query_kind("hybrid").unwrap(), CodeQueryKind::Hybrid);
@@ -694,4 +696,48 @@ fn parses_software_page_cursor_and_path() {
     assert_eq!(path_filters, vec!["module-a"]);
     assert_eq!(kind, SoftwareGlobalKind::Dependencies);
     assert_eq!(limit, 2);
+}
+
+#[test]
+fn status_rejects_unverified_or_ignored_arguments_and_accepts_explicit_snapshot_checks() {
+    let sha = "b".repeat(40);
+    let parse = |args: &[&str]| parse_repo(&args.iter().map(|s| s.to_string()).collect::<Vec<_>>());
+    let parsed = parse(&[
+        "status",
+        "core",
+        "--expect-commit",
+        &sha,
+        "--require-path",
+        "src/lib.rs",
+        "--require-path",
+        "src/cli.rs",
+    ])
+    .unwrap();
+    assert_eq!(
+        parsed,
+        RepoCommand::Status(
+            crate::domain::CodeRepositoryStatusRequest::new(
+                "core",
+                Some(sha.clone()),
+                vec!["src/lib.rs".into(), "src/cli.rs".into()]
+            )
+            .unwrap()
+        )
+    );
+    for args in [
+        vec!["status", "core", "--require-path", "src/lib.rs"],
+        vec!["status", "core", "--expect-commit", "HEAD"],
+        vec!["status", "core", "--expect-commit"],
+        vec![
+            "status",
+            "core",
+            "--expect-commit",
+            &sha,
+            "--expect-commit",
+            &sha,
+        ],
+        vec!["status", "core", "--unknown"],
+    ] {
+        assert!(parse(&args).is_err());
+    }
 }

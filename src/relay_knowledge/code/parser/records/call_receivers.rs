@@ -1,5 +1,8 @@
 //! Retains receiver syntax so a matching method name cannot prove its target.
-use super::super::nodes::static_declaration;
+use super::{
+    super::nodes::{call_selector, static_declaration},
+    rust_receivers::RustMembers,
+};
 use std::collections::BTreeMap;
 use tree_sitter::Node;
 
@@ -14,6 +17,7 @@ const MAX_HINT_BYTES: usize = 256;
 pub(in crate::code::parser) fn bind_call_receivers(
     root: Node<'_>,
     content: &str,
+    language: &str,
     symbols: &[RepositoryCodeSymbolRecord],
     references: &mut [RepositoryCodeReferenceRecord],
 ) -> Result<(), CodeIndexError> {
@@ -55,7 +59,8 @@ pub(in crate::code::parser) fn bind_call_receivers(
                 .push(symbol);
         }
     }
-    let java = symbols.iter().any(|symbol| symbol.language_id == "java");
+    let mut rust = (language == "rust").then(|| RustMembers::collect(symbols));
+    let java = language == "java";
     let java_types = if java {
         super::java_receivers::JavaTypes::extract(root, content)?
     } else {
@@ -71,7 +76,20 @@ pub(in crate::code::parser) fn bind_call_receivers(
             ));
         }
         let node = cursor.node();
-        if let Some((receiver, selector, member)) = receiver_selector(node) {
+        if node.kind() == "scoped_identifier"
+            && let Some(members) = &mut rust
+            && let Some(indices) = by_start.get(&node.start_byte())
+        {
+            for &index in indices {
+                let reference = &mut references[index];
+                if reference.byte_range.end as usize == node.end_byte() {
+                    members.bind(node, content, reference, &mut work, |work| {
+                        lexical_owner(node, &owners, work).map(|(owner, _)| owner)
+                    });
+                }
+            }
+        }
+        if let Some((receiver, selector, member)) = receiver_selector(language, node) {
             let owner = if receiver.kind() == "this"
                 && (!java
                     || (java_types.is_some()
@@ -114,7 +132,11 @@ pub(in crate::code::parser) fn bind_call_receivers(
                     {
                         continue;
                     }
-                    reference.target_hint = Some(format!("{receiver_text}.{member_text}"));
+                    reference.target_hint = Some(match node.kind() {
+                        "function_call_expression" => receiver_text.to_owned(),
+                        "scoped_call_expression" => format!("{receiver_text}::{member_text}"),
+                        _ => format!("{receiver_text}.{member_text}"),
+                    });
                     if cgo && receiver.kind() == "identifier" && receiver_text == "C" {
                         reference.name = format!("C.{member_text}");
                         reference.confidence_tier = "ambiguous".into();
@@ -215,10 +237,30 @@ fn lexical_owner<'a>(
     None
 }
 
-fn receiver_selector(node: Node<'_>) -> Option<(Node<'_>, Node<'_>, Node<'_>)> {
+fn receiver_selector<'tree>(
+    language: &str,
+    node: Node<'tree>,
+) -> Option<(Node<'tree>, Node<'tree>, Node<'tree>)> {
+    if language == "swift" && node.kind() == "navigation_expression" {
+        let target = node.child_by_field_name("target")?;
+        let receiver = target.child_by_field_name("rhs").unwrap_or(target);
+        let member = node
+            .child_by_field_name("suffix")?
+            .child_by_field_name("suffix")?;
+        return Some((receiver, member, member));
+    }
+    if language == "php" && node.kind() == "function_call_expression" {
+        let function = node.child_by_field_name("function")?;
+        let leaf = super::super::languages::php::qualified_leaf(function)?;
+        return Some((function, leaf, leaf));
+    }
+    if language == "php" && node.kind() == "scoped_call_expression" {
+        let member = node.child_by_field_name("name")?;
+        return Some((node.child_by_field_name("scope")?, member, member));
+    }
     if matches!(
         node.kind(),
-        "method_invocation" | "member_call_expression" | "call"
+        "method_invocation" | "member_call_expression" | "nullsafe_member_call_expression" | "call"
     ) {
         let receiver = node
             .child_by_field_name("object")
@@ -236,15 +278,11 @@ fn receiver_selector(node: Node<'_>) -> Option<(Node<'_>, Node<'_>, Node<'_>)> {
     ) {
         return None;
     }
-    let mut function = node
-        .child_by_field_name("function")
-        .or_else(|| node.child_by_field_name("expression"))?;
-    for _ in 0..16 {
-        if function.kind() != "parenthesized_expression" || function.named_child_count() != 1 {
-            break;
-        }
-        function = function.named_child(0)?;
-    }
+    let function = call_selector(
+        node.child_by_field_name("function")
+            .or_else(|| node.child_by_field_name("expression"))?,
+        language,
+    )?;
     if !matches!(
         function.kind(),
         "member_expression"

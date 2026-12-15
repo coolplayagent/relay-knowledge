@@ -149,9 +149,11 @@ async fn every_repository_remote_command_rejects_an_empty_alias_before_transport
             freshness: FreshnessPolicy::AllowStale,
             changed_paths: Vec::new(),
         }),
-        RepoCommand::Status {
-            alias: String::new(),
-        },
+        RepoCommand::Status(crate::domain::CodeRepositoryStatusRequest {
+            expect_commit: None,
+            required_paths: Vec::new(),
+            repository: String::new(),
+        }),
     ];
     let context = RequestContext::with_ids(
         InterfaceKind::Cli,
@@ -276,9 +278,11 @@ async fn remote_command_families_map_connection_failures_without_local_fallback(
             freshness: FreshnessPolicy::AllowStale,
             changed_paths: Vec::new(),
         }),
-        RepoCommand::Status {
-            alias: "fixture".to_owned(),
-        },
+        RepoCommand::Status(crate::domain::CodeRepositoryStatusRequest {
+            expect_commit: None,
+            required_paths: Vec::new(),
+            repository: "fixture".to_owned(),
+        }),
     ];
     let context = RequestContext::with_ids(
         InterfaceKind::Cli,

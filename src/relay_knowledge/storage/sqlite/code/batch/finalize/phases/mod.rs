@@ -2,7 +2,8 @@
 
 use rusqlite::Transaction;
 
-use super::{calls, imports, references, symbols};
+pub(in crate::storage::sqlite::code::batch) use super::calls::rebuild as rebuild_calls;
+use super::{imports, references};
 use crate::storage::{StorageError, sqlite::maven};
 
 #[cfg(test)]
@@ -48,11 +49,6 @@ pub(crate) fn position(state: &str) -> Option<usize> {
         .position(|phase| *phase == state)
 }
 
-#[derive(Default)]
-pub(crate) struct FinalizeSymbolCache {
-    symbols: Option<Vec<symbols::SymbolKey>>,
-}
-
 pub(crate) fn resolve_references(
     transaction: &Transaction<'_>,
     source_scope: &str,
@@ -64,27 +60,19 @@ pub(crate) fn resolve_references(
 pub(crate) fn resolve_imports(
     transaction: &Transaction<'_>,
     source_scope: &str,
-    symbol_cache: &mut FinalizeSymbolCache,
 ) -> Result<(), StorageError> {
+    let mut symbols = super::symbols::ImportSymbols::new(transaction, source_scope)?;
     let file_languages = super::files::load_file_languages(transaction, source_scope)?;
-    imports::resolve(
-        transaction,
-        source_scope,
-        &file_languages,
-        &mut symbol_cache.symbols,
-    )?;
-    super::imported_references::resolve_references(
-        transaction,
-        source_scope,
-        &mut symbol_cache.symbols,
-    )
+    imports::resolve(transaction, source_scope, &file_languages, &mut symbols)?;
+    super::imported_references::resolve_references(transaction, source_scope, &mut symbols)
 }
 
 pub(crate) fn resolve_call_targets(
     transaction: &Transaction<'_>,
     source_scope: &str,
+    row_budget: usize,
 ) -> Result<(), StorageError> {
-    super::call_targets::resolve_references(transaction, source_scope)
+    super::call_targets::resolve_references(transaction, source_scope, row_budget)
 }
 
 pub(crate) fn refresh_dependencies(
@@ -110,19 +98,5 @@ pub(crate) fn rebuild_reference_search(
         source_scope,
         resource_budget,
         expected_reference_count,
-    )
-}
-
-pub(crate) fn rebuild_calls(
-    transaction: &Transaction<'_>,
-    source_scope: &str,
-    repository_id: &str,
-    symbol_cache: &mut FinalizeSymbolCache,
-) -> Result<(), StorageError> {
-    calls::rebuild(
-        transaction,
-        source_scope,
-        repository_id,
-        &mut symbol_cache.symbols,
     )
 }

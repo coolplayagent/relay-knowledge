@@ -19,7 +19,7 @@ use crate::code::{
     CodeIndexError,
     source::{
         changes::{
-            GitChange, TrackedEntryScope, diff_changes, parse_name_status_z, submodule_git_dir,
+            GitChange, TrackedEntryScope, diff_changes, parse_diff_z, submodule_git_dir,
             submodule_git_dir_from_git_dir, tracked_entries_from_git_dir_with_scope,
         },
         git::{git_bytes, git_dir_bytes},
@@ -107,7 +107,9 @@ fn changed_submodule_path_sets_inner(
                     insert_selected_parent_path(&mut base_paths, parent_path, &path, selector);
                 }
             }
-            GitChange::AddedOrModified { path } | GitChange::TypeChanged { path } => {
+            GitChange::ModifiedFile { path }
+            | GitChange::AddedOrModified { path }
+            | GitChange::TypeChanged { path } => {
                 if !append_changed_nested_gitlink_paths(
                     NestedGitlinkChange {
                         root: request.root,
@@ -584,7 +586,7 @@ fn diff_changes_from_git_dir(
         ],
     )?;
 
-    parse_name_status_z(&bytes)
+    parse_diff_z(&bytes)
 }
 
 fn parent_submodule_path(parent_path: &str, child_path: &str) -> String {

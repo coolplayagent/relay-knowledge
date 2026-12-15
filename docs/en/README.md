@@ -122,6 +122,11 @@ records that are intentionally listed below as Chinese-only until translated.
 - [Appendix A.5: Competitive and High-Performance Benchmark Targets 2026-05-17](05-benchmarks/05-competitive-performance-benchmark-targets-2026-05-17.md)
 - [Appendix A.6: C/C++ Syntax Self-Iteration Evaluation Set 2026-05-20](05-benchmarks/06-c-cpp-syntax-self-iteration-evaluation.md)
 - [Appendix A.7: Multilingual Syntax Self-Iteration Evaluation Set 2026-05-21](05-benchmarks/07-multilingual-syntax-self-iteration-evaluation.md)
+- [Appendix A.11: Coding-Agent E2E Evaluation Gate](05-benchmarks/11-coding-agent-e2e-evaluation.md)
+- [Appendix A.12: Elastic Long Budgets for Large Repository Indexing](05-benchmarks/12-elastic-index-budgets.md)
+- [Appendix A.13: Snapshot Graph Retrieval Comparison (2026-12-13)](05-benchmarks/13-snapshot-graph-retrieval-2026-12-13.md)
+- [Appendix A.14 Call Sites, Symbol Identity and Graph Retrieval (2026-12-14)](05-benchmarks/14-call-site-accuracy-and-graph-retrieval-2026-12-14.md)
+- [Appendix A.15 Code Index Build Times and Incremental Updates (2026-12-14)](05-benchmarks/15-code-index-build-performance-2026-12-14.md)
 
 Chinese-only benchmark addenda pending English translation:
 [Appendix A.8](../zh/05-benchmarks/08-code-index-fact-versioning.md),

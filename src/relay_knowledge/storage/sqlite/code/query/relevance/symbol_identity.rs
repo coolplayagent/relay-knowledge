@@ -1,5 +1,7 @@
 //! Parses scoped symbol identities and matches them against indexed symbol surfaces.
 
+use crate::domain::{CodeQueryKind, CodeRetrievalRequest};
+
 use super::tokens::{
     escape_sql_like, identity_terms, simple_identity_token, token_has_path_like_extension,
 };
@@ -10,6 +12,22 @@ pub(in crate::storage::sqlite::code::query) struct SymbolIdentityQuery {
 }
 
 impl SymbolIdentityQuery {
+    /// An explicit symbol lookup may name a whole heading or another
+    /// declaration containing spaces. Keep scoped identifiers and hybrid
+    /// queries on their existing plans.
+    pub(in crate::storage::sqlite::code::query) fn for_symbol_search(
+        request: &CodeRetrievalRequest,
+    ) -> Option<Self> {
+        Self::from_query(&request.query).or_else(|| {
+            let name = request.query.trim();
+            (request.code_query_kind == CodeQueryKind::Symbol && name.contains(char::is_whitespace))
+                .then(|| Self {
+                    leaf_name: name.to_owned(),
+                    scoped_terms: None,
+                })
+        })
+    }
+
     pub(in crate::storage::sqlite::code::query) fn from_query(query: &str) -> Option<Self> {
         for raw_token in query.split_whitespace().map(str::trim) {
             if raw_token.contains('/')

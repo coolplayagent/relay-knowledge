@@ -631,7 +631,7 @@ fn add_parse_status_counts(
     }
 }
 
-fn duration_millis(duration: std::time::Duration) -> u64 {
+pub(super) fn duration_millis(duration: std::time::Duration) -> u64 {
     u64::try_from(duration.as_millis()).unwrap_or(u64::MAX)
 }
 

@@ -1,8 +1,10 @@
 //! Checkpointed begin, bounded parse/write loop, and finalize session lifecycle.
 
+use std::time::Instant;
+
 use crate::{
     api::ApiError,
-    application::service::RelayKnowledgeService,
+    application::service::{RelayKnowledgeService, duration_millis},
     code::{CodeIndexPlan, CodeIndexPlanRecovery},
     storage::KnowledgeStore,
 };
@@ -111,7 +113,9 @@ impl RelayKnowledgeService {
             }
         };
         refresh_code_index_task_lease(store, task_lease.as_ref()).await?;
+        let mut parse_and_write = 0;
         if !checkpoint_skips_parser(&checkpoint.state) {
+            let started = Instant::now();
             let (batch_sender, mut batch_receiver) =
                 tokio::sync::mpsc::channel(PARSED_BATCH_QUEUE_CAPACITY);
             let parser = tokio::spawn(run_blocking_code(move || {
@@ -160,9 +164,13 @@ impl RelayKnowledgeService {
                 .await
                 .map_err(|error| ApiError::storage_unavailable(error.to_string()))?;
             writer_result?;
+            parse_and_write = duration_millis(started.elapsed());
             if let Some(next_plan) = parser_result? {
-                return Box::pin(self.apply_code_index_from_plan(store, next_plan, task_lease))
-                    .await;
+                let mut summary =
+                    Box::pin(self.apply_code_index_from_plan(store, next_plan, task_lease)).await?;
+                let timings = summary.progress.phase_timings_ms.get_or_insert_default();
+                timings.parse_and_write = timings.parse_and_write.saturating_add(parse_and_write);
+                return Ok(summary);
             }
         }
 
@@ -177,7 +185,7 @@ impl RelayKnowledgeService {
                 )
             })
             .transpose()?;
-        let summary = match task_lease.as_ref() {
+        let mut summary = match task_lease.as_ref() {
             Some(lease) => {
                 finalize_code_index_session_with_task_lease(store, lease, session).await?
             }
@@ -187,6 +195,11 @@ impl RelayKnowledgeService {
                 .map_err(storage_api_error)?,
         };
 
+        summary
+            .progress
+            .phase_timings_ms
+            .get_or_insert_default()
+            .parse_and_write = parse_and_write;
         Ok(summary)
     }
 }

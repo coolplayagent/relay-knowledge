@@ -7,7 +7,10 @@ use crate::{
         CodeIndexBatch, CodeIndexCheckpoint, CodeIndexPublicationFence, CodeIndexSession,
         CodeIndexSnapshot, CodeIndexSummary,
     },
-    storage::{CodeIndexPublicationStore, RepositoryCatalogStore, StorageError, StorageFuture},
+    storage::{
+        CodeIndexPublicationInput, CodeIndexPublicationStore, RepositoryCatalogStore, StorageError,
+        StorageFuture,
+    },
 };
 
 #[cfg(test)]
@@ -59,14 +62,6 @@ pub(in crate::storage::partitioned) fn apply_snapshot(
     reject_unfenced_mutation("snapshot", snapshot.repository_id)
 }
 
-pub(in crate::storage::partitioned) fn apply_snapshot_with_fence(
-    store: &PartitionedSqliteKnowledgeStore,
-    snapshot: CodeIndexSnapshot,
-    fence: CodeIndexPublicationFence,
-) -> StorageFuture<'_, CodeIndexSummary> {
-    apply_snapshot_inner(store, snapshot, Some(fence))
-}
-
 /// Seeds partitioned fixtures without changing the production trait contract.
 #[cfg(test)]
 pub(in crate::storage::partitioned) fn seed_snapshot_for_test(
@@ -81,7 +76,7 @@ pub(in crate::storage::partitioned) fn seed_snapshot_for_test(
             resolved_commit_sha: snapshot.resolved_commit_sha.clone(),
             sources: Vec::new(),
         };
-        let summary = apply_snapshot_inner(&store, snapshot, None).await?;
+        let summary = apply_snapshot_inner(&store, snapshot.into(), None).await?;
         store
             .replace_business_knowledge_projection(projection)
             .await?;
@@ -92,9 +87,9 @@ pub(in crate::storage::partitioned) fn seed_snapshot_for_test(
     })
 }
 
-fn apply_snapshot_inner(
+pub(in crate::storage::partitioned) fn apply_snapshot_inner(
     store: &PartitionedSqliteKnowledgeStore,
-    snapshot: CodeIndexSnapshot,
+    snapshot: CodeIndexPublicationInput,
     fence: Option<CodeIndexPublicationFence>,
 ) -> StorageFuture<'_, CodeIndexSummary> {
     let store = store.clone();
@@ -136,7 +131,7 @@ fn apply_snapshot_inner(
             // idempotent target and only uses ATTACH for the attempt lock.
             store
                 .catalog
-                .prepare_publication_target(crate::storage::sqlite::code::lifecycle::publication_fence::PartitionedPublicationTarget::from(&snapshot), fence.clone())
+                .prepare_publication_target(crate::storage::sqlite::code::lifecycle::publication_fence::PartitionedPublicationTarget::from(&*snapshot), fence.clone())
                 .await?;
             // The catalog route is the crash-recovery locator for every shard-side clone page and
             // delta handoff. Persist it before the first shard mutation so a lost response can
@@ -149,10 +144,14 @@ fn apply_snapshot_inner(
         let summary = match fence.clone() {
             Some(fence) => {
                 shard
-                    .apply_code_index_snapshot_with_fence(snapshot, fence)
+                    .apply_code_index_snapshot_page(snapshot, fence)
                     .await?
             }
-            None => shard.apply_code_index_snapshot(snapshot).await?,
+            None => {
+                shard
+                    .apply_code_index_snapshot(snapshot.into_owned().await?)
+                    .await?
+            }
         };
         if fence.is_none() {
             publish_summary(&store, Arc::clone(&shard), &summary, "index").await?;

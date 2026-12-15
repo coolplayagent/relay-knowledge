@@ -107,3 +107,101 @@ async fn context_empty_search_has_no_fabricated_graph_evidence() {
     assert_eq!(response.budget.returned_count, 0);
     assert!(!response.truncated);
 }
+
+#[tokio::test]
+async fn a_context_followup_rejects_identity_drift_even_if_the_alias_is_still_fresh() {
+    let (_, service, _) = indexed_language_fixture(&[]).await;
+    let request = CodeRetrievalRequest::new(
+        "Owner",
+        CodeRepositorySelector::new("fixture", "HEAD", vec![], vec!["java".into()]).unwrap(),
+        CodeQueryKind::Hybrid,
+        3,
+        FreshnessPolicy::AllowStale,
+    )
+    .unwrap();
+    let primary = service
+        .query_code_repository(request, context("pin-current"))
+        .await
+        .unwrap();
+    for field in ["scope", "tree", "repo", "commit"] {
+        let mut pin = primary.scope.clone();
+        match field {
+            "scope" => pin.scope_id.push_str("-other"),
+            "tree" => pin.tree_hash.push_str("-other"),
+            "repo" => pin.repository_id.push_str("-other"),
+            _ => pin.resolved_commit_sha.push_str("-other"),
+        }
+        let error = service
+            .query_pinned_code(primary.request.clone(), context("pin-drift"), &pin)
+            .await
+            .unwrap_err();
+        assert!(error.message.contains("pinned"), "{field}: {error:?}");
+    }
+}
+
+#[tokio::test]
+async fn identical_trees_keep_each_published_commits_identity_on_every_hit() {
+    use crate::domain::{CodeIndexMode, CodeIndexRequest};
+    use crate::storage::CodeQueryReadStore as _;
+
+    let (repo, service, store) = indexed_language_fixture(&[]).await;
+    let first = repo.git_text(["rev-parse", "HEAD"]);
+    repo.git([
+        "commit",
+        "--allow-empty",
+        "-m",
+        "same content, different revision",
+    ]);
+    let second = repo.git_text(["rev-parse", "HEAD"]);
+    assert_ne!(first, second);
+    let latest = service
+        .index_code_repository(
+            CodeIndexRequest {
+                repository: CodeRepositorySelector::new("fixture", "HEAD", vec![], vec![]).unwrap(),
+                mode: CodeIndexMode::Full,
+                workspace_detection: Default::default(),
+                freshness_policy: FreshnessPolicy::WaitUntilFresh,
+                reuse_historical: false,
+            },
+            context("index-identical-tree"),
+        )
+        .await
+        .unwrap();
+    let scope = latest.scope.scope_id;
+    for commit in [first, second] {
+        let request = CodeGraphContextRequest::new(
+            CodeRepositorySelector::new("fixture", &commit, vec![], vec!["java".into()]).unwrap(),
+            "Owner",
+            10,
+            FreshnessPolicy::WaitUntilFresh,
+            32_768,
+            true,
+            false,
+        )
+        .unwrap();
+        let response = service
+            .codegraph_context(request, context("same-tree-context"))
+            .await
+            .unwrap();
+        assert_eq!(response.repository_scope.scope_id, scope);
+        assert_eq!(response.repository_scope.resolved_commit_sha, commit);
+        let pack = response.pack;
+        assert!(!pack.entry_points.is_empty() && !pack.graph_paths.is_empty());
+        assert!(
+            pack.entry_points
+                .iter()
+                .chain(&pack.related_symbols)
+                .chain(&pack.graph_paths)
+                .all(|hit| hit.resolved_commit_sha == commit && hit.scope_id == scope)
+        );
+    }
+    let unknown = CodeRetrievalRequest::new(
+        "Owner",
+        CodeRepositorySelector::new("fixture", "0".repeat(40), vec![], vec![]).unwrap(),
+        CodeQueryKind::Definition,
+        1,
+        FreshnessPolicy::AllowStale,
+    )
+    .unwrap();
+    assert!(store.search_code_scope(scope, unknown).await.is_err());
+}

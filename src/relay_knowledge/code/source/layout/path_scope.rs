@@ -189,14 +189,7 @@ pub(super) fn path_overlaps_filter(path: &str, filter: &str) -> bool {
             || filter.starts_with(&format!("{path}/")))
 }
 
-pub(super) fn normalize_path_filter(filter: &str) -> &str {
-    let mut filter = filter.trim_end_matches(['/', '\\']);
-    while let Some(stripped) = filter.strip_prefix("./") {
-        filter = stripped;
-    }
-
-    filter
-}
+pub(super) use crate::domain::normalize_path_filter;
 
 #[cfg(test)]
 #[path = "path_scope_tests.rs"]

@@ -6,12 +6,10 @@ pub(super) fn build_summary(
     session: &CodeIndexSession,
 ) -> Result<CodeIndexSummary, StorageError> {
     let status =
-        status::repository_scope_status_by_source_scope(connection, &session.source_scope)?
+        status::repository_scope_status_by_source_scope(connection, &session.source_scope, None)?
             .ok_or_else(|| {
-                StorageError::InvalidInput(
-                    "code repository scope is missing after index".to_owned(),
-                )
-            })?;
+            StorageError::InvalidInput("code repository scope is missing after index".to_owned())
+        })?;
     let checkpoint = checkpoint::load(connection, &session.source_scope)?;
     let sqlite_write_count = checkpoint::count_scope_rows(connection, &session.source_scope)?;
     let symbol_generation_counts =
@@ -47,6 +45,7 @@ pub(super) fn build_summary(
             .map(|receipt| receipt.degraded_file_count)
             .unwrap_or(degraded_file_count),
         progress: CodeIndexProgressSummary {
+            phase_timings_ms: None,
             io_skipped_file_count: incremental
                 .map(|r| r.io_skipped_file_count)
                 .unwrap_or(status.content_integrity.io_skipped_file_count.unwrap_or(0)),

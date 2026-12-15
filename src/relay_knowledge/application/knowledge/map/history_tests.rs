@@ -924,3 +924,39 @@ async fn an_active_writer_cannot_be_stolen_and_wait_is_bounded() {
         .expect("released ownership should be immediately reusable");
     let _ = fs::remove_dir_all(root).await;
 }
+
+#[tokio::test]
+async fn invalid_history_reports_count_and_both_versions_once_across_validation_passes() {
+    let root = temp_root("diagnose-overlong-history");
+    let service = KnowledgeMapService::new(root.clone());
+    let context = RequestContext::for_interface(crate::api::InterfaceKind::Cli);
+    service.init(&context).await.unwrap();
+    let mut manifest =
+        parse_manifest(&fs::read_to_string(service.map_path()).await.unwrap()).unwrap();
+    let entry = manifest.history.recent[0].clone();
+    manifest.history.recent = (1..=RECENT_HISTORY_LIMIT + 1)
+        .map(|version| crate::domain::KnowledgeMapHistoryEntry {
+            version: version as u64,
+            ..entry.clone()
+        })
+        .collect();
+    manifest.map_version = (RECENT_HISTORY_LIMIT + 3) as u64;
+    fs::write(service.map_path(), serialize_yaml(&manifest).unwrap())
+        .await
+        .unwrap();
+    let validation = service.validate(&context).await.unwrap();
+    assert!(!validation.valid);
+    let errors = validation
+        .diagnostics
+        .iter()
+        .filter(|message| message.contains("recent history"))
+        .collect::<Vec<_>>();
+    assert_eq!(errors.len(), 1, "{:?}", validation.diagnostics);
+    assert!(errors[0].contains(&format!(
+        "found {} (last version {}, map_version {})",
+        RECENT_HISTORY_LIMIT + 1,
+        RECENT_HISTORY_LIMIT + 1,
+        manifest.map_version
+    )));
+    fs::remove_dir_all(root).await.unwrap();
+}

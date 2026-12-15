@@ -60,6 +60,20 @@ impl AgentWorkflowOrchestrator {
 
 pub(super) const AGENT_WORKFLOW_CORE_LIB_RS: &str = r#"pub mod context;
 pub mod orchestrator;
+
+pub fn summarize_evidence(weights: &[u16]) -> String {
+    let score = mean_evidence_score(weights);
+    format!("{} items ({score})", weights.len())
+}
+
+fn mean_evidence_score(weights: &[u16]) -> u64 {
+    let total = evidence_total(weights);
+    total.checked_div(weights.len() as u64).unwrap_or(0)
+}
+
+fn evidence_total(weights: &[u16]) -> u64 {
+    weights.iter().fold(0u64, |sum, &weight| sum.saturating_add(u64::from(weight)))
+}
 "#;
 
 pub(super) const AGENT_WORKFLOW_WEB_CONTEXT_TS: &str = r#"export type AgentEvidenceCard = {

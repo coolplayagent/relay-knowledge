@@ -120,6 +120,9 @@
 - [附录 A.10 profile 全量性能与 source surface 2026-06-04](05-benchmarks/10-profile-all-performance-source-surface-2026-06-04.md)
 - [附录 A.11 Coding-Agent 端到端评测门禁](05-benchmarks/11-coding-agent-e2e-evaluation.md)
 - [附录 A.12 大仓库索引弹性长预算模型](05-benchmarks/12-elastic-index-budgets.md)
+- [附录 A.13 快照图谱检索对照记录（2026-12-13）](05-benchmarks/13-snapshot-graph-retrieval-2026-12-13.md)
+- [附录 A.14 调用位置、符号归属与图谱检索（2026-12-14）](05-benchmarks/14-call-site-accuracy-and-graph-retrieval-2026-12-14.md)
+- [附录 A.15 代码索引构建耗时与增量更新（2026-12-14）](05-benchmarks/15-code-index-build-performance-2026-12-14.md)
 
 附录 A.4 的历史运行详情见[归档索引](05-benchmarks/archive/README.md)；归档是带日期的证据快照，主阅读路径始终使用当前 A.4 页面。
 

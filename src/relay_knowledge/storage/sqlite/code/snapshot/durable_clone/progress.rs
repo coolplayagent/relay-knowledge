@@ -1,9 +1,10 @@
-use std::{collections::BTreeSet, io::Write};
+use std::collections::BTreeSet;
 
 use rusqlite::{OptionalExtension, Transaction, params};
 
 use crate::{
     domain::{CodeIncrementalClonePhase, code_incremental_clone_state},
+    identity::StableHasher64,
     storage::StorageError,
 };
 
@@ -52,6 +53,38 @@ pub(super) struct CloneProgress {
 }
 
 impl CloneProgress {
+    /// Move from a fully scanned table to the next source. Page admission
+    /// projects the same transition to price the checkpoint at end of input.
+    pub(super) fn finish_source(&mut self) -> Result<(), StorageError> {
+        self.completed_table_ordinal = Some(self.table_ordinal);
+        self.expected_table_rows = Some(self.scanned_table_rows);
+        match self.typed_phase()? {
+            CodeIncrementalClonePhase::Tables => {
+                self.table_ordinal = self
+                    .table_ordinal
+                    .checked_add(1)
+                    .ok_or_else(|| super::clone_capacity_error(&self.source_scope))?;
+                if self.table_ordinal == super::table_count() {
+                    self.phase = PHASE_SEARCH.to_owned();
+                }
+            }
+            CodeIncrementalClonePhase::Search => {
+                self.cloned_search_document_count = self.copied_table_rows;
+                self.phase = PHASE_CLONE_COMPLETE.to_owned();
+            }
+            CodeIncrementalClonePhase::CloneComplete => {
+                return Err(StorageError::Invariant(
+                    "a completed incremental clone has no further source".to_owned(),
+                ));
+            }
+        }
+        self.scanned_table_rows = 0;
+        self.copied_table_rows = 0;
+        self.cursor_key = None;
+        self.cursor_tiebreaker = None;
+        Ok(())
+    }
+
     pub(super) fn typed_phase(&self) -> Result<CodeIncrementalClonePhase, StorageError> {
         match self.phase.as_str() {
             PHASE_TABLES => Ok(CodeIncrementalClonePhase::Tables),
@@ -421,7 +454,7 @@ fn cursor_digest(progress: &CloneProgress) -> Result<String, StorageError> {
             "incremental clone cursor tiebreaker has no key".to_owned(),
         ));
     }
-    let mut writer = crate::storage::sqlite::evidence_identity::StableIdWriter::new();
+    let mut writer = StableHasher64::new();
     write_digest_usize(&mut writer, progress.completed_table_ordinal)?;
     write_digest_usize(&mut writer, progress.expected_table_rows)?;
     for value in [
@@ -448,11 +481,11 @@ fn cursor_digest(progress: &CloneProgress) -> Result<String, StorageError> {
     if let Some(tiebreaker) = progress.cursor_tiebreaker.as_deref() {
         write_digest_part(&mut writer, tiebreaker)?;
     }
-    Ok(writer.finish_hex())
+    Ok(format!("{:016x}", writer.finish()))
 }
 
 fn write_digest_usize(
-    writer: &mut crate::storage::sqlite::evidence_identity::StableIdWriter,
+    writer: &mut StableHasher64,
     value: Option<usize>,
 ) -> Result<(), StorageError> {
     let encoded = value
@@ -462,20 +495,15 @@ fn write_digest_usize(
             StorageError::CapacityExceeded("incremental clone proof overflowed".to_owned())
         })?
         .unwrap_or(u64::MAX);
-    writer
-        .write_all(&encoded.to_le_bytes())
-        .map_err(|error| StorageError::Invariant(error.to_string()))
+    writer.update(&encoded.to_le_bytes());
+    Ok(())
 }
 
-fn write_digest_part(
-    writer: &mut crate::storage::sqlite::evidence_identity::StableIdWriter,
-    value: &str,
-) -> Result<(), StorageError> {
+fn write_digest_part(writer: &mut StableHasher64, value: &str) -> Result<(), StorageError> {
     let length = u64::try_from(value.len()).map_err(|_| {
         StorageError::CapacityExceeded("incremental clone cursor length overflowed".to_owned())
     })?;
-    writer
-        .write_all(&length.to_le_bytes())
-        .and_then(|_| writer.write_all(value.as_bytes()))
-        .map_err(|error| StorageError::Invariant(error.to_string()))
+    writer.update(&length.to_le_bytes());
+    writer.update(value.as_bytes());
+    Ok(())
 }

@@ -356,23 +356,46 @@ fn status_matches_current_fact_version(status: &CodeRepositoryStatus) -> bool {
     )
 }
 
+/// Scope IDs address content. The same Git tree can have multiple retained
+/// commits. Bind the requested revision only if it still owns this exact scope.
+/// Direct storage users may use a symbolic HEAD against an explicit scope.
+pub(in crate::storage::sqlite::code) fn required_query_scope(
+    connection: &Connection,
+    source_scope: &str,
+    selector: &str,
+) -> Result<CodeRepositoryStatus, StorageError> {
+    let commit = (!matches!(selector, "HEAD" | "worktree")).then_some(selector);
+    repository_scope_status_by_source_scope(connection, source_scope, commit)?.ok_or_else(|| {
+        StorageError::InvalidInput(format!(
+            "code repository source scope '{source_scope}' is not indexed for '{selector}'"
+        ))
+    })
+}
+
 pub(in crate::storage::sqlite::code) fn repository_scope_status_by_source_scope(
     connection: &Connection,
     source_scope: &str,
+    resolved_commit: Option<&str>,
 ) -> Result<Option<CodeRepositoryStatus>, StorageError> {
     connection
         .query_row(
             "
             SELECT r.repository_id, r.alias, r.root_path, scope.source_scope,
-                   scope.resolved_commit_sha, scope.tree_hash, scope.indexed_file_count,
+                   coalesce(?2, scope.resolved_commit_sha), scope.tree_hash, scope.indexed_file_count,
                    scope.symbol_count, scope.reference_count, scope.chunk_count, scope.stale,
                    scope.degraded_reason, scope.path_filters_json, scope.language_filters_json
             FROM code_repository_scopes scope
             JOIN code_repositories r ON r.repository_id = scope.repository_id
             WHERE scope.source_scope = ?1
               AND scope.retiring = 0
+              AND (?2 IS NULL OR scope.resolved_commit_sha = ?2 OR EXISTS (
+                  SELECT 1 FROM code_repository_commit_scopes alias
+                  WHERE alias.repository_id = scope.repository_id
+                    AND alias.resolved_commit_sha = ?2
+                    AND alias.source_scope = scope.source_scope
+              ))
             ",
-            params![source_scope],
+            params![source_scope, resolved_commit],
             |row| {
                 Ok(CodeRepositoryStatus {
                     content_integrity: content_integrity(connection, Some(row.get(3)?))?,

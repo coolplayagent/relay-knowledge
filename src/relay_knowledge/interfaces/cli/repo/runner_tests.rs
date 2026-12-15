@@ -229,9 +229,11 @@ pub fn retry_policy_v2() -> u32 {
     assert_eq!(preview_value["preview"]["resolved_commit_sha"], head_ref);
     let status_after_preview = run_repo(
         &service,
-        RepoCommand::Status {
-            alias: "fixture".to_owned(),
-        },
+        RepoCommand::Status(crate::domain::CodeRepositoryStatusRequest {
+            expect_commit: None,
+            required_paths: Vec::new(),
+            repository: "fixture".to_owned(),
+        }),
         context("status-after-preview"),
         OutputFormat::Json,
     )
@@ -324,9 +326,11 @@ pub fn retry_policy_v2() -> u32 {
 
     let status = run_repo(
         &service,
-        RepoCommand::Status {
-            alias: "fixture".to_owned(),
-        },
+        RepoCommand::Status(crate::domain::CodeRepositoryStatusRequest {
+            expect_commit: None,
+            required_paths: Vec::new(),
+            repository: "fixture".to_owned(),
+        }),
         context("status"),
         OutputFormat::StreamingJson,
     )
@@ -370,9 +374,11 @@ pub fn retry_policy_v2() -> u32 {
 
     run_repo(
         &service,
-        RepoCommand::Status {
-            alias: "fixture".to_owned(),
-        },
+        RepoCommand::Status(crate::domain::CodeRepositoryStatusRequest {
+            expect_commit: None,
+            required_paths: Vec::new(),
+            repository: "fixture".to_owned(),
+        }),
         context("status-after-remove"),
         OutputFormat::Json,
     )
@@ -522,9 +528,11 @@ async fn repo_api_errors_render_json_stderr_when_json_format_is_requested() {
     let service = service_with_memory_store().await;
     let error = run_repo(
         &service,
-        RepoCommand::Status {
-            alias: "missing".to_owned(),
-        },
+        RepoCommand::Status(crate::domain::CodeRepositoryStatusRequest {
+            expect_commit: None,
+            required_paths: Vec::new(),
+            repository: "missing".to_owned(),
+        }),
         context("missing-repo-json"),
         OutputFormat::Json,
     )
@@ -546,9 +554,11 @@ async fn repo_api_errors_keep_text_stderr_for_text_format() {
     let service = service_with_memory_store().await;
     let error = run_repo(
         &service,
-        RepoCommand::Status {
-            alias: "missing".to_owned(),
-        },
+        RepoCommand::Status(crate::domain::CodeRepositoryStatusRequest {
+            expect_commit: None,
+            required_paths: Vec::new(),
+            repository: "missing".to_owned(),
+        }),
         context("missing-repo-text"),
         OutputFormat::Text,
     )

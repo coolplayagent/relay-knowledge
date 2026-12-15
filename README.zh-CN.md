@@ -154,6 +154,35 @@ relay-knowledge repo software repository --kind relationships \
 [代码仓库图谱工作流](docs/zh/01-user-guide/05-code-repository-graph-workflow.md)
 记录的有界 task worker 或托管服务恢复路径；不要启动无人管理的 loop 或竞争 writer。
 
+如果智能体需要特定的 Git 提交，先核对已发布的提交和本次依赖的文件。下面的示例假设仓库
+包含 `src/lib.rs`，请换成实际目标。示例用 `jq` 在检查失败或缺少结果时停止。可通过
+`readiness.reasons` 和 `repo diagnostics` 排查原因。不带条件的 `repo status` 仍用于观察最近一次发布。
+
+```bash
+set -o pipefail
+commit="$(git -C /path/to/repository rev-parse --verify 'HEAD^{commit}')" || exit 1
+relay-knowledge repo status repository --expect-commit "$commit" \
+  --require-path src/lib.rs --format json | jq -e '.readiness.ready == true' || exit 1
+relay-knowledge repo context repository --query retry_policy \
+  --ref "$commit" --path src --limit 8 --max-context-bytes 8192 --format json
+```
+
+本次升级调整了 `Cache::new()` 等 Rust 调用的索引方式和长 Markdown 的 OKF 链接提取方式。
+`call-sites-v6` 还修正了长函数的源码片段范围。v5 及更早的索引即使显示 `fresh`，
+仍可能因 `invalid_scope` 无法通过检查。用 `repo index repository --ref "$commit"`
+在已授权范围内重建后再次核对。详见[升级与回滚指南](docs/zh/03-architecture-specs/19-installation-release-and-upgrade.md)。
+
+排查慢索引时，查看 `repo index` 的 JSON 结果中的 `summary.progress.phase_timings_ms`。
+`workflow` 是本次工作进程计时的总数，`parse_and_write` 将并行的解析和写入计一次，
+`reference_groups` 和 `calls_and_search` 分别记录引用分组和调用边及其全文索引的耗时。
+直接复用已有提交、排队或只恢复已发布结果时可以没有计时。详见[构建耗时与增量对照](docs/zh/05-benchmarks/15-code-index-build-performance-2026-12-14.md)。
+
+查询 Rust 固有方法可用 `repo query repository --kind definition --query 'lang:rust Cache::new' --ref "$commit" --format json`。
+核对方法所在文件和 `type_owner` 的解析状态，再独立检查调用边。方法所属类型已确认，也不能据此推断具体调用者。详见 [Rust 成员核对方法](skills/relay-knowledge-cli/references/evidence-workflows.md#distinguish-definitions-with-the-same-name)。
+
+查询有链接的 Markdown 时，给 `repo graph` 指定已提交的焦点文件和明确的目录根。
+[快照与证据指南](skills/relay-knowledge-cli/references/evidence-workflows.md) 说明图谱预算、版本冲突和证据不足时的处理方法。
+
 查询常驻服务时不打开无关本地状态：
 
 ```bash

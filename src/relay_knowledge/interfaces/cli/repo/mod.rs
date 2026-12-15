@@ -114,9 +114,7 @@ pub enum RepoCommand {
         head_ref: String,
         limit: usize,
     },
-    Status {
-        alias: String,
-    },
+    Status(crate::domain::CodeRepositoryStatusRequest),
     Report {
         alias: String,
     },

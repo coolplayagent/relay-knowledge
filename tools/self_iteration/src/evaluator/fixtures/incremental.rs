@@ -1,4 +1,5 @@
 use std::{
+    borrow::Cow,
     fs,
     path::{Component, Path},
     time::Instant,
@@ -11,7 +12,10 @@ use crate::{
     command::{CommandResult, CommandSpec},
 };
 
-use super::{repository::generated_git_env, write_fixture_file};
+use super::{
+    repository::{MANY_CALLS_FILES, MANY_CALLS_FIXTURE, generated_git_env, many_calls_source},
+    write_fixture_file,
+};
 use crate::evaluator::runtime::{concurrency::run_limited, contracts::EvalRuntime};
 
 pub(in crate::evaluator) struct IncrementalCommit {
@@ -27,7 +31,7 @@ pub(in crate::evaluator) fn prepare_incremental_repository_change(
     root: &Path,
     repo_config: &Value,
 ) -> Result<Option<IncrementalCommit>, String> {
-    let changes = array_field(repo_config, "incremental_changes");
+    let changes = incremental_changes(repo_config)?;
     if changes.is_empty() {
         return Ok(None);
     }
@@ -53,7 +57,7 @@ pub(in crate::evaluator) fn prepare_incremental_repository_change(
         }));
     }
 
-    let mutation = apply_incremental_changes(repo_name, root, changes);
+    let mutation = apply_incremental_changes(repo_name, root, &changes);
     let mutation_passed = mutation.passed();
     commands.push(mutation);
     if !mutation_passed {
@@ -119,6 +123,29 @@ pub(in crate::evaluator) fn prepare_incremental_repository_change(
         changed_path_count: changes.len(),
         commands,
     }))
+}
+
+fn incremental_changes(repo_config: &Value) -> Result<Cow<'_, [Value]>, String> {
+    let Some(generator) = repo_config.get("generated_incremental_fixture") else {
+        return Ok(Cow::Borrowed(array_field(
+            repo_config,
+            "incremental_changes",
+        )));
+    };
+    if generator.as_str() != Some("index_performance_many_calls_delta_v1")
+        || string_field(repo_config, "generated_fixture") != Some(MANY_CALLS_FIXTURE)
+        || repo_config.get("incremental_changes").is_some()
+    {
+        return Err("generated incremental changes require the matching generated repository and no explicit mutations".to_owned());
+    }
+    Ok(Cow::Owned(
+        (0..MANY_CALLS_FILES / 2)
+            .map(|file| {
+                let (path, content) = many_calls_source(file, 70);
+                serde_json::json!({ "path": path, "content": content })
+            })
+            .collect(),
+    ))
 }
 
 fn apply_incremental_changes(repo_name: &str, root: &Path, changes: &[Value]) -> CommandResult {

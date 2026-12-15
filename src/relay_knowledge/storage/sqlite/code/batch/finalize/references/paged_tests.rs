@@ -355,9 +355,7 @@ fn reference_resolution_rejects_oversized_payloads_before_materializing_them() {
         .expect("trace should lock")
         .clone();
     assert!(
-        !trace
-            .iter()
-            .any(|sql| sql.contains("SELECT reference_id, path, name")),
+        !trace.iter().any(|sql| sql.contains("SELECT path, name")),
         "oversized name/path payload was point-fetched before byte rejection: {trace:?}"
     );
 
@@ -418,11 +416,11 @@ fn code_index_persistence_performance_suite_reference_resolution_uses_static_key
         assert!(!sql.contains("COUNT("));
     }
     for sql in [paged_sql::UPDATE_FIRST, paged_sql::UPDATE_AFTER] {
-        assert_eq!(sql.matches("LIMIT 1 OFFSET 1").count(), 2);
+        assert!(sql.contains("reference.reference_id <= ?3"));
         assert_eq!(
             sql.matches("kind != 'call'").count(),
             1,
-            "call exclusion must happen before the limited CTE materializes payload: {sql}"
+            "rowid updates must still exclude calls: {sql}"
         );
     }
 
@@ -457,28 +455,10 @@ fn code_index_persistence_performance_suite_reference_resolution_uses_static_key
             Value::Text("src/hot.rs".to_owned()),
         ],
     );
-    let update_first = explain(
-        &connection,
-        paged_sql::UPDATE_FIRST,
-        vec![
-            Value::Text("scope".to_owned()),
-            Value::Text("reference:01".to_owned()),
-        ],
-    );
-    let update_after = explain(
-        &connection,
-        paged_sql::UPDATE_AFTER,
-        vec![
-            Value::Text("scope".to_owned()),
-            Value::Text("reference:00".to_owned()),
-            Value::Text("reference:01".to_owned()),
-        ],
-    );
+    super::paged_performance_tests::assert_planned_updates_use_point_lookups(&connection);
     assert_reference_keyset(&plan_first, "source_scope=?");
     assert_reference_keyset(&plan_after, "reference_id>?");
-    assert_reference_keyset(&update_first, "reference_id<?");
-    assert_reference_keyset(&update_after, "reference_id>? AND reference_id<?");
-    for details in [&name_probe, &path_probe, &update_first, &update_after] {
+    for details in [&name_probe, &path_probe] {
         let joined = details.join("\n");
         assert!(
             details
@@ -718,7 +698,7 @@ pub(super) fn stale_reference_count(connection: &Connection) -> usize {
         .expect("stale references should count")
 }
 
-fn explain(connection: &Connection, sql: &str, values: Vec<Value>) -> Vec<String> {
+pub(super) fn explain(connection: &Connection, sql: &str, values: Vec<Value>) -> Vec<String> {
     connection
         .prepare(&format!("EXPLAIN QUERY PLAN {sql}"))
         .expect("query plan should prepare")
@@ -749,7 +729,14 @@ fn hot_owner_vm_steps(duplicate_count: usize) -> (usize, usize, usize, usize) {
     let first_update = measured_vm_steps(&mut first_update, |transaction| {
         assert_eq!(
             transaction
-                .execute(paged_sql::UPDATE_FIRST, params!["scope", "reference:00"],)
+                .execute(
+                    paged_sql::UPDATE_FIRST,
+                    params![
+                        "scope",
+                        r#"[{"reference":1,"symbol":null,"ambiguous":true}]"#,
+                        "reference:00"
+                    ]
+                )
                 .expect("first update should execute"),
             1
         );
@@ -764,7 +751,12 @@ fn hot_owner_vm_steps(duplicate_count: usize) -> (usize, usize, usize, usize) {
             transaction
                 .execute(
                     paged_sql::UPDATE_AFTER,
-                    params!["scope", "reference:00", "reference:01"],
+                    params![
+                        "scope",
+                        r#"[{"reference":2,"symbol":null,"ambiguous":true}]"#,
+                        "reference:01",
+                        "reference:00"
+                    ],
                 )
                 .expect("continuation update should execute"),
             1

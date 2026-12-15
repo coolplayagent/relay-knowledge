@@ -452,9 +452,17 @@ async fn dispatch_operation(
             Ok((response.metadata.clone(), json!(response)))
         }
         "code.repo.status" => {
-            let response = service
-                .code_repository_status(code_selector(payload)?, context)
-                .await?;
+            let expected = payload
+                .get("expect_commit")
+                .map(|_| string_field(payload, "expect_commit").map(str::to_owned))
+                .transpose()?;
+            let request = crate::domain::CodeRepositoryStatusRequest::new(
+                code_selector(payload)?.repository,
+                expected,
+                optional_string_array_field(payload, "required_paths")?,
+            )
+            .map_err(|err| WebError::bad_request(err.to_string()))?;
+            let response = service.code_repository_status(request, context).await?;
             Ok((response.metadata.clone(), json!(response)))
         }
         "code.repo_set.create" => {

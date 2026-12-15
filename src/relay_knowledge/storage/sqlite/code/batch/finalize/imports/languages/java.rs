@@ -1,6 +1,7 @@
+use crate::storage::StorageError;
 use std::collections::BTreeMap;
 
-use super::super::{super::symbols::SymbolKey, ImportResolution, module_paths, symbol_targets};
+use super::super::{super::symbols::ImportSymbols, ImportResolution, module_paths, symbol_targets};
 
 #[cfg(test)]
 #[path = "java_tests.rs"]
@@ -9,9 +10,9 @@ mod tests;
 pub(super) fn resolve(
     statement: &str,
     indexed_module_paths: &BTreeMap<String, Vec<String>>,
-    symbols_by_name: &BTreeMap<String, Vec<SymbolKey>>,
-) -> ImportResolution {
-    match JavaImportRequest::parse(statement) {
+    symbols: &mut ImportSymbols<'_>,
+) -> Result<ImportResolution, StorageError> {
+    Ok(match JavaImportRequest::parse(statement) {
         Some(JavaImportRequest::Class { class_path }) => {
             module_paths::resolve_file(&java_source_path(&class_path), true, indexed_module_paths)
         }
@@ -26,14 +27,14 @@ pub(super) fn resolve(
             symbol_targets::resolve_name_in_paths(
                 &member,
                 &[java_source_path(&class_path)],
-                symbols_by_name,
-            )
+                symbols,
+            )?
         }
         Some(JavaImportRequest::StaticWildcard { class_path }) => {
             module_paths::resolve_file(&java_source_path(&class_path), true, indexed_module_paths)
         }
         None => ImportResolution::Unresolved,
-    }
+    })
 }
 
 #[derive(Debug, Eq, PartialEq)]

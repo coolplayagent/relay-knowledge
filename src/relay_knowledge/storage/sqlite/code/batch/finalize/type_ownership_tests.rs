@@ -592,3 +592,85 @@ fn type_ownership_does_not_join_unimported_or_ambiguous_types() {
         );
     }
 }
+
+#[test]
+fn code_index_persistence_performance_suite_sparse_type_owners_advance_bounded_scan_windows() {
+    let snapshot = crate::code::syntax_snapshot_for_tests(&[
+        ("src/lib.rs", "mod model; mod actions;"),
+        ("src/model.rs", "pub struct Owner;"),
+        (
+            "src/actions.rs",
+            "use crate::model::Owner; impl Owner { fn run(){} }",
+        ),
+    ]);
+    let (mut db, mut session) = database(&snapshot);
+    session.resource_budget = CodeIndexResourceBudget::default();
+    db.execute(
+        "WITH RECURSIVE plain(i) AS (
+             VALUES (1) UNION ALL SELECT i+1 FROM plain WHERE i < ?2
+         )
+         INSERT INTO code_repository_symbols (
+             repository_id, source_scope, symbol_snapshot_id, canonical_symbol_id,
+             file_id, path, language_id, name, qualified_name, kind, signature,
+             byte_start, byte_end, line_start, line_end
+         )
+         SELECT 'repo',?1,printf('a-%05d', i),'item-'||i,'f','catalog.json','json',
+                'key','key.'||i,'key','',0,1,1,1 FROM plain",
+        params![session.source_scope, MAX_SCAN_ROWS + 5],
+    )
+    .unwrap();
+    let before = db.total_changes();
+    let tx = db.transaction().unwrap();
+    assert!(!advance(&tx, &session).unwrap());
+    let cursor: String = tx
+        .query_row(
+            "SELECT type_owner_cursor FROM code_repository_index_checkpoints",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(cursor, format!("a-{MAX_SCAN_ROWS:05}"));
+    tx.commit().unwrap();
+    assert_eq!(
+        db.total_changes() - before,
+        1,
+        "a plain page may only move its cursor"
+    );
+    assert_eq!(finish(&mut db, &session), 2);
+    assert_eq!(
+        owner(&db, "src/actions.rs", "run").identity,
+        owner(&db, "src/model.rs", "Owner").identity
+    );
+}
+
+#[test]
+fn dense_type_owner_pages_still_stop_after_256_candidates() {
+    let snapshot = crate::code::syntax_snapshot_for_tests(&[("src/model.rs", "pub struct Owner;")]);
+    let (mut db, mut session) = database(&snapshot);
+    session.resource_budget = CodeIndexResourceBudget::default();
+    db.execute(
+        "WITH RECURSIVE copies(i) AS (
+             VALUES (1) UNION ALL SELECT i + 1 FROM copies WHERE i < 257
+         )
+         INSERT INTO code_repository_symbols (
+             repository_id, source_scope, symbol_snapshot_id, canonical_symbol_id,
+             file_id, path, language_id, name, qualified_name, kind, signature,
+             byte_start, byte_end, line_start, line_end, type_owner_json, type_owner_identity
+         )
+         SELECT repository_id,source_scope,printf('a-%03d',i),'copy-'||i,file_id,path,
+                language_id,name,qualified_name,kind,signature,0,1,1,1,type_owner_json,type_owner_identity
+         FROM copies CROSS JOIN code_repository_symbols
+         WHERE source_scope = ?1 AND name = 'Owner'",
+        [&session.source_scope],
+    ).unwrap();
+    let tx = db.transaction().unwrap();
+    assert!(!advance(&tx, &session).unwrap());
+    let cursor: String = tx
+        .query_row(
+            "SELECT type_owner_cursor FROM code_repository_index_checkpoints",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(cursor, "a-256");
+}

@@ -5,8 +5,9 @@ use rusqlite::{Transaction, params_from_iter, types::Value};
 use crate::storage::StorageError;
 
 use super::{
-    CloneIdentity, clone_capacity_error, progress, require_page_budget, source_row_budget,
-    table_at, table_count,
+    CloneIdentity, clone_capacity_error,
+    page_budget::{MeasuredRow, PageBudget},
+    progress, require_page_budget, table_at,
 };
 use crate::storage::sqlite::code::snapshot::{
     admission::{ROW_STORAGE_OVERHEAD_BYTES, validated_identifier_length_sql},
@@ -39,28 +40,37 @@ pub(super) fn advance(
             current.table_ordinal
         ))
     })?;
-    let (row_limit, byte_limit) = source_row_budget(current, identity, 2, 3)?;
-    let page = load_page(transaction, table, current, row_limit, byte_limit)?;
-    if page.row_count == 0 {
-        return finish_table(transaction, current, table, identity, now_ms);
-    }
-    let last = page
-        .last
-        .as_ref()
-        .ok_or_else(|| clone_capacity_error(&current.source_scope))?;
-    let expected_copies = page
-        .row_count
-        .checked_sub(page.affected_count)
-        .ok_or_else(|| clone_capacity_error(&current.source_scope))?;
-    let copied = copy_prefix(transaction, table, current, last)?;
-    if copied != expected_copies {
-        return Err(StorageError::Invariant(format!(
-            "incremental clone table '{}' copied {copied} rows from a prefix owning {expected_copies}",
-            table.table
-        )));
-    }
+    let budget = PageBudget::new(current, identity, 2, 3)?;
+    let page = load_page(transaction, table, current, budget)?;
+    // Call IDs contain the scope. Group keys depend on the resolved hints.
+    // Both projections are rebuilt after the delta, but all source pages
+    // still consume admission, manifest proof and checkpoint work. Finish
+    // any group prefix already copied by an older attempt so its owners
+    // can be removed by the existing metadata-keyed cleanup.
+    let defer_projection = table.table == "code_repository_calls"
+        || (table.table == "code_repository_reference_search_groups"
+            && current.copied_table_rows == 0);
+    let copied = if defer_projection || page.row_count == 0 {
+        0
+    } else {
+        let expected = page
+            .row_count
+            .checked_sub(page.affected_count)
+            .ok_or_else(|| clone_capacity_error(&current.source_scope))?;
+        let last = page
+            .last
+            .as_ref()
+            .ok_or_else(|| clone_capacity_error(&current.source_scope))?;
+        let copied = copy_prefix(transaction, table, current, last)?;
+        if copied != expected {
+            return Err(StorageError::Invariant(format!(
+                "incremental clone table '{}' copied {copied} rows from a prefix owning {expected}",
+                table.table
+            )));
+        }
+        copied
+    };
 
-    let eof = !page.has_more;
     let mut next = current.clone();
     next.completed_page_ordinal =
         checked_add(next.completed_page_ordinal, 1, &current.source_scope)?;
@@ -103,49 +113,18 @@ pub(super) fn advance(
         }
         _ => {}
     }
-    next.cursor_key = Some(last.key.clone());
-    next.cursor_tiebreaker = last.tiebreaker.clone();
-    if eof {
+    if page.has_more {
+        let last = page
+            .last
+            .ok_or_else(|| clone_capacity_error(&current.source_scope))?;
+        next.cursor_key = Some(last.key);
+        next.cursor_tiebreaker = last.tiebreaker;
+    } else {
         require_completed_table_proof(&next, table.table)?;
         freeze_table_counter(&mut next, table.table)?;
-        next.expected_table_rows = Some(next.scanned_table_rows);
-        next.completed_table_ordinal = Some(current.table_ordinal);
-        next.scanned_table_rows = 0;
-        next.copied_table_rows = 0;
-        next.table_ordinal = checked_add(next.table_ordinal, 1, &current.source_scope)?;
-        next.cursor_key = None;
-        next.cursor_tiebreaker = None;
-        if next.table_ordinal == table_count() {
-            next.phase = progress::PHASE_SEARCH.to_owned();
-        }
+        next.finish_source()?;
     }
     require_page_budget(&next, identity, page.row_count, page.bytes, 2, 3)?;
-    progress::compare_and_store(transaction, current, &next, now_ms)
-}
-
-fn finish_table(
-    transaction: &Transaction<'_>,
-    current: &progress::CloneProgress,
-    table: &CodeScopeTable,
-    identity: &CloneIdentity,
-    now_ms: u64,
-) -> Result<(), StorageError> {
-    let mut next = current.clone();
-    next.completed_page_ordinal =
-        checked_add(next.completed_page_ordinal, 1, &current.source_scope)?;
-    require_completed_table_proof(&next, table.table)?;
-    freeze_table_counter(&mut next, table.table)?;
-    next.expected_table_rows = Some(next.scanned_table_rows);
-    next.completed_table_ordinal = Some(current.table_ordinal);
-    next.scanned_table_rows = 0;
-    next.copied_table_rows = 0;
-    next.table_ordinal = checked_add(next.table_ordinal, 1, &current.source_scope)?;
-    next.cursor_key = None;
-    next.cursor_tiebreaker = None;
-    if next.table_ordinal == table_count() {
-        next.phase = progress::PHASE_SEARCH.to_owned();
-    }
-    require_page_budget(&next, identity, 0, 0, 2, 3)?;
     progress::compare_and_store(transaction, current, &next, now_ms)
 }
 
@@ -153,8 +132,7 @@ fn load_page(
     transaction: &Transaction<'_>,
     table: &CodeScopeTable,
     current: &progress::CloneProgress,
-    row_limit: usize,
-    byte_limit: usize,
+    budget: PageBudget<'_>,
 ) -> Result<CandidatePage, StorageError> {
     require_cursor_exists(transaction, table, current)?;
     let length_sql = table
@@ -164,62 +142,47 @@ fn load_page(
         .map(validated_identifier_length_sql)
         .collect::<Result<Vec<_>, _>>()?
         .join(" + ");
-    let limit = i64::try_from(row_limit.saturating_add(1))
+    let limit = i64::try_from(budget.row_limit.saturating_add(1))
         .map_err(|_| clone_capacity_error(&current.source_scope))?;
     let (sql, values) = candidate_query(table, current, &length_sql, limit)?;
     let mut statement = transaction.prepare(&sql)?;
     let mut query = statement.query(params_from_iter(values))?;
-    let mut row_count = 0usize;
-    let mut affected_count = 0usize;
-    let mut reference_occurrences = 0usize;
-    let mut last_rowid = None;
-    let mut bytes = 0usize;
-    let mut has_more = false;
-    while let Some(row) = query.next()? {
-        let measured = row.get::<_, i64>(1)?;
-        let measured = usize::try_from(measured)
-            .map_err(|_| rusqlite::Error::IntegralValueOutOfRange(1, measured))?;
-        let row_bytes = measured
-            .checked_add(current.source_scope.len())
-            .and_then(|value| value.checked_add(ROW_STORAGE_OVERHEAD_BYTES))
-            .ok_or_else(|| clone_capacity_error(&current.source_scope))?;
-        let next_bytes = bytes
-            .checked_add(row_bytes)
-            .ok_or_else(|| clone_capacity_error(&current.source_scope))?;
-        if row_count == row_limit || next_bytes > byte_limit {
-            if row_count == 0 {
-                return Err(clone_capacity_error(&current.source_scope));
-            }
-            has_more = true;
-            break;
-        }
-        last_rowid = Some(row.get(0)?);
-        affected_count = checked_add(
-            affected_count,
-            usize::from(row.get::<_, bool>(2)?),
-            &current.source_scope,
-        )?;
-        reference_occurrences = checked_add(
-            reference_occurrences,
-            usize::try_from(row.get::<_, i64>(3)?)
-                .map_err(|_| clone_capacity_error(&current.source_scope))?,
-            &current.source_scope,
-        )?;
-        row_count = checked_add(row_count, 1, &current.source_scope)?;
-        bytes = next_bytes;
-    }
+    let allowed = budget.select(
+        &mut query,
+        |row| {
+            let measured = row.get::<_, usize>(1)?;
+            let bytes = measured
+                .checked_add(current.source_scope.len())
+                .and_then(|value| value.checked_add(ROW_STORAGE_OVERHEAD_BYTES))
+                .ok_or_else(|| clone_capacity_error(&current.source_scope))?;
+            Ok(MeasuredRow {
+                rowid: row.get(0)?,
+                bytes,
+                excluded: row.get(2)?,
+                references: row.get(3)?,
+            })
+        },
+        |rowid| {
+            let cursor = load_cursor(transaction, table, current, rowid)?;
+            Ok(cursor
+                .key
+                .len()
+                .saturating_add(cursor.tiebreaker.as_ref().map_or(0, String::len)))
+        },
+    )?;
     drop(query);
     drop(statement);
-    let last = last_rowid
+    let last = allowed
+        .last_rowid
         .map(|rowid| load_cursor(transaction, table, current, rowid))
         .transpose()?;
     Ok(CandidatePage {
-        row_count,
-        affected_count,
-        reference_occurrences,
+        row_count: allowed.row_count,
+        affected_count: allowed.excluded_count,
+        reference_occurrences: allowed.references,
         last,
-        bytes,
-        has_more,
+        bytes: allowed.bytes,
+        has_more: allowed.has_more,
     })
 }
 
@@ -440,6 +403,14 @@ fn copy_prefix(
         }
         CodeScopeCursor::Singleton => unreachable!("singleton tables are excluded from clone plan"),
     };
+    // Keep the durable keyset in primary-key order. Within this already
+    // admitted prefix, place references for the same file together so
+    // caller resolution can reuse its bounded file window.
+    let order = if table.table == "code_repository_references" {
+        "ORDER BY source.path, source.byte_start, source.reference_id"
+    } else {
+        ""
+    };
     transaction
         .execute(
             &format!(
@@ -453,7 +424,7 @@ fn copy_prefix(
                        FROM code_repository_incremental_clone_affected_paths affected
                        WHERE affected.source_scope = ?2
                          AND affected.path = source.path
-                   )",
+                   ) {order}",
                 table_name = table.table,
                 columns = table.columns,
                 local_io = table.local_io_exclusion_predicate(),

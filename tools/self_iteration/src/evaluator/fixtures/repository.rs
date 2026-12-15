@@ -67,6 +67,23 @@ fn create_generated_repository_files(root: &Path, fixture: &str) -> Result<(), S
     if fixture == "index_performance_many_files_v1" {
         return write_index_performance_many_files_fixture(root);
     }
+    if fixture == "index_performance_many_topics_v1" {
+        for file in 0..256 {
+            let mut source = String::new();
+            for heading in 0..256 {
+                source.push_str(&format!("## Entry {file:03} item {heading:03}\n\n"));
+            }
+            write_fixture_file(&root.join(format!("docs/guide_{file:03}.md")), &source)?;
+        }
+        return Ok(());
+    }
+    if fixture == MANY_CALLS_FIXTURE {
+        for file in 0..MANY_CALLS_FILES {
+            let (path, source) = many_calls_source(file, 0);
+            write_fixture_file(&root.join(path), &source)?;
+        }
+        return Ok(());
+    }
     if fixture == "index_performance_c_fragment_v1" {
         return write_index_performance_c_fragment_fixture(root);
     }
@@ -344,6 +361,39 @@ fn write_index_performance_many_files_fixture(root: &Path) -> Result<(), String>
     )?;
 
     Ok(())
+}
+
+pub(super) const MANY_CALLS_FIXTURE: &str = "index_performance_many_calls_v1";
+pub(super) const MANY_CALLS_FILES: usize = 128;
+
+// Cross the reference discovery window and five full call projection pages.
+// The second revision changes the first target body in half the files while
+// keeping every call site and the distinct tail in the unchanged half.
+pub(super) fn many_calls_source(file: usize, first_value: usize) -> (String, String) {
+    let mut source = String::new();
+    for target in 0..16 {
+        let value = if target == 0 { first_value } else { target };
+        source.push_str(&format!(
+            "fn rk_step_{file:03}_{target:02}(value: u64) -> u64 {{ value ^ {value} }}\n"
+        ));
+    }
+    if file + 1 == MANY_CALLS_FILES {
+        source.push_str("fn rk_call_tail(value: u64) -> u64 { value ^ 37 }\n");
+    }
+    source.push_str(&format!(
+        "pub fn rk_worker_{file:03}(mut value: u64) -> u64 {{\n"
+    ));
+    for site in 0..320 {
+        let target = site % 16;
+        source.push_str(&format!(
+            "    value = rk_step_{file:03}_{target:02}(value);\n"
+        ));
+    }
+    if file + 1 == MANY_CALLS_FILES {
+        source.push_str("    value = rk_call_tail(value);\n");
+    }
+    source.push_str("    value\n}\n");
+    (format!("src/worker_{file:03}.rs"), source)
 }
 
 fn write_index_performance_c_fragment_fixture(root: &Path) -> Result<(), String> {

@@ -13,6 +13,9 @@ pub use diagnostics::{
     CodeDiagnosticsPageRequest, CodeDiagnosticsRequest,
 };
 mod indexed_records;
+mod readiness;
+pub use readiness::{CodeRepositoryStatusRequest, CodeSnapshotIssue, CodeSnapshotReadiness};
+pub(crate) use readiness::{MAX_REQUIRED_PATHS, normalize_path_filter, path_matches_filter};
 mod registration;
 mod repository_status;
 mod retrieval_request;

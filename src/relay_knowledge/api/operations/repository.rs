@@ -132,6 +132,12 @@ pub struct RepositoryGraphNeighborhoodResponseV1 {
     pub metadata: ApiMetadata,
     pub scope: CodeRepositoryScopeMetadata,
     pub request: RepositoryGraphNeighborhoodRequest,
+    #[serde(default)]
+    pub content_integrity: crate::domain::CodeContentIntegrity,
+    #[serde(default)]
+    pub projection_source: String,
+    #[serde(default)]
+    pub documents_examined: usize,
     pub nodes: Vec<RepositoryGraphNode>,
     pub edges: Vec<RepositoryGraphEdge>,
     pub truncated: bool,
@@ -177,6 +183,8 @@ pub struct CodeRepositoryImpactResponse {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CodeRepositoryStatusResponse {
     pub metadata: ApiMetadata,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub readiness: Option<crate::domain::CodeSnapshotReadiness>,
     pub status: CodeRepositoryStatus,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub active_task: Option<CodeIndexTaskRecord>,

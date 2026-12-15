@@ -96,4 +96,4 @@ Adding `B(c,Q)` later requires a bounded document-level postings design, explici
 
 ---
 
-Navigation: Previous: [11. Software Global Modeling, CodeGraph, and Search Everything Comparison 2026](11-software-global-codegraph-search-everything-comparison-2026.md)
+Navigation: Previous: [11. Software Global Modeling, CodeGraph, and Search Everything Comparison 2026](11-software-global-codegraph-search-everything-comparison-2026.md) | [Next chapter on snapshot evidence and graph budgets](13-snapshot-evidence-and-graph-retrieval-budgets-2026.md)

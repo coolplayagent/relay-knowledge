@@ -4,6 +4,7 @@ use crate::domain::{
     RepositoryCodeChunkRecord, RepositoryCodeFileRecord, RepositoryCodeRange,
     RepositoryCodeSymbolRecord,
 };
+use crate::storage::CodeIndexPublicationInput;
 
 #[test]
 fn plan_keeps_every_file_owned_fact_in_one_deterministic_batch() {
@@ -11,6 +12,7 @@ fn plan_keeps_every_file_owned_fact_in_one_deterministic_batch() {
     snapshot.chunks = vec![chunk("a.rs"), chunk("b.rs")];
     snapshot.diagnostics = vec![diagnostic("b.rs")];
     let budget = CodeIndexResourceBudget::new(1, 32_768, 100).expect("budget");
+    let snapshot = CodeIndexPublicationInput::from(snapshot);
     let plan = DeltaBatchPlan::new(&snapshot, budget).expect("plan should partition");
 
     assert_eq!(plan.len(), 2);
@@ -31,7 +33,7 @@ fn plan_rejects_an_indivisible_file_outside_the_frozen_byte_or_row_budget() {
     snapshot.files[0].byte_len = 8_192;
     snapshot.chunks = vec![chunk("large.rs"), chunk("large.rs"), chunk("next.rs")];
     let byte_budget = CodeIndexResourceBudget::new(8, 16, 100).expect("byte budget");
-    let byte_error = DeltaBatchPlan::new(&snapshot, byte_budget)
+    let byte_error = DeltaBatchPlan::new(&snapshot.clone().into(), byte_budget)
         .err()
         .expect("one oversized file must fail byte admission");
     assert!(byte_error.to_string().contains("large.rs"));
@@ -43,6 +45,7 @@ fn plan_rejects_an_indivisible_file_outside_the_frozen_byte_or_row_budget() {
 
     snapshot.files[0].byte_len = 8;
     let row_budget = CodeIndexResourceBudget::new(8, 1_024, 2).expect("row budget");
+    let snapshot = CodeIndexPublicationInput::from(snapshot);
     let row_error = DeltaBatchPlan::new(&snapshot, row_budget)
         .err()
         .expect("one oversized file must fail row admission");
@@ -61,6 +64,7 @@ fn plan_rejects_an_owned_serialized_surface_even_when_source_bytes_fit() {
     snapshot.symbols[0].doc_comment = Some("x".repeat(2_000));
     let budget = CodeIndexResourceBudget::new(8, 4_096, 100).expect("budget");
 
+    let snapshot = CodeIndexPublicationInput::from(snapshot);
     let error = DeltaBatchPlan::new(&snapshot, budget)
         .err()
         .expect("serialized owned records must count toward byte admission");
@@ -75,15 +79,16 @@ fn code_index_task_delta_admits_reference_facts_before_paged_search_finalization
         .map(|index| reference("references.rs", index))
         .collect();
     let budget = CodeIndexResourceBudget::new(8, 1_000_000, 110).unwrap();
-    let plan = DeltaBatchPlan::new(&snapshot, budget)
+    let input = CodeIndexPublicationInput::from(snapshot.clone());
+    let plan = DeltaBatchPlan::new(&input, budget)
         .expect("unpublished reference facts fit without future search rows");
     assert_eq!(plan.len(), 1);
     assert_eq!(plan.batch(0, 1).unwrap().references, snapshot.references);
 
     let too_small = CodeIndexResourceBudget::new(8, 1_000_000, 100).unwrap();
-    assert!(DeltaBatchPlan::new(&snapshot, too_small).is_err());
+    assert!(DeltaBatchPlan::new(&snapshot.clone().into(), too_small).is_err());
     let byte_limited = CodeIndexResourceBudget::new(8, 1_024, 110).unwrap();
-    assert!(DeltaBatchPlan::new(&snapshot, byte_limited).is_err());
+    assert!(DeltaBatchPlan::new(&snapshot.into(), byte_limited).is_err());
 }
 
 #[test]
@@ -96,14 +101,15 @@ fn code_index_task_delta_admits_large_documents_by_their_persisted_projection() 
     delta.symbols.push(symbol);
     delta.chunks.push(content);
     let budget = CodeIndexResourceBudget::new(8, 1_000_000, 100).unwrap();
+    let input = CodeIndexPublicationInput::from(delta.clone());
     let plan =
-        DeltaBatchPlan::new(&delta, budget).expect("actual projection fits the original budget");
+        DeltaBatchPlan::new(&input, budget).expect("actual projection fits the original budget");
     assert_eq!(plan.len(), 1);
     let batch = plan.batch(0, 1).unwrap();
     assert_eq!(batch.symbols, delta.symbols);
     assert_eq!(batch.chunks, delta.chunks);
     let too_small = CodeIndexResourceBudget::new(8, 100_000, 100).unwrap();
-    assert!(DeltaBatchPlan::new(&delta, too_small).is_err());
+    assert!(DeltaBatchPlan::new(&delta.into(), too_small).is_err());
 }
 
 fn reference(path: &str, index: usize) -> crate::domain::RepositoryCodeReferenceRecord {
@@ -132,7 +138,8 @@ fn code_index_task_delta_keeps_legacy_membership_and_validates_deferred_call_own
         .flat_map(|i| [reference("a.rs", i), reference("b.rs", i)])
         .collect();
     let budget = CodeIndexResourceBudget::new(8, 1_000_000, 100).unwrap();
-    let plan = DeltaBatchPlan::new(&delta, budget).unwrap();
+    let input = CodeIndexPublicationInput::from(delta.clone());
+    let plan = DeltaBatchPlan::new(&input, budget).unwrap();
     assert_eq!(plan.len(), 2, "do not regroup a previously accepted plan");
     assert_eq!(plan.batch(0, 2).unwrap().files[0].path, "a.rs");
     assert_eq!(plan.batch(1, 3).unwrap().files[0].path, "b.rs");
@@ -156,10 +163,12 @@ fn code_index_task_delta_keeps_legacy_membership_and_validates_deferred_call_own
             line_range: range(),
         })
         .collect();
-    let plan = DeltaBatchPlan::new(&delta, budget).unwrap();
+    let input = CodeIndexPublicationInput::from(delta.clone());
+    let plan = DeltaBatchPlan::new(&input, budget).unwrap();
     assert_eq!(plan.len(), 1, "call rows are built by bounded finalization");
     assert_eq!(plan.batch(0, 1).unwrap().references.len(), 40);
     delta.calls[0].path = "orphan.rs".into();
+    let delta = CodeIndexPublicationInput::from(delta);
     let error = DeltaBatchPlan::new(&delta, budget).err().unwrap();
     assert!(error.to_string().contains("no file owner"));
 }
@@ -178,6 +187,7 @@ fn plan_reserves_every_mandatory_control_row_and_its_bytes() {
         DURABLE_BATCH_CONTROL_ROW_COUNT,
     )
     .expect("row budget");
+    let snapshot = CodeIndexPublicationInput::from(snapshot);
     DeltaBatchPlan::new(&snapshot, row_budget)
         .err()
         .expect("the file row cannot consume a reserved control row");
@@ -211,6 +221,7 @@ fn plan_rejects_facts_without_a_file_owner() {
     let mut snapshot = snapshot(&["owned.rs"]);
     snapshot.diagnostics.push(diagnostic("orphan.rs"));
 
+    let snapshot = CodeIndexPublicationInput::from(snapshot);
     let error = DeltaBatchPlan::new(&snapshot, CodeIndexResourceBudget::default())
         .err()
         .expect("orphan fact must fail closed");
@@ -222,6 +233,7 @@ fn plan_rejects_facts_without_a_file_owner() {
 fn plan_rejects_duplicate_file_owners_before_partitioning() {
     let snapshot = snapshot(&["duplicate.rs", "duplicate.rs"]);
 
+    let snapshot = CodeIndexPublicationInput::from(snapshot);
     let error = DeltaBatchPlan::new(&snapshot, CodeIndexResourceBudget::default())
         .err()
         .expect("duplicate file ownership must fail closed");
@@ -232,6 +244,7 @@ fn plan_rejects_duplicate_file_owners_before_partitioning() {
 #[test]
 fn batch_rejects_an_ordinal_outside_the_frozen_plan() {
     let snapshot = snapshot(&["only.rs"]);
+    let snapshot = CodeIndexPublicationInput::from(snapshot);
     let plan = DeltaBatchPlan::new(&snapshot, CodeIndexResourceBudget::default())
         .expect("single file should produce one batch");
 
@@ -274,6 +287,7 @@ fn snapshot(paths: &[&str]) -> CodeIndexSnapshot {
 
 fn file(path: &str) -> RepositoryCodeFileRecord {
     RepositoryCodeFileRecord {
+        okf_projection_v1: None,
         repository_id: "repo".to_owned(),
         source_scope: "scope".to_owned(),
         file_id: format!("file:{path}"),
@@ -362,6 +376,7 @@ fn source_io_diagnostic_only_delta_paths_are_bounded_without_fabricated_files() 
         });
         delta.diagnostics.push(d);
     }
+    let delta = CodeIndexPublicationInput::from(delta);
     let plan =
         DeltaBatchPlan::new(&delta, CodeIndexResourceBudget::new(1, 32768, 100).unwrap()).unwrap();
     assert_eq!(plan.len(), 2);
@@ -371,4 +386,86 @@ fn source_io_diagnostic_only_delta_paths_are_bounded_without_fabricated_files() 
         assert_eq!(batch.processed_paths().len(), 1);
         assert_eq!(batch.diagnostics.len(), 1);
     }
+}
+
+#[test]
+fn code_index_persistence_performance_suite_delta_pages_reuse_verified_partition_and_seek_paths() {
+    let paths = ["a", "aa", "b", "b/c", "文"];
+    let budget = CodeIndexResourceBudget::new(2, 1_000_000, 100).unwrap();
+    for ordered in [true, false] {
+        let mut delta = snapshot(&paths);
+        for path in paths {
+            delta.references.extend((0..3).map(|i| reference(path, i)));
+            delta.chunks.push(chunk(path));
+        }
+        if !ordered {
+            delta.references.rotate_left(4);
+            delta.files.reverse();
+        }
+        let input = CodeIndexPublicationInput::from(delta);
+        let first = DeltaBatchPlan::new(&input, budget).unwrap();
+        assert_eq!(first.path_ordered, ordered);
+        assert_eq!(first.last_paths, ["aa", "b/c", "文"]);
+        for (index, selected) in paths.chunks(2).enumerate() {
+            let page = input.clone();
+            let plan = DeltaBatchPlan::new(&page, budget).unwrap();
+            assert!(std::ptr::eq(plan.last_paths, first.last_paths));
+            let batch = plan.batch(index, 7 + index).unwrap();
+            assert_eq!(
+                batch.files,
+                input
+                    .files
+                    .iter()
+                    .filter(|file| selected.contains(&file.path.as_str()))
+                    .cloned()
+                    .collect::<Vec<_>>()
+            );
+            assert_eq!(
+                batch.references,
+                input
+                    .references
+                    .iter()
+                    .filter(|row| selected.contains(&row.path.as_str()))
+                    .cloned()
+                    .collect::<Vec<_>>()
+            );
+            assert_eq!(batch.chunks.len(), selected.len());
+        }
+        for changed in [
+            CodeIndexResourceBudget::new(3, 1_000_000, 100).unwrap(),
+            CodeIndexResourceBudget::new(2, 2_000_000, 100).unwrap(),
+            CodeIndexResourceBudget::new(2, 1_000_000, 200).unwrap(),
+        ] {
+            assert!(matches!(DeltaBatchPlan::new(&input, changed),
+                Err(crate::storage::StorageError::Invariant(message)) if message.contains("resource budget")));
+        }
+    }
+    let records = (0..16_384).map(|i| format!("{i:05}")).collect::<Vec<_>>();
+    let inspected = std::cell::Cell::new(0);
+    let owners = super::BatchOwners {
+        lower: Some("07999"),
+        upper: "08001",
+        path_ordered: true,
+    };
+    let selected = owners.select(&records, |path| {
+        inspected.set(inspected.get() + 1);
+        path
+    });
+    assert_eq!(selected, ["08000", "08001"]);
+    assert!(
+        inspected.get() < 40,
+        "ordered page rescanned unrelated facts"
+    );
+}
+
+#[test]
+fn empty_delta_has_no_batch_and_streamed_measure_preserves_json_bytes() {
+    let input = CodeIndexPublicationInput::from(snapshot(&[]));
+    let plan = DeltaBatchPlan::new(&input, CodeIndexResourceBudget::default()).unwrap();
+    assert_eq!(plan.len(), 0);
+    assert!(plan.batch(0, 1).is_err());
+    let row = reference("src/\\backslash\n字.rs", 7);
+    let expected = serde_json::to_vec(&row).unwrap().len();
+    assert_eq!(super::serialized_bytes(&row, &input).unwrap(), expected);
+    assert!(super::super::super::admission::serialized_size(&row, expected - 1).is_err());
 }

@@ -1,5 +1,6 @@
 use std::{
     path::{Path, PathBuf},
+    sync::atomic::{AtomicUsize, Ordering},
     time::{SystemTime, UNIX_EPOCH},
 };
 
@@ -11,11 +12,14 @@ use crate::{
         code_snapshot_scope_id,
     },
     storage::{
-        CodeIndexFinalizationStep, CodeIndexPublicationStore as _, CodeIndexTaskClaimRequest,
-        CodeIndexTaskSeed, CodeIndexTaskStore as _, RepositoryCatalogStore as _, SqliteGraphStore,
-        StorageError,
+        CodeIndexFinalizationStep, CodeIndexPublicationInput, CodeIndexPublicationStore as _,
+        CodeIndexTaskClaimRequest, CodeIndexTaskSeed, CodeIndexTaskStore as _,
+        RepositoryCatalogStore as _, SqliteGraphStore, StorageError,
     },
 };
+
+#[path = "derived_projection_tests.rs"]
+mod derived_projection_tests;
 
 const REPOSITORY_ID: &str = "durable-clone-e2e";
 const ALIAS: &str = "durable-clone-e2e";
@@ -324,6 +328,10 @@ async fn assert_finalized_reference_search(
 
 #[tokio::test]
 async fn fenced_clone_reopens_takes_over_and_publishes_one_bounded_page_at_a_time() {
+    exercise_fenced_clone(false).await;
+}
+
+async fn exercise_fenced_clone(with_calls: bool) {
     let database_path = unique_database_path();
     let base_tree = "base-tree";
     let target_tree = "target-tree";
@@ -346,8 +354,12 @@ async fn fenced_clone_reopens_takes_over_and_publishes_one_bounded_page_at_a_tim
         )
         .await
         .expect("repository should register");
+    let mut base = base_snapshot(&base_scope, base_tree);
+    if with_calls {
+        derived_projection_tests::add_calls(&mut base);
+    }
     store
-        .apply_code_index_snapshot(base_snapshot(&base_scope, base_tree))
+        .apply_code_index_snapshot(base)
         .await
         .expect("base snapshot should publish");
     persist_base_fact_proof(&store, &base_scope, base_tree, budget).await;
@@ -403,8 +415,9 @@ async fn fenced_clone_reopens_takes_over_and_publishes_one_bounded_page_at_a_tim
     drop(store);
 
     let store = SqliteGraphStore::open(&database_path).expect("database should reopen");
+    let snapshot = CodeIndexPublicationInput::from(snapshot);
     let first_page = store
-        .apply_code_index_snapshot_with_fence(snapshot.clone(), old_fence.clone())
+        .apply_code_index_snapshot_page(snapshot.clone(), old_fence.clone())
         .await;
     let first_completed_step = pending_step(first_page);
     assert!(first_completed_step > 0);
@@ -423,7 +436,7 @@ async fn fenced_clone_reopens_takes_over_and_publishes_one_bounded_page_at_a_tim
         .expect("takeover claim should run")
         .expect("expired task should be reclaimed");
     let stale_error = store
-        .apply_code_index_snapshot_with_fence(snapshot.clone(), old_fence)
+        .apply_code_index_snapshot_page(snapshot, old_fence)
         .await
         .expect_err("the stale attempt must fail before its next page");
     match stale_error {
@@ -439,10 +452,12 @@ async fn fenced_clone_reopens_takes_over_and_publishes_one_bounded_page_at_a_tim
     );
 
     let new_fence = fence(&new_task, "worker-new");
+    let snapshot = CodeIndexPublicationInput::from(target_snapshot(&target_scope, target_tree));
+    derived_projection_tests::reject_changed_delta(&store, &snapshot, &new_fence).await;
     let mut pending_calls = 1usize;
     let handoff_state = loop {
         match store
-            .apply_code_index_snapshot_with_fence(snapshot.clone(), new_fence.clone())
+            .apply_code_index_snapshot_page(snapshot.clone(), new_fence.clone())
             .await
         {
             Ok(_) => panic!("durable clone must expose its committed finalization handoff"),
@@ -466,6 +481,9 @@ async fn fenced_clone_reopens_takes_over_and_publishes_one_bounded_page_at_a_tim
         "fixture must exercise multiple table/search pages"
     );
     assert_eq!(handoff_state, "indexing");
+    if with_calls {
+        derived_projection_tests::check_calls(&store, &target_scope, false).await;
+    }
     drop(store);
 
     let store = SqliteGraphStore::open(&database_path)
@@ -510,7 +528,11 @@ async fn fenced_clone_reopens_takes_over_and_publishes_one_bounded_page_at_a_tim
     assert_eq!(summary.skipped_unchanged_count, FILE_COUNT - 1);
     assert_eq!(summary.progress.parsed_file_count, 1);
     assert_eq!(summary.progress.blob_read_count, 1);
-    assert_terminal_state(&store, &target_scope).await;
+    if with_calls {
+        derived_projection_tests::check_calls(&store, &target_scope, true).await;
+    }
+    let expected = FILE_COUNT * 2 + if with_calls { FILE_COUNT - 1 } else { 0 };
+    assert_terminal_state(&store, &target_scope, expected).await;
 
     drop(store);
     remove_database_files(&database_path);
@@ -657,6 +679,7 @@ fn target_snapshot(source_scope: &str, tree_hash: &str) -> CodeIndexSnapshot {
 
 fn file(source_scope: &str, index: usize, blob_hash: &str) -> RepositoryCodeFileRecord {
     RepositoryCodeFileRecord {
+        okf_projection_v1: None,
         repository_id: REPOSITORY_ID.to_owned(),
         source_scope: source_scope.to_owned(),
         file_id: format!("file-{index:03}"),
@@ -846,7 +869,7 @@ async fn clone_observation(store: &SqliteGraphStore, source_scope: &str) -> (usi
         .expect("clone observation should load")
 }
 
-async fn assert_terminal_state(store: &SqliteGraphStore, source_scope: &str) {
+async fn assert_terminal_state(store: &SqliteGraphStore, source_scope: &str, expected: usize) {
     let source_scope = source_scope.to_owned();
     let state = store
         .run(move |connection| {
@@ -928,7 +951,7 @@ async fn assert_terminal_state(store: &SqliteGraphStore, source_scope: &str) {
         state.9,
         "target must remain nonqueryable before software projection"
     );
-    assert_eq!((state.10, state.11), (FILE_COUNT * 2, FILE_COUNT * 2));
+    assert_eq!((state.10, state.11), (expected, expected));
     assert_eq!((state.12, state.13, state.14), (0, 1, 1));
 }
 
@@ -937,10 +960,12 @@ fn base_scope_for_target() -> String {
 }
 
 fn unique_database_path() -> PathBuf {
+    static SEQUENCE: AtomicUsize = AtomicUsize::new(0);
     std::env::temp_dir().join(format!(
-        "relay-knowledge-durable-clone-{}-{}.sqlite3",
+        "relay-knowledge-durable-clone-{}-{}-{}.sqlite3",
         std::process::id(),
-        now_millis()
+        now_millis(),
+        SEQUENCE.fetch_add(1, Ordering::Relaxed)
     ))
 }
 

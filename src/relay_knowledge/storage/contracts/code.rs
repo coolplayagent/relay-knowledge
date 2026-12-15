@@ -10,6 +10,7 @@ pub use finalization::{
 };
 mod projection;
 mod publication;
+mod publication_input;
 mod query;
 mod repository_set;
 mod retention;
@@ -19,6 +20,7 @@ mod task;
 pub use catalog::RepositoryCatalogStore;
 pub use projection::SoftwareProjectionStore;
 pub use publication::CodeIndexPublicationStore;
+pub use publication_input::CodeIndexPublicationInput;
 pub use query::CodeQueryReadStore;
 pub use repository_set::CodeRepositorySetStore;
 pub use retention::CodeScopeRetentionStore;

@@ -56,6 +56,8 @@ fn lower_is_better_metric_scoring_handles_zero_and_fractional_values() {
         .score()
     };
 
+    assert_eq!(score(0.0, 0.0), 1.0);
+    assert_eq!(score(0.2, 0.0), 0.0);
     assert_eq!(score(0.0, 0.5), 1.0);
     assert_eq!(score(0.166, 0.75), 1.0);
     assert!((score(0.8, 0.5) - 0.625).abs() < f64::EPSILON);

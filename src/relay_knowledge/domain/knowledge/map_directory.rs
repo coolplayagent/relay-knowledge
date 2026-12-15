@@ -20,6 +20,30 @@ impl RepositoryMapType {
         }
     }
 
+    /// Existing knowledge bundles may own a complete, index-led taxonomy.
+    /// Never mistake a damaged or partially populated standard layout for one.
+    pub(crate) fn uses_bundle_directories(self, entries: &[RepositoryMapDirectory]) -> bool {
+        self == Self::Knowledge
+            && !entries.is_empty()
+            && entries.iter().all(|entry| {
+                let name = &entry.directory;
+                !name.is_empty()
+                    && !name.starts_with('.')
+                    && !name.contains(['/', '\\', ':', '*', '?', '[', ']'])
+                    && !name.eq_ignore_ascii_case("topics")
+                    && !self
+                        .required_directories()
+                        .iter()
+                        .any(|required| name.eq_ignore_ascii_case(required))
+                    && entry
+                        .key_files
+                        .contains(&format!("knowledge/{name}/index.md"))
+                    && entry
+                        .content_scope
+                        .contains(&format!("knowledge/{name}/**"))
+            })
+    }
+
     pub fn required_directories(self) -> &'static [&'static str] {
         match self {
             Self::Knowledge => &["domain", "guides", "ops", "glossary", "best-practices"],
@@ -152,7 +176,7 @@ pub(crate) fn validate_directory_collection(
             ));
         }
     }
-    if require_baseline {
+    if require_baseline && !map_type.uses_bundle_directories(directories) {
         for required in map_type.required_directories() {
             if !names.contains(*required) {
                 return Err(DomainError::invalid(

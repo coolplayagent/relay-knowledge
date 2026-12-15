@@ -8,12 +8,56 @@ use crate::{
     storage::StorageError,
 };
 
-use super::row_mapping::row_to_symbol;
+use super::{ranking::symbol_rows_to_hits, row_mapping::row_to_symbol};
 use crate::storage::sqlite::code::query::{
-    api_identities::ApiSymbolIdentity, canonical_symbol_leaf_matches,
-    line_ranges::SYMBOL_CONTEXT_PREAMBLE_MAX_LINES, prepare_code_search_statement, relevance::*,
-    required_scope, rows::SymbolRow,
+    api_identities::ApiSymbolIdentity,
+    canonical_symbol_leaf_matches, filter_dedupe_sort_truncate,
+    line_ranges::SYMBOL_CONTEXT_PREAMBLE_MAX_LINES,
+    prepare_code_search_statement,
+    relevance::*,
+    required_scope,
+    rows::{SymbolOwner, SymbolRow},
 };
+
+const MAX_DIRECT_SYMBOL_CANDIDATES: usize = 200;
+
+enum NameScope<'a> {
+    Any,
+    Pattern(&'a str),
+    RustType(&'a str),
+}
+
+// The parser stores an enum variant's owner in its qualified name. For
+// inherent methods a resolved link must join the same published declaration.
+// An unresolved impl only proves the spelling at the declaration site.
+// Both GLOB operands use validated ASCII identifiers without wildcards.
+const RUST_TYPE_FILTER: &str = "
+    AND language_id = 'rust'
+    AND (
+        (kind = 'enum_member'
+         AND ('.' || replace(qualified_name, '::', '.')) GLOB ('*.' || ? || '.' || name))
+        OR (
+            kind IN ('method', 'function') AND type_owner_identity IS NOT NULL
+            AND json_extract(type_owner_json, '$.basis') = 'rust_impl'
+            AND json_extract(type_owner_json, '$.relation') = 'direct_member'
+            AND (
+                (json_extract(type_owner_json, '$.resolution_state') = 'resolved'
+                 AND EXISTS (
+                    SELECT 1 FROM code_repository_symbols AS owner
+                    WHERE owner.source_scope = code_repository_symbols.source_scope
+                      AND owner.repository_id = code_repository_symbols.repository_id
+                      AND owner.type_owner_identity = code_repository_symbols.type_owner_identity
+                      AND owner.language_id = 'rust' AND owner.name = ?
+                      AND json_extract(owner.type_owner_json, '$.relation') = 'declaration'
+                      AND json_extract(owner.type_owner_json, '$.resolution_state') = 'resolved'
+                 ))
+                OR (
+                    json_extract(type_owner_json, '$.resolution_state') IN ('unresolved', 'ambiguous')
+                    AND ('.' || json_extract(type_owner_json, '$.target_hint')) GLOB ('*.' || ?)
+                )
+            )
+        )
+    )";
 
 pub(super) struct SymbolIdentityRows {
     pub(super) rows: Vec<SymbolRow>,
@@ -125,8 +169,39 @@ pub(super) fn search_symbol_identity_rows(
         request,
         identity.leaf_name(),
         symbol_identity_candidate_limit(request),
-        scoped_pattern.as_deref(),
+        scoped_pattern
+            .as_deref()
+            .map_or(NameScope::Any, NameScope::Pattern),
     )
+}
+
+pub(in crate::storage::sqlite::code::query) fn search_rust_type_member(
+    connection: &Connection,
+    status: &CodeRepositoryStatus,
+    request: &CodeRetrievalRequest,
+    owner: &str,
+    member: &str,
+) -> Result<Vec<CodeRetrievalHit>, StorageError> {
+    let mut candidates = search_symbol_identity_rows_by_name(
+        connection,
+        status,
+        request,
+        member,
+        MAX_DIRECT_SYMBOL_CANDIDATES,
+        NameScope::RustType(owner),
+    )?;
+    if candidates.saturated {
+        return Err(StorageError::CapacityExceeded(format!(
+            "more than {MAX_DIRECT_SYMBOL_CANDIDATES} Rust member declarations match, narrow the path"
+        )));
+    }
+    for row in &mut candidates.rows {
+        // Rank and display the verified type name without rewriting snapshot IDs.
+        row.qualified_name.clone_from(&request.query);
+    }
+    let mut hits = symbol_rows_to_hits(status, request, candidates.rows, &[]);
+    filter_dedupe_sort_truncate(&mut hits, request);
+    Ok(hits)
 }
 
 fn search_symbol_identity_rows_by_name(
@@ -135,19 +210,26 @@ fn search_symbol_identity_rows_by_name(
     request: &CodeRetrievalRequest,
     name: &str,
     direct_limit: usize,
-    scoped_pattern: Option<&str>,
+    scope: NameScope<'_>,
 ) -> Result<SymbolIdentityRows, StorageError> {
     let path_filter = path_filter_sql_for_column("path", status, request);
     let language_filter = language_filter_sql_for_column("language_id", status, request);
     let kind_filter = kind_filter_sql_for_column("kind", request);
-    let scoped_filter = if scoped_pattern.is_some() {
-        "AND (
+    let owner_columns = if matches!(scope, NameScope::RustType(_)) {
+        ", json_extract(type_owner_json, '$.target_hint'), json_extract(type_owner_json, '$.resolution_state')"
+    } else {
+        ""
+    };
+    let scoped_filter = match scope {
+        NameScope::RustType(_) => RUST_TYPE_FILTER,
+        NameScope::Pattern(_) => {
+            "AND (
                    lower(qualified_name) LIKE ? ESCAPE '\\'
                 OR lower(signature) LIKE ? ESCAPE '\\'
                 OR lower(canonical_symbol_id) LIKE ? ESCAPE '\\'
             )"
-    } else {
-        ""
+        }
+        NameScope::Any => "",
     };
     let generated_filter = if request.exclude_generated {
         "AND coalesce((
@@ -178,7 +260,7 @@ fn search_symbol_identity_rows_by_name(
                      AND previous.path = code_repository_symbols.path
                      AND previous.line_end < code_repository_symbols.line_start
                      AND code_repository_symbols.line_start - previous.line_end <= {SYMBOL_CONTEXT_PREAMBLE_MAX_LINES}
-               ) ELSE NULL END AS previous_symbol_context_start
+               ) ELSE NULL END AS previous_symbol_context_start {owner_columns}
         FROM code_repository_symbols
         WHERE source_scope = ?
           AND name = ?
@@ -195,12 +277,13 @@ fn search_symbol_identity_rows_by_name(
         rusqlite::types::Value::Text(required_scope(status)?.to_owned()),
         rusqlite::types::Value::Text(name.to_owned()),
     ];
-    if let Some(pattern) = scoped_pattern {
-        values.extend([
+    match scope {
+        NameScope::RustType(pattern) | NameScope::Pattern(pattern) => values.extend([
             rusqlite::types::Value::Text(pattern.to_owned()),
             rusqlite::types::Value::Text(pattern.to_owned()),
             rusqlite::types::Value::Text(pattern.to_owned()),
-        ]);
+        ]),
+        NameScope::Any => {}
     }
     push_path_filter_values(&mut values, &status.path_filters);
     push_path_filter_values(&mut values, &request.repository.path_filters);
@@ -211,7 +294,16 @@ fn search_symbol_identity_rows_by_name(
     values.push(rusqlite::types::Value::Integer((direct_limit + 1) as i64));
 
     let mut statement = prepare_code_search_statement(connection, &sql)?;
-    let rows = statement.query_map(params_from_iter(values), row_to_symbol)?;
+    let rows = statement.query_map(params_from_iter(values), |row| {
+        let mut symbol = row_to_symbol(row)?;
+        if matches!(scope, NameScope::RustType(_)) && symbol.kind != "enum_member" {
+            symbol.owner = Some(SymbolOwner {
+                hint: row.get(16)?,
+                state: row.get(17)?,
+            });
+        }
+        Ok(symbol)
+    })?;
     let mut rows = rows
         .collect::<Result<Vec<_>, _>>()
         .map_err(StorageError::from)?;
@@ -245,7 +337,7 @@ pub(super) fn search_hybrid_api_identity_rows(
             request,
             identity.leaf_name(),
             hybrid_api_identity_candidate_limit(request),
-            None,
+            NameScope::Any,
         )?;
         saturated |= identity_rows.saturated;
         let matched_rows = identity_rows
@@ -310,14 +402,31 @@ pub(super) fn identity_hits_can_answer_without_fts(
     hit_count: usize,
     saturated: bool,
 ) -> bool {
-    hit_count > 0
-        && !saturated
-        && query_is_single_symbol_identity(&request.query)
-        && (matches!(
-            request.code_query_kind,
-            CodeQueryKind::Definition | CodeQueryKind::Symbol
-        ) || request.code_query_kind == CodeQueryKind::Hybrid)
-        && (identity.is_scoped() || hit_count <= request.limit)
+    if hit_count == 0 || saturated {
+        return false;
+    }
+    // An exact multiword hit can answer a symbol request. A miss still
+    // needs lexical search, even when the query contains uppercase letters.
+    if request.code_query_kind == CodeQueryKind::Symbol
+        && !identity.is_scoped()
+        && request.query.trim() == identity.leaf_name()
+        && identity.leaf_name().contains(char::is_whitespace)
+    {
+        return hit_count <= request.limit;
+    }
+    if !query_is_single_symbol_identity(&request.query) {
+        return false;
+    }
+    let scoped_or_fits = identity.is_scoped() || hit_count <= request.limit;
+    match request.code_query_kind {
+        // The direct window is complete. An exact symbol can have more
+        // declarations than the response limit. Rank and cap those rows.
+        CodeQueryKind::Definition | CodeQueryKind::Symbol => {
+            scoped_or_fits || identity_has_exact_case_intent(identity.leaf_name())
+        }
+        CodeQueryKind::Hybrid => scoped_or_fits,
+        _ => false,
+    }
 }
 
 pub(super) fn identity_miss_can_answer_without_fts(
@@ -340,7 +449,7 @@ fn identity_has_exact_case_intent(name: &str) -> bool {
 }
 
 fn symbol_identity_candidate_limit(request: &CodeRetrievalRequest) -> usize {
-    candidate_limit(request, CandidateLayer::Symbol).min(200)
+    candidate_limit(request, CandidateLayer::Symbol).min(MAX_DIRECT_SYMBOL_CANDIDATES)
 }
 
 fn hybrid_api_identity_candidate_limit(request: &CodeRetrievalRequest) -> usize {

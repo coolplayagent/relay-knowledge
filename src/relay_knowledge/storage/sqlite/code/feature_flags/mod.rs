@@ -93,12 +93,11 @@ pub(super) fn search_scope(
     source_scope: &str,
     request: CodeFeatureFlagRequest,
 ) -> Result<Vec<CodeFeatureFlagGraph>, StorageError> {
-    let status = super::status::repository_scope_status_by_source_scope(connection, source_scope)?
-        .ok_or_else(|| {
-            StorageError::InvalidInput(format!(
-                "code repository source scope '{source_scope}' is not indexed"
-            ))
-        })?;
+    let status = super::status::required_query_scope(
+        connection,
+        source_scope,
+        &request.repository.ref_selector,
+    )?;
     super::super::connection_runtime::retry::retry_sqlite_transient(|| {
         registry::search(connection, &status, &request)
     })

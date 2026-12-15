@@ -1,28 +1,61 @@
-//! Selects C linkage targets once per name, including inherited internal linkage.
+//! Native aliases share one bounded selection per candidate name. Offsets
+//! refer to the immutable symbol group supplied by each indexing backend.
 
 use std::collections::BTreeSet;
 
-use super::{CgoTarget, callable_definition_symbol};
+use super::{CallTargetMatch, callable_definition_symbol};
 
-pub(crate) fn select_cgo_target<'a, T: 'a>(
-    symbols: impl Iterator<Item = (&'a T, &'a str, &'a str, &'a str, &'a str)> + Clone,
-) -> CgoTarget<&'a T> {
+pub(crate) struct NativeTargets {
+    pub cgo: CallTargetMatch,
+    pub rust_ffi: CallTargetMatch,
+}
+
+impl NativeTargets {
+    pub(crate) fn select<'a>(
+        symbols: impl Iterator<Item = (&'a str, &'a str, &'a str, &'a str)> + Clone,
+    ) -> Option<Self> {
+        let mut c = false;
+        let mut cpp = false;
+        for (language, kind, _, _) in symbols.clone() {
+            if matches!(kind, "function" | "function_declaration") {
+                c |= language == "c";
+                cpp |= language == "cpp";
+            }
+        }
+        if !c && !cpp {
+            return None;
+        }
+        let cgo = if c {
+            select(symbols.clone(), false)
+        } else {
+            CallTargetMatch::Missing
+        };
+        let rust_ffi = if cpp { select(symbols, true) } else { cgo };
+        Some(Self { cgo, rust_ffi })
+    }
+}
+
+fn select<'a>(
+    symbols: impl Iterator<Item = (&'a str, &'a str, &'a str, &'a str)> + Clone,
+    include_cpp: bool,
+) -> CallTargetMatch {
+    let native = |language: &str| language == "c" || (include_cpp && language == "cpp");
     // A definition inherits a prior static declaration in its translation unit.
     // Index traversal order must not change that linkage evidence.
     let internal_paths = symbols
         .clone()
-        .filter(|(_, language, kind, signature, _)| {
-            *language == "c"
+        .filter(|(language, kind, signature, _)| {
+            native(language)
                 && matches!(*kind, "function" | "function_declaration")
                 && !proven_external_linkage(signature)
         })
-        .map(|(_, _, _, _, path)| path)
+        .map(|(_, _, _, path)| path)
         .collect::<BTreeSet<_>>();
     let mut declaration = None;
     let mut declaration_count = 0u8;
     let mut definition = None;
-    for (symbol, language, kind, signature, path) in symbols {
-        if language != "c"
+    for (symbol, (language, kind, signature, path)) in symbols.enumerate() {
+        if !native(language)
             || !matches!(kind, "function" | "function_declaration")
             || internal_paths.contains(path)
         {
@@ -30,7 +63,7 @@ pub(crate) fn select_cgo_target<'a, T: 'a>(
         }
         if callable_definition_symbol(kind, signature) {
             if definition.is_some() {
-                return CgoTarget::Ambiguous;
+                return CallTargetMatch::Ambiguous;
             }
             definition = Some(symbol);
         } else {
@@ -39,12 +72,12 @@ pub(crate) fn select_cgo_target<'a, T: 'a>(
         }
     }
     if let Some(symbol) = definition {
-        return CgoTarget::Unique(symbol);
+        return CallTargetMatch::Unique(symbol);
     }
     match (declaration_count, declaration) {
-        (0, _) => CgoTarget::Missing,
-        (1, Some(symbol)) => CgoTarget::Unique(symbol),
-        _ => CgoTarget::Ambiguous,
+        (0, _) => CallTargetMatch::Missing,
+        (1, Some(symbol)) => CallTargetMatch::Unique(symbol),
+        _ => CallTargetMatch::Ambiguous,
     }
 }
 
@@ -155,9 +188,31 @@ mod tests {
         let tuples = || {
             symbols
                 .iter()
-                .map(|(id, lang, kind, sig, path)| (id, *lang, *kind, *sig, *path))
+                .map(|(_, lang, kind, sig, path)| (*lang, *kind, *sig, *path))
         };
-        assert_eq!(select_cgo_target(tuples().take(2)), CgoTarget::Missing);
-        assert_eq!(select_cgo_target(tuples()), CgoTarget::Unique(&3));
+        assert_eq!(
+            NativeTargets::select(tuples().take(2)).unwrap().cgo,
+            CallTargetMatch::Missing
+        );
+        assert_eq!(
+            NativeTargets::select(tuples()).unwrap().cgo,
+            CallTargetMatch::Unique(2)
+        );
+    }
+
+    #[test]
+    fn rust_ffi_excludes_ordinary_rust_names_and_shared_cpp_names_remain_ambiguous() {
+        let symbols = [
+            ("rust", "method", "fn decode() {}", "src/lib.rs"),
+            ("cpp", "function", "int decode() {", "adapter.cpp"),
+            ("c", "function", "int decode() {", "other.c"),
+        ];
+        assert!(NativeTargets::select(symbols.into_iter().take(1)).is_none());
+        let only_cpp = NativeTargets::select(symbols.into_iter().take(2)).unwrap();
+        assert_eq!(only_cpp.cgo, CallTargetMatch::Missing);
+        assert_eq!(only_cpp.rust_ffi, CallTargetMatch::Unique(1));
+        let both = NativeTargets::select(symbols.into_iter()).unwrap();
+        assert_eq!(both.cgo, CallTargetMatch::Unique(2));
+        assert_eq!(both.rust_ffi, CallTargetMatch::Ambiguous);
     }
 }

@@ -465,7 +465,7 @@ fn code_index_persistence_performance_suite_grouped_build_bulk_inserts_one_admit
         .transaction()
         .expect("build transaction should start");
     assert_eq!(
-        insert_group_search_page(&transaction, "scope", &progress, "group-1024")
+        insert_group_search_page(&transaction, "scope", &progress, "group-1024", 1_025)
             .expect("bulk page should insert"),
         1_025
     );
@@ -532,7 +532,7 @@ fn code_index_persistence_performance_suite_grouped_build_bulk_inserts_one_admit
     assert_eq!(
         trace
             .iter()
-            .filter(|statement| statement.contains("rowid = 9223372036854775807"))
+            .filter(|statement| statement.contains(&format!("rowid > {}", i64::MAX - 1_025)))
             .count(),
         1,
         "bulk page must guard consecutive rowid allocation: {trace:?}"
@@ -571,6 +571,7 @@ fn grouped_bulk_build_matches_the_canonical_reference_content_encoder() {
             "scope",
             &progress,
             &format!("group-{}", fields.len() - 1),
+            fields.len(),
         )
         .expect("bulk page should insert"),
         fields.len()
@@ -616,7 +617,7 @@ fn grouped_bulk_build_rejects_maximum_fts_rowid_before_owner_write() {
     let transaction = connection
         .transaction()
         .expect("build transaction should start");
-    let error = insert_group_search_page(&transaction, "scope", &build_progress(1), "group-0")
+    let error = insert_group_search_page(&transaction, "scope", &build_progress(1), "group-0", 1)
         .expect_err("maximum rowid must fail closed");
     assert!(error.to_string().contains("maximum SQLite rowid"));
     assert_eq!(
@@ -862,4 +863,74 @@ fn seed_discovery_fixture(connection: &mut Connection) {
     transaction
         .commit()
         .expect("seed transaction should commit");
+}
+
+#[test]
+fn code_index_persistence_performance_suite_group_conflicts_leave_both_identity_indexes_untouched()
+{
+    let mut connection = grouped_database();
+    seed_discovery_fixture(&mut connection);
+    // Updating an indexed column to its previous value still causes SQLite
+    // to rewrite the index. Reject even a no-op assignment to that column.
+    connection.execute_batch(
+        "CREATE INDEX group_path ON code_repository_reference_search_groups(source_scope,path,group_id);
+         CREATE TRIGGER preserve_identity BEFORE UPDATE OF group_id, path, name, kind, target_hint
+         ON code_repository_reference_search_groups
+         BEGIN SELECT RAISE(ABORT,'group identity rewrite'); END;
+         UPDATE code_repository_references SET name = 'extra', target_hint = NULL
+         WHERE reference_id = 'reference-1023';"
+    ).unwrap();
+    let tx = connection.transaction().unwrap();
+    let counts =
+        upsert_discovery_page(&tx, "scope", &continuation_progress(), "reference-1023").unwrap();
+    assert_eq!(counts, (129, 1));
+    let totals = tx
+        .query_row(
+            "SELECT count(*), sum(occurrence_count), min(group_id), max(group_id)
+         FROM code_repository_reference_search_groups
+         WHERE source_scope = 'scope' AND language_id = 'rust'",
+            [],
+            |row| {
+                Ok((
+                    row.get::<_, usize>(0)?,
+                    row.get::<_, usize>(1)?,
+                    row.get::<_, String>(2)?,
+                    row.get::<_, String>(3)?,
+                ))
+            },
+        )
+        .unwrap();
+    assert_eq!(
+        totals,
+        (
+            129,
+            1024,
+            "reference-0000".to_owned(),
+            "reference-1023".to_owned()
+        )
+    );
+}
+
+#[test]
+fn discovery_rejects_an_existing_group_beyond_its_durable_cursor() {
+    let mut connection = grouped_database();
+    seed_discovery_fixture(&mut connection);
+    let tx = connection.transaction().unwrap();
+    tx.execute(
+        "UPDATE code_repository_reference_search_groups SET group_id = 'reference-1310'
+         WHERE group_id = 'reference-0010'",
+        [],
+    )
+    .unwrap();
+    let error = upsert_discovery_page(&tx, "scope", &continuation_progress(), "reference-1023")
+        .unwrap_err();
+    assert!(error.to_string().contains("occurrence_count"), "{error}");
+    let total: usize = tx
+        .query_row(
+            "SELECT sum(occurrence_count) FROM code_repository_reference_search_groups",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(total, 512);
 }

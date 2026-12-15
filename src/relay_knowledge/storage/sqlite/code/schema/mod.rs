@@ -102,6 +102,12 @@ pub(super) fn initialize_code_schema(connection: &Connection) -> Result<(), Stor
     super::super::schema::columns::ensure_column(
         connection,
         "code_repository_files",
+        "okf_projection_v1",
+        "TEXT",
+    )?;
+    super::super::schema::columns::ensure_column(
+        connection,
+        "code_repository_files",
         "is_generated",
         "INTEGER NOT NULL DEFAULT 0",
     )?;

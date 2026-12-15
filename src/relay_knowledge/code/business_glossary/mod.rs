@@ -42,6 +42,12 @@ struct SchemaProbe {
 #[derive(Deserialize)]
 struct ShardedManifest {
     schema_version: u16,
+    #[serde(default)]
+    artifact_kind: Option<String>,
+    #[serde(default)]
+    map_type: Option<crate::domain::RepositoryMapType>,
+    #[serde(default)]
+    directories: Vec<crate::domain::RepositoryMapDirectory>,
     topics: Vec<ShardedTopicRef>,
 }
 
@@ -121,7 +127,7 @@ pub(crate) fn load_business_knowledge_projection(
             .iter()
             .find(|source| &source.id == source_id)
             .ok_or_else(|| invalid(format!("route references missing source '{source_id}'")))?;
-        validate_routed_source(source, map_path == LEGACY_KNOWLEDGE_MAP_RELATIVE_PATH)?;
+        validate_routed_source(source)?;
         validate_repository_path(&source.uri)?;
         let size =
             snapshot_blob_size(root, resolved_commit_sha, &source.uri)?.ok_or_else(|| {
@@ -251,6 +257,34 @@ fn routed_business_sources(
         ));
     }
     validate_sharded_topic(&shard)?;
+    let is_visible_v4 = map_path == KNOWLEDGE_MAP_RELATIVE_PATH
+        && manifest.schema_version == KNOWLEDGE_MAP_V4_SCHEMA
+        && manifest.artifact_kind.as_deref() == Some("map")
+        && manifest.map_type == Some(crate::domain::RepositoryMapType::Knowledge);
+    if is_visible_v4 {
+        crate::domain::validate_directory_collection(
+            crate::domain::RepositoryMapType::Knowledge,
+            &manifest.directories,
+            true,
+        )
+        .map_err(|error| invalid(error.to_string()))?;
+    }
+    let legacy_glossary = map_path == LEGACY_KNOWLEDGE_MAP_RELATIVE_PATH
+        && shard.sources.iter().any(|source| {
+            source.id == "repository-business-glossary"
+                && source.uri == LEGACY_BUSINESS_GLOSSARY_RELATIVE_PATH
+        });
+    if !legacy_glossary {
+        KnowledgeMap::validate_glossary_layout(
+            &shard.sources,
+            if is_visible_v4 {
+                &manifest.directories
+            } else {
+                &[]
+            },
+        )
+        .map_err(|error| invalid(error.to_string()))?;
+    }
     let route = shard.route.ok_or_else(|| {
         invalid("business topic shard must route reserved source 'repository-business-glossary'")
     })?;
@@ -341,10 +375,7 @@ fn validate_sharded_ref(
     validate_repository_path(&format!("{contract_dir}/{}", reference.shard_ref))
 }
 
-fn validate_routed_source(
-    source: &KnowledgeMapSource,
-    legacy_contract: bool,
-) -> Result<(), CodeIndexError> {
+fn validate_routed_source(source: &KnowledgeMapSource) -> Result<(), CodeIndexError> {
     if source.topic != BUSINESS_TOPIC_ID
         || source.kind != KnowledgeMapSourceKind::File
         || source.source_scope.as_deref() != Some("repo")
@@ -353,14 +384,6 @@ fn validate_routed_source(
         return Err(invalid(format!(
             "business source '{}' must be an active repository-scoped file",
             source.id
-        )));
-    }
-    let expected_uri = BUSINESS_GLOSSARY_RELATIVE_PATH;
-    let accepts_legacy_uri =
-        legacy_contract && source.uri == LEGACY_BUSINESS_GLOSSARY_RELATIVE_PATH;
-    if source.uri != expected_uri && !accepts_legacy_uri {
-        return Err(invalid(format!(
-            "reserved source 'repository-business-glossary' must use uri '{expected_uri}'"
         )));
     }
     Ok(())

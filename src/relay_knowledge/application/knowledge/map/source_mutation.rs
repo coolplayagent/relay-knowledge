@@ -76,8 +76,8 @@ impl KnowledgeMapService {
             format!("Added source '{id}' to topic '{topic}'."),
             now_stamp(),
         );
-        self.ensure_baseline_files().await?;
-        self.ensure_default_business_glossary().await?;
+        self.ensure_baseline_files(&snapshot.directories).await?;
+        self.ensure_business_glossary(&snapshot).await?;
         self.write_map(&mut snapshot).await?;
         Ok(self.mutation_response(
             context,
@@ -117,8 +117,8 @@ impl KnowledgeMapService {
             .map
             .update_source_snapshot(change, snapshot.omitted_through)?;
         snapshot.map.validate_reserved_repository_routes()?;
-        self.ensure_baseline_files().await?;
-        self.ensure_default_business_glossary().await?;
+        self.ensure_baseline_files(&snapshot.directories).await?;
+        self.ensure_business_glossary(&snapshot).await?;
         if !source_changed && !software_changed && !business_changed && !snapshot.requires_publish {
             return Ok(self.mutation_response(
                 context,
@@ -174,8 +174,8 @@ impl KnowledgeMapService {
             format!("Removed source '{id}'."),
             now_stamp(),
         );
-        self.ensure_baseline_files().await?;
-        self.ensure_default_business_glossary().await?;
+        self.ensure_baseline_files(&snapshot.directories).await?;
+        self.ensure_business_glossary(&snapshot).await?;
         self.write_map(&mut snapshot).await?;
         Ok(self.mutation_response(
             context,

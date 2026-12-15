@@ -1,4 +1,7 @@
-use crate::domain::{CodeIndexPublicationFence, SoftwareGlobalProjection, SoftwareGlobalRequest};
+use crate::domain::{
+    CodeIndexPublicationFence, SoftwareGlobalProjection, SoftwareGlobalRequest,
+    SoftwareGlobalStatus,
+};
 
 use super::super::{StorageError, StorageFuture};
 
@@ -26,6 +29,17 @@ pub trait SoftwareProjectionStore: Send + Sync {
                 fence.task_id, source_scope
             )))
         })
+    }
+
+    /// Completes the same fenced publication when the caller only needs its status.
+    /// Stores may avoid loading the published rows after the durable commit.
+    fn refresh_software_global_status_with_fence(
+        &self,
+        source_scope: String,
+        fence: CodeIndexPublicationFence,
+    ) -> StorageFuture<'_, SoftwareGlobalStatus> {
+        let refresh = self.refresh_software_global_projection_with_fence(source_scope, fence);
+        Box::pin(async move { refresh.await.map(|projection| projection.status) })
     }
 
     fn software_global_projection(

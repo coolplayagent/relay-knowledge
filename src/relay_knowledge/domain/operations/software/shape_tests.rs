@@ -159,3 +159,67 @@ fn owl_object_properties_reject_literal_objects() {
     );
     assert_eq!(statements[0].fact_state, SoftwareFactState::Rejected);
 }
+
+#[test]
+fn code_index_persistence_performance_suite_shapes_borrow_keys_and_store_extra_scopes_once() {
+    let mut entities = (0..1_024)
+        .map(|n| entity(SoftwareEntityKind::Component, &format!("component-{n}")))
+        .collect::<Vec<_>>();
+    entities.push(entities[0].clone());
+    let mut additional = entities[1].clone();
+    additional.source_scope = "other".into();
+    additional.evidence_refs = vec![evidence("other")];
+    entities.extend([additional.clone(), additional]);
+    let mut diagnostics = Vec::new();
+    let index = entity_kind_index(&entities, &mut diagnostics);
+    assert!(diagnostics.is_empty());
+    assert_eq!(index.len(), 1_024);
+    for (n, input) in entities[..1_024].iter().enumerate() {
+        let (key, shape) = index.get_key_value(input.entity_key.as_str()).unwrap();
+        assert!(std::ptr::eq(*key, input.entity_key.as_str()));
+        assert!(std::ptr::eq(shape.first_scope, input.source_scope.as_str()));
+        assert_eq!(shape.additional_scopes.len(), usize::from(n == 1));
+        assert!(shape.occurs_in("scope"));
+        assert_eq!(shape.occurs_in("other"), n == 1);
+        assert!(!shape.occurs_in("missing"));
+    }
+}
+
+#[test]
+fn repeated_supersedes_targets_do_not_create_or_hide_conflicts() {
+    let deployment = entity(SoftwareEntityKind::DeploymentRevision, "current");
+    let first = entity(SoftwareEntityKind::DeploymentRevision, "previous-a");
+    let second = entity(SoftwareEntityKind::DeploymentRevision, "previous-b");
+    let mut earlier = statement(&deployment, &first);
+    earlier.predicate = SoftwarePredicate::Supersedes;
+    let mut later = statement(&deployment, &second);
+    later.predicate = SoftwarePredicate::Supersedes;
+    let entities = [deployment, first, second];
+    let (repeated, report) =
+        reconcile_software_statements(&entities, vec![earlier.clone(), earlier.clone()]);
+    assert!(report.conforms);
+    assert!(
+        repeated
+            .iter()
+            .all(|s| s.fact_state == SoftwareFactState::Active)
+    );
+
+    let mut rejected = later.clone();
+    rejected.evidence_refs.clear();
+    rejected.statement_id.push_str("-without-evidence");
+    let (without_invalid, _) =
+        reconcile_software_statements(&entities, vec![earlier.clone(), rejected]);
+    assert_eq!(without_invalid[0].fact_state, SoftwareFactState::Active);
+    assert_eq!(without_invalid[1].fact_state, SoftwareFactState::Rejected);
+
+    let (competing, report) = reconcile_software_statements(
+        &entities,
+        vec![earlier.clone(), later.clone(), later, earlier],
+    );
+    assert!(report.conforms);
+    assert!(
+        competing
+            .iter()
+            .all(|s| s.fact_state == SoftwareFactState::Conflicting)
+    );
+}

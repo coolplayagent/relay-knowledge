@@ -102,3 +102,51 @@ fn callable_definitions_exclude_signature_only_declarations() {
         "int rk_c_decode(const char *input)"
     ));
 }
+
+#[test]
+fn value_call_selection_preserves_offsets_and_excludes_rust_bang_macros() {
+    use CallTargetMatch::{Ambiguous, Missing, Unique};
+    let rust = ("rust", "macro", "macro_rules! hook {", "src/lib.rs");
+    let native = ("c", "macro", "#define hook(x)", "src/hooks.h");
+    let function = ("rust", "function", "fn hook() {}", "src/tasks.rs");
+    let foreign = ("cpp", "function", "void hook() {}", "src/hooks.cpp");
+    let decl = ("c", "function_declaration", "void hook();", "src/hooks.h");
+    let module = ("rust", "module", "mod hook {}", "src/lib.rs");
+    let select = CallTargetMatch::select_value;
+    assert_eq!(
+        select("src/lib.rs", [rust, native, module].into_iter()),
+        Missing
+    );
+    assert_eq!(
+        select("src/lib.RS", [rust, native, function].into_iter()),
+        Unique(2)
+    );
+    assert_eq!(
+        select("src/hooks.c", [rust, native, module].into_iter()),
+        Unique(1)
+    );
+    assert_eq!(
+        select("src/lib.rs", [decl, foreign, function].into_iter()),
+        Ambiguous
+    );
+    assert_eq!(
+        select("src/tasks.rs", [decl, foreign, function].into_iter()),
+        Unique(2)
+    );
+    assert_eq!(
+        select("src/hooks.h", [decl, foreign, module].into_iter()),
+        Unique(0)
+    );
+    assert_eq!(
+        select("src/hooks.c", [module, decl, decl].into_iter()),
+        Ambiguous
+    );
+    assert_eq!(
+        select("src/hooks.h", [module, decl, decl].into_iter()),
+        Ambiguous
+    );
+    assert_eq!(
+        select("src/tasks.rs", [module, function, function].into_iter()),
+        Ambiguous
+    );
+}

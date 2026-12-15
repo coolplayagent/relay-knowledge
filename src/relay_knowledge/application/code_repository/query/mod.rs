@@ -7,15 +7,17 @@ mod scope_tests;
 use crate::{
     api::{
         ApiError, ApiMetadata, CodeRepositoryFeatureFlagsResponse,
-        CodeRepositoryFrameworkGraphResponse, CodeRepositoryQueryResponse, RequestContext,
+        CodeRepositoryFrameworkGraphResponse, CodeRepositoryQueryResponse,
+        CodeRepositoryScopeMetadata, RequestContext,
     },
     domain::{
-        CodeFeatureFlagRequest, CodeRetrievalRequest, FrameworkGraph, FrameworkGraphRequest,
-        FreshnessPolicy,
+        CodeFeatureFlagRequest, CodeRepositoryStatus, CodeRetrievalRequest, FrameworkGraph,
+        FrameworkGraphRequest, FreshnessPolicy,
     },
 };
 
-use crate::application::service::RelayKnowledgeService;
+use crate::{application::service::RelayKnowledgeService, storage::KnowledgeStore};
+use std::sync::Arc;
 
 use super::{
     errors::storage_api_error,
@@ -73,11 +75,56 @@ impl RelayKnowledgeService {
             });
         }
         let requested_ref = request.repository.ref_selector.clone();
-        let mut request = retrieval_request_at_indexed_ref(request, &status).await?;
+        let request = retrieval_request_at_indexed_ref(request, &status).await?;
         if requested_ref == "worktree" {
             ensure_worktree_overlay_matches_current_worktree(&store, &status, &request.repository)
                 .await?;
         }
+        Self::search_indexed_code(store, status, request, context, requested_ref, None).await
+    }
+
+    /// Reuse the identity already resolved by the primary query. The storage scope,
+    /// freshness policy and any fallback still have to be checked on each read.
+    pub(super) async fn query_pinned_code(
+        &self,
+        request: CodeRetrievalRequest,
+        context: RequestContext,
+        pin: &CodeRepositoryScopeMetadata,
+    ) -> Result<CodeRepositoryQueryResponse, ApiError> {
+        if request.freshness_policy == FreshnessPolicy::GraphOnly {
+            return self.query_code_repository(request, context).await;
+        }
+        let store = self.store().await.map_err(storage_api_error)?;
+        let status =
+            required_code_repository(store.as_ref(), &request.repository.repository).await?;
+        if pin.scope_id.is_empty()
+            || pin.resolved_commit_sha.is_empty()
+            || pin.repository_id != status.repository_id
+            || pin.resolved_commit_sha != request.repository.ref_selector
+        {
+            return Err(ApiError::invalid_argument(
+                "context query does not match its pinned repository snapshot",
+            ));
+        }
+        Self::search_indexed_code(
+            store,
+            status,
+            request,
+            context,
+            pin.resolved_commit_sha.clone(),
+            Some(pin),
+        )
+        .await
+    }
+
+    async fn search_indexed_code(
+        store: Arc<dyn KnowledgeStore>,
+        status: CodeRepositoryStatus,
+        mut request: CodeRetrievalRequest,
+        context: RequestContext,
+        requested_ref: String,
+        pin: Option<&CodeRepositoryScopeMetadata>,
+    ) -> Result<CodeRepositoryQueryResponse, ApiError> {
         let requested_resolved_ref = request.repository.ref_selector.clone();
         let freshness_target = request.repository.clone();
         let mut served_stale_scope = false;
@@ -86,7 +133,9 @@ impl RelayKnowledgeService {
             .await
         {
             Ok(scoped_status) => scoped_status,
-            Err(error) if request.freshness_policy == FreshnessPolicy::AllowStale => {
+            Err(error)
+                if pin.is_none() && request.freshness_policy == FreshnessPolicy::AllowStale =>
+            {
                 if !active_index_matches_request(&store, &status, &request.repository).await? {
                     return Err(error);
                 }
@@ -107,6 +156,15 @@ impl RelayKnowledgeService {
             }
             Err(error) => return Err(error),
         };
+        if let Some(pin) = pin
+            && (scoped_status.last_indexed_scope_id.as_deref() != Some(&pin.scope_id)
+                || scoped_status.last_indexed_commit.as_deref() != Some(&pin.resolved_commit_sha)
+                || scoped_status.tree_hash.as_deref() != Some(&pin.tree_hash))
+        {
+            return Err(ApiError::invalid_argument(
+                "pinned context scope changed during expansion",
+            ));
+        }
         if request.freshness_policy == FreshnessPolicy::WaitUntilFresh && scoped_status.stale {
             return Err(ApiError::invalid_argument(format!(
                 "code repository '{}' scope '{}' is stale; run repo index or repo update before querying with wait_until_fresh",

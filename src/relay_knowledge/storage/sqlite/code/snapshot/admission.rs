@@ -26,6 +26,16 @@ struct BoundedByteCounter {
     limit: usize,
 }
 
+/// Counts the exact JSON encoding without constructing another payload.
+pub(super) fn serialized_size<T: serde::Serialize>(
+    value: &T,
+    limit: usize,
+) -> Result<usize, serde_json::Error> {
+    let mut counter = BoundedByteCounter { bytes: 0, limit };
+    serde_json::to_writer(&mut counter, value)?;
+    Ok(counter.bytes)
+}
+
 pub(super) struct DirectBudgetMeasure {
     source_scope: String,
     budget: CodeIndexResourceBudget,
@@ -233,32 +243,15 @@ pub(super) fn measure_snapshot_insert_surface(
     );
     measure.add(insert_rows, identity_bytes)?;
     let remaining_bytes = budget.max_bytes_per_batch.saturating_sub(measure.bytes);
-    let mut counter = BoundedByteCounter {
-        bytes: 0,
-        limit: remaining_bytes / SNAPSHOT_SEARCH_EXPANSION,
-    };
-    serde_json::to_writer(&mut counter, snapshot)
+    let size = serialized_size(snapshot, remaining_bytes / SNAPSHOT_SEARCH_EXPANSION)
         .map_err(|_| capacity_error(&snapshot.source_scope))?;
     measure.add(
         0,
-        counter
-            .bytes
-            .checked_mul(SNAPSHOT_SEARCH_EXPANSION)
+        size.checked_mul(SNAPSHOT_SEARCH_EXPANSION)
             .ok_or_else(|| capacity_error(&snapshot.source_scope))?,
     )?;
 
     Ok(measure)
-}
-
-pub(super) fn snapshot_delta_digest(snapshot: &CodeIndexSnapshot) -> Result<String, StorageError> {
-    let mut identity = super::super::super::evidence_identity::StableIdWriter::new();
-    serde_json::to_writer(&mut identity, snapshot).map_err(|error| {
-        StorageError::Invariant(format!(
-            "incremental snapshot '{}' could not produce a stable delta digest: {error}",
-            snapshot.source_scope
-        ))
-    })?;
-    Ok(identity.finish("code-incremental-delta"))
 }
 
 pub(super) fn require_no_workspace_projection(

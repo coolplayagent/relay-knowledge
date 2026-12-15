@@ -56,7 +56,7 @@ All generated refs are restricted to designated real directories under the selec
 
 Storage maintenance does not require a new map version. After field validation and text normalization, `map source update` preserves the source version, recent history, shards, and root files when the source, reserved routes, and schema need no change. Required legacy migration or reserved-route repair still publishes. `map init` also runs shard reclamation without another content write: unreferenced shards become eligible after their 60-second retirement grace. Each attempt processes at most 1,024 unreferenced regular shards, protects references from current, previous, and other recovery manifests, and preserves unknown files and links. CodeSpec maintenance does not create an empty topics directory. Long-term recovery uses Git or backups.
 
-The self-iteration fast `map_storage_regression_cases` gate requires 32 equal updates to add zero files and bytes while preserving mtimes. It also covers idle init reclamation, young retirement markers, recovery-root retention, bounded resumable batches, and required migration despite equal source content. Byte measurements use a deterministic fixture and do not claim whole-repository SQLite compression ratios.
+The self-iteration fast `map_storage_regression_cases` gate requires 32 equal updates to add zero files and bytes while preserving mtimes. It also covers idle init reclamation, young retirement markers, recovery-root retention, bounded resumable batches, and required migration despite equal source content. The shard retirement unit test backdates the shard beyond the reader grace period, checks that a fresh retirement marker protects it, then verifies reclamation with a zero grace period. Byte measurements use a deterministic fixture and do not claim whole-repository SQLite compression ratios.
 
 The staging-lock cleanup test explicitly unlocks before asserting reclamation, matching the production guard's release protocol. Parallel tests spawning children cannot assume that dropping a descriptor immediately releases a lock.
 
@@ -127,6 +127,10 @@ Before coding, the agent maps every requirement to code symbols, call/dependency
 Acceptance includes a requirement-to-authoritative-evidence-to-test/gate matrix. A focused unit test proves only its covered behavior; repository quality, skill-package behavior, and release surfaces each require their corresponding gate.
 
 ## 7. Freshness, Failure, and Degradation Semantics
+
+Pin the requested full Git SHA at the start of a review. Run `repo status <alias> --expect-commit <sha> --require-path <file> --format json` for the actual evidence paths. Require `readiness.ready` before treating that publication as complete. Repeat the check if the target changes. Compare each query's own commit and scope. A partial parse, a truncated graph or an ambiguous owner requires a narrower check even when a file exists. The [CLI command reference](../01-user-guide/03-cli-command-reference.md) describes the path categories.
+
+A published Git snapshot and a valid source map are separate assertions. Keep `map validate` as an independent gate. A history-limit diagnostic includes the observed count and last retained version so an operator can restore a contiguous bounded history from the authoritative log without guessing or silently discarding updates.
 
 | State | Allowed behavior | Forbidden claim |
 | --- | --- | --- |

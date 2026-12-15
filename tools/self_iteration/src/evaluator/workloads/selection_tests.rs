@@ -209,6 +209,16 @@ fn fast_default_repositories_include_foundational_generated_fixtures() {
     assert!(
         names
             .iter()
+            .any(|name| name == "index_performance_many_topics")
+    );
+    assert!(
+        names
+            .iter()
+            .any(|name| name == "index_performance_many_calls")
+    );
+    assert!(
+        names
+            .iter()
             .any(|name| name == "index_performance_many_files")
     );
     assert!(

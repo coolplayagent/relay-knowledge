@@ -48,12 +48,11 @@ pub(super) fn analyze_impact_scope(
     request: CodeImpactRequest,
     changes: CodeImpactChanges,
 ) -> Result<Vec<CodeRetrievalHit>, StorageError> {
-    let status = super::status::repository_scope_status_by_source_scope(connection, source_scope)?
-        .ok_or_else(|| {
-            StorageError::InvalidInput(format!(
-                "code repository source scope '{source_scope}' is not indexed"
-            ))
-        })?;
+    let status = super::status::required_query_scope(
+        connection,
+        source_scope,
+        &request.repository.ref_selector,
+    )?;
 
     analyze_impact_with_status(connection, &status, request, changes)
 }

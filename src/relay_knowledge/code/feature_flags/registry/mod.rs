@@ -110,10 +110,23 @@ pub(super) fn metadata(input: &FeatureFlagFileInput<'_>, start: usize) -> CodeCo
         source_format: format.to_owned(),
         ..Default::default()
     };
-    // Only an adjacent explicit annotation supplies domain/hot-reload evidence.
-    let line_start = input.content[..start]
-        .rfind(['\r', '\n'])
-        .map_or(0, |i| i + 1);
+    if matches!(
+        input.language_id,
+        "java" | "properties" | "ini" | "bash" | "gotemplate"
+    ) || format == "dotenv"
+    {
+        input.annotate_line(start, &mut meta, |line_start, target| {
+            read_adjacent_annotation(input, line_start, target)
+        });
+    }
+    meta
+}
+
+fn read_adjacent_annotation(
+    input: &FeatureFlagFileInput<'_>,
+    line_start: usize,
+    meta: &mut CodeConfigMetadata,
+) {
     let prefix = &input.content[..line_start];
     let adjacent = prefix
         .strip_suffix("\r\n")
@@ -132,11 +145,15 @@ pub(super) fn metadata(input: &FeatureFlagFileInput<'_>, start: usize) -> CodeCo
         {
             return None;
         }
-        prefix
-            .rfind(open)
+        // An opener outside the annotation budget cannot apply. Search
+        // bytes so the left window edge may fall inside a UTF-8 character.
+        let lower = prefix.len().saturating_sub(8192);
+        prefix.as_bytes()[lower..]
+            .windows(open.len())
+            .rposition(|pair| pair == open.as_bytes())
+            .map(|at| lower + at)
             .filter(|begin| {
-                prefix.len() - begin <= 8192
-                    && prefix[*begin..].lines().count() <= 32
+                prefix[*begin..].lines().count() <= 32
                     && prefix[..*begin]
                         .rsplit(['\r', '\n'])
                         .next()
@@ -188,7 +205,7 @@ pub(super) fn metadata(input: &FeatureFlagFileInput<'_>, start: usize) -> CodeCo
                         .strip_prefix("/*")
                 })
                 .map(|s| s.split("*/").next().unwrap_or(s)),
-            _ if format == "dotenv" => line.strip_prefix('#'),
+            _ if meta.source_format == "dotenv" => line.strip_prefix('#'),
             _ => None,
         };
         if line.is_empty() {
@@ -197,12 +214,12 @@ pub(super) fn metadata(input: &FeatureFlagFileInput<'_>, start: usize) -> CodeCo
         let Some(comment) = comment else {
             break;
         };
-        if apply_annotation(&mut meta, comment) {
+        if apply_annotation(meta, comment) {
             break;
         }
     }
-    meta
 }
+
 fn value_type(value: &str) -> &'static str {
     if matches!(value, "true" | "false") {
         "boolean"

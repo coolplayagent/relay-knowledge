@@ -24,7 +24,7 @@ impl CallIdentityQuery {
         self.symbol.leaf_name()
     }
 
-    fn is_scoped(&self) -> bool {
+    pub(super) fn is_scoped(&self) -> bool {
         self.symbol.is_scoped()
     }
 

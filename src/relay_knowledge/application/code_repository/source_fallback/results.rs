@@ -10,10 +10,12 @@ use crate::{
 
 use super::{
     filters::query_field_filters_allow_match,
+    identity::{indexed_definition_for_match, same_publication},
     imports::local_import_specifier,
     plan::CodeGrepFallbackPlan,
     scoring::{
-        ScoreBounds, generated_adjusted_fallback_score, grep_score, source_grep_match_score,
+        DefinitionRanking, ScoreBounds, generated_adjusted_fallback_score, grep_score,
+        source_grep_match_score,
     },
     surface::{hit_allows_source_refresh, hit_source_line_is_better},
 };
@@ -30,7 +32,12 @@ pub(super) fn append_code_grep_fallback(
     }
     let score_bounds = ScoreBounds::from_results(results);
     let base_fallback_score = grep_score(plan.kind, score_bounds);
-    let metadata = path_metadata(results);
+    let metadata = path_metadata(status, results);
+    let ranking = if plan.kind == SourceGrepKind::Definition {
+        DefinitionRanking::from_results(status, results, &request.query)
+    } else {
+        DefinitionRanking::Unrestricted
+    };
     for matched in outcome.matches {
         if !query_field_filters_allow_match(status, request, &matched.path, &matched.excerpt) {
             continue;
@@ -39,22 +46,31 @@ pub(super) fn append_code_grep_fallback(
             source_grep_match_score(request, plan, &matched, score_bounds, base_fallback_score),
             matched.is_generated,
         );
-        if let Some(existing) = results.iter_mut().find(|hit| {
-            hit.path == matched.path
-                && hit.line_range.start == matched.line_range.start
-                && (hit.excerpt == matched.excerpt
-                    || (plan.kind == SourceGrepKind::Hybrid && hit_allows_source_refresh(hit)))
-        }) {
+        let existing = if plan.kind == SourceGrepKind::Definition {
+            indexed_definition_for_match(status, results, &matched, &plan.query)
+        } else {
+            results.iter_mut().find(|hit| {
+                hit.path == matched.path
+                    && hit.line_range.start == matched.line_range.start
+                    && (hit.excerpt == matched.excerpt
+                        || (plan.kind == SourceGrepKind::Hybrid && hit_allows_source_refresh(hit)))
+            })
+        };
+        if let Some(existing) = existing {
             add_code_grep_layers(existing, plan.kind);
-            if plan.kind == SourceGrepKind::Hybrid
-                && hit_allows_source_refresh(existing)
-                && hit_source_line_is_better(existing, &matched, &plan.query)
+            if plan.kind == SourceGrepKind::Definition
+                || (plan.kind == SourceGrepKind::Hybrid
+                    && hit_allows_source_refresh(existing)
+                    && hit_source_line_is_better(existing, &matched, &plan.query))
             {
-                existing.excerpt = matched.excerpt.clone();
+                existing.excerpt = matched.excerpt;
             }
             existing.score = existing.score.max(fallback_score);
             continue;
         }
+        let Some(fallback_score) = ranking.standalone_score(fallback_score) else {
+            continue;
+        };
         let mut should_push_nested_match = true;
         if plan.kind == SourceGrepKind::Hybrid
             && let Some(existing) = results.iter_mut().find(|hit| {
@@ -87,7 +103,7 @@ pub(super) fn append_code_grep_fallback(
             outcome.degraded_reason.clone(),
         ));
     }
-    dedupe_sort_truncate(results, request.limit);
+    dedupe_sort_truncate(results, request);
 
     fallback_diagnostic(plan, outcome.degraded_reason)
 }
@@ -110,7 +126,8 @@ pub(super) fn append_definition_source_fallback(
         return;
     }
     let best_score = results.first().map_or(0.0, |hit| hit.score);
-    let metadata = path_metadata(results);
+    let metadata = path_metadata(status, results);
+    let ranking = DefinitionRanking::from_results(status, results, &request.query);
     for declaration in declarations {
         if !query_field_filters_allow_match(
             status,
@@ -133,6 +150,9 @@ pub(super) fn append_definition_source_fallback(
             existing.score = existing.score.max(declaration_score);
             continue;
         }
+        let Some(declaration_score) = ranking.standalone_score(declaration_score) else {
+            continue;
+        };
         let path_metadata = metadata.get(&declaration.path);
         results.push(CodeRetrievalHit {
             query_degraded: false,
@@ -146,10 +166,8 @@ pub(super) fn append_definition_source_fallback(
                 .unwrap_or_default(),
             byte_range: declaration.byte_range,
             line_range: declaration.line_range,
-            symbol_snapshot_id: path_metadata
-                .and_then(|metadata| metadata.symbol_snapshot_id.clone()),
-            canonical_symbol_id: path_metadata
-                .and_then(|metadata| metadata.canonical_symbol_id.clone()),
+            symbol_snapshot_id: None,
+            canonical_symbol_id: None,
             file_id: path_metadata.and_then(|metadata| metadata.file_id.clone()),
             retrieval_layers: vec![
                 CodeRetrievalLayer::Definition,
@@ -180,7 +198,7 @@ pub(super) fn append_definition_source_fallback(
             excerpt: declaration.excerpt,
         });
     }
-    dedupe_sort_truncate(results, request.limit);
+    dedupe_sort_truncate(results, request);
 }
 
 fn add_retrieval_layer(hit: &mut CodeRetrievalHit, layer: CodeRetrievalLayer) {
@@ -217,9 +235,8 @@ fn code_grep_hit(
             .unwrap_or_else(|| matched.language_id.clone()),
         byte_range: matched.byte_range.clone(),
         line_range: matched.line_range.clone(),
-        symbol_snapshot_id: path_metadata.and_then(|metadata| metadata.symbol_snapshot_id.clone()),
-        canonical_symbol_id: path_metadata
-            .and_then(|metadata| metadata.canonical_symbol_id.clone()),
+        symbol_snapshot_id: None,
+        canonical_symbol_id: None,
         file_id: path_metadata.and_then(|metadata| metadata.file_id.clone()),
         retrieval_layers: layers,
         index_versions: vec![format!(
@@ -263,22 +280,22 @@ fn fallback_diagnostic(
     }
 }
 
+// File identity is shared across hits. A symbol ID belongs to one declaration.
 struct HitPathMetadata {
     language_id: String,
-    symbol_snapshot_id: Option<String>,
-    canonical_symbol_id: Option<String>,
     file_id: Option<String>,
 }
 
-fn path_metadata(results: &[CodeRetrievalHit]) -> BTreeMap<String, HitPathMetadata> {
+fn path_metadata(
+    status: &CodeRepositoryStatus,
+    results: &[CodeRetrievalHit],
+) -> BTreeMap<String, HitPathMetadata> {
     let mut metadata = BTreeMap::new();
-    for hit in results {
+    for hit in results.iter().filter(|hit| same_publication(status, hit)) {
         metadata
             .entry(hit.path.clone())
             .or_insert_with(|| HitPathMetadata {
                 language_id: hit.language_id.clone(),
-                symbol_snapshot_id: hit.symbol_snapshot_id.clone(),
-                canonical_symbol_id: hit.canonical_symbol_id.clone(),
                 file_id: hit.file_id.clone(),
             });
     }
@@ -286,16 +303,15 @@ fn path_metadata(results: &[CodeRetrievalHit]) -> BTreeMap<String, HitPathMetada
     metadata
 }
 
-fn dedupe_sort_truncate(results: &mut Vec<CodeRetrievalHit>, limit: usize) {
+fn dedupe_sort_truncate(results: &mut Vec<CodeRetrievalHit>, request: &CodeRetrievalRequest) {
     let mut seen = BTreeSet::new();
-    results
-        .retain(|hit| seen.insert((hit.path.clone(), hit.line_range.start, hit.excerpt.clone())));
-    results.sort_by(|left, right| {
-        right
-            .score
-            .total_cmp(&left.score)
-            .then_with(|| left.path.cmp(&right.path))
-            .then_with(|| left.line_range.start.cmp(&right.line_range.start))
+    results.retain(|hit| {
+        seen.insert((
+            hit.path.clone(),
+            hit.line_range.start,
+            hit.excerpt.clone(),
+            hit.call_site_bytes(request.code_query_kind),
+        ))
     });
-    results.truncate(limit);
+    CodeRetrievalHit::rank_locations(results, request.code_query_kind, request.limit);
 }

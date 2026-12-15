@@ -72,6 +72,53 @@ pub(super) fn node_text(content: &str, node: Node<'_>) -> String {
         .to_owned()
 }
 
+/// Keep type arguments out of callee names and match the selector range
+/// used by the receiver pass. Limit wrapper peeling on adversarial syntax.
+pub(super) fn call_selector<'tree>(
+    mut function: Node<'tree>,
+    language: &str,
+) -> Option<Node<'tree>> {
+    for _ in 0..16 {
+        function = match function.kind() {
+            "generic_function" => function.child_by_field_name("function")?,
+            "parenthesized_expression" if function.named_child_count() == 1 => {
+                function.named_child(0)?
+            }
+            "reference_expression" if language == "rust" => {
+                function.child_by_field_name("value")?
+            }
+            "parenthesized_expression" | "unary_expression"
+                if matches!(language, "rust" | "python") =>
+            {
+                if function.kind() == "unary_expression"
+                    && (language != "rust" || function.child(0)?.kind() != "*")
+                {
+                    return None;
+                }
+                // Comments can be named children. Only unwrap one real operand.
+                if function.named_child_count() > 16 {
+                    return None;
+                }
+                let mut cursor = function.walk();
+                let mut operands = function
+                    .named_children(&mut cursor)
+                    .filter(|n| !n.is_extra());
+                let operand = operands.next()?;
+                if operands.next().is_some() {
+                    return None;
+                }
+                operand
+            }
+            _ => return Some(function),
+        };
+    }
+    (!matches!(
+        function.kind(),
+        "generic_function" | "parenthesized_expression"
+    ))
+    .then_some(function)
+}
+
 pub(super) fn last_identifier_text(content: &str, node: Node<'_>) -> Option<String> {
     let mut stack = Vec::with_capacity(node.child_count().saturating_add(1));
     stack.push(node);

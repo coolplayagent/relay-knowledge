@@ -81,7 +81,6 @@ impl KnowledgeMapService {
         self.recover_manifest_backup().await?;
         self.recover_legacy_redirect_transition().await?;
         self.prepare_legacy_migration().await?;
-        self.ensure_baseline_files().await?;
         let path = self.map_path();
         if fs::try_exists(&path).await? {
             let existing = fs::read_to_string(&path).await?;
@@ -90,6 +89,7 @@ impl KnowledgeMapService {
                     .map_err(|error| KnowledgeMapServiceError::Yaml(error.to_string()))?
                     .schema_version;
             let mut snapshot = self.load_for_mutation().await?;
+            self.ensure_baseline_files(&snapshot.directories).await?;
             let (software_changed, business_changed, glossary_created) =
                 if self.map_type == RepositoryMapType::Knowledge {
                     let (software_changed, business_changed) = snapshot
@@ -98,7 +98,7 @@ impl KnowledgeMapService {
                     (
                         software_changed,
                         business_changed,
-                        self.ensure_default_business_glossary().await?,
+                        self.ensure_business_glossary(&snapshot).await?,
                     )
                 } else {
                     (false, false, false)
@@ -112,7 +112,7 @@ impl KnowledgeMapService {
                 self.write_map(&mut snapshot).await?;
                 return Ok(self.initialization_response(
                     context,
-                    snapshot.map.map_version,
+                    &snapshot.map,
                     "initialized repository software-model and business-knowledge routes"
                         .to_owned(),
                 ));
@@ -121,16 +121,12 @@ impl KnowledgeMapService {
                 let response_summary =
                     snapshot.record_required_publication(existing_schema_version, now_stamp());
                 self.write_map(&mut snapshot).await?;
-                return Ok(self.initialization_response(
-                    context,
-                    snapshot.map.map_version,
-                    response_summary,
-                ));
+                return Ok(self.initialization_response(context, &snapshot.map, response_summary));
             }
             self.finalize_recent_history_migration().await?;
             return Ok(self.initialization_response(
                 context,
-                snapshot.map.map_version,
+                &snapshot.map,
                 if glossary_created {
                     "created missing repository business glossary".to_owned()
                 } else if self.map_type == RepositoryMapType::Codespec {
@@ -142,13 +138,14 @@ impl KnowledgeMapService {
         }
 
         let mut snapshot = MutableKnowledgeMap::initial(self.map_type, now_stamp());
+        self.ensure_baseline_files(&snapshot.directories).await?;
         if self.map_type == RepositoryMapType::Knowledge {
-            self.ensure_default_business_glossary().await?;
+            self.ensure_business_glossary(&snapshot).await?;
         }
         self.write_map(&mut snapshot).await?;
         Ok(self.initialization_response(
             context,
-            snapshot.map.map_version,
+            &snapshot.map,
             match self.map_type {
                 RepositoryMapType::Knowledge => {
                     "created Knowledge map with software-model and business-knowledge routes"
@@ -253,6 +250,7 @@ impl KnowledgeMapService {
             || self.map_type != RepositoryMapType::Knowledge
         {
             map.validate_snapshot(history_checkpoint)?;
+            KnowledgeMap::validate_glossary_layout(&map.sources, &manifest.directories)?;
         }
         Ok(MutableKnowledgeMap {
             map_type: self.map_type,
@@ -274,6 +272,7 @@ impl KnowledgeMapService {
     ) -> Result<(), KnowledgeMapServiceError> {
         snapshot.map.validate_snapshot(snapshot.omitted_through)?;
         validate_directory_collection(self.map_type, &snapshot.directories, true)?;
+        KnowledgeMap::validate_glossary_layout(&snapshot.map.sources, &snapshot.directories)?;
         let dir = self.repository_root.join(self.contract_dir_name());
         fs::create_dir_all(&dir).await?;
         let mut topic_refs = Vec::with_capacity(snapshot.map.topics.len());

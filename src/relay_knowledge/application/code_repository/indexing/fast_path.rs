@@ -130,6 +130,7 @@ pub(super) async fn fresh_full_index_response(
         chunk_count: scoped_status.chunk_count,
         degraded_file_count,
         progress: CodeIndexProgressSummary {
+            phase_timings_ms: None,
             io_skipped_file_count: scoped_status
                 .content_integrity
                 .io_skipped_file_count
@@ -367,6 +368,7 @@ fn incremental_recovery_progress(
     resource_budget: CodeIndexResourceBudget,
 ) -> CodeIndexProgressSummary {
     CodeIndexProgressSummary {
+        phase_timings_ms: None,
         io_skipped_file_count: receipt.io_skipped_file_count,
         io_skipped_directory_count: receipt.io_skipped_directory_count,
         git_file_count: receipt.changed_path_count,
@@ -386,6 +388,7 @@ fn publication_recovery_progress(
     resource_budget: CodeIndexResourceBudget,
 ) -> CodeIndexProgressSummary {
     CodeIndexProgressSummary {
+        phase_timings_ms: None,
         io_skipped_file_count: 0,
         io_skipped_directory_count: 0,
         git_file_count: 0,

@@ -4,7 +4,7 @@ use crate::domain::{
 };
 
 use super::super::{StorageError, StorageFuture};
-use super::CodeIndexFinalizationStep;
+use super::{CodeIndexFinalizationStep, CodeIndexPublicationInput};
 
 /// Checkpointed snapshot, batch, workspace, and final publication capability.
 pub trait CodeIndexPublicationStore: Send + Sync {
@@ -59,6 +59,19 @@ pub trait CodeIndexPublicationStore: Send + Sync {
                 "attempt-scoped snapshot publication for task '{}' scope '{}' is unavailable",
                 fence.task_id, snapshot.source_scope
             )))
+        })
+    }
+
+    /// Publish one bounded step of an immutable snapshot under the supplied
+    /// attempt fence. Owned-only stores retain their existing fenced behavior.
+    fn apply_code_index_snapshot_page(
+        &self,
+        input: CodeIndexPublicationInput,
+        fence: CodeIndexPublicationFence,
+    ) -> StorageFuture<'_, CodeIndexSummary> {
+        Box::pin(async move {
+            self.apply_code_index_snapshot_with_fence(input.into_owned().await?, fence)
+                .await
         })
     }
 

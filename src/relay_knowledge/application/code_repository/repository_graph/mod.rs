@@ -6,7 +6,7 @@ use crate::{
         RequestContext,
     },
     application::service::RelayKnowledgeService,
-    domain::{RepositoryGraphNeighborhoodRequest, project_okf_neighborhood},
+    domain::RepositoryGraphNeighborhoodRequest,
 };
 
 use super::{
@@ -19,9 +19,6 @@ use super::{
     },
 };
 
-const MAX_OKF_DOCUMENTS: usize = 2_048;
-const MAX_OKF_DOCUMENT_BYTES: usize = 8 * 1_024 * 1_024;
-
 impl RelayKnowledgeService {
     /// Returns an OKF concept/source neighborhood from a fresh indexed repository snapshot.
     pub async fn repository_graph_neighborhood(
@@ -29,6 +26,10 @@ impl RelayKnowledgeService {
         mut request: RepositoryGraphNeighborhoodRequest,
         context: RequestContext,
     ) -> Result<RepositoryGraphNeighborhoodResponseV1, ApiError> {
+        let bundle_root = request
+            .bundle_root()
+            .map_err(|error| ApiError::invalid_argument(error.to_string()))?
+            .to_owned();
         let store = self.store().await.map_err(storage_api_error)?;
         let status =
             required_code_repository(store.as_ref(), &request.repository.repository).await?;
@@ -49,19 +50,13 @@ impl RelayKnowledgeService {
         }
         let source_scope = indexed_source_scope(&scoped_status)
             .ok_or_else(|| missing_indexed_source_scope_error(&scoped_status))?;
-        let documents = store
-            .repository_documents_for_scope(
-                source_scope,
-                request.repository.path_filters.clone(),
-                MAX_OKF_DOCUMENTS,
-                MAX_OKF_DOCUMENT_BYTES,
-            )
+        let input = store
+            .repository_graph_input_for_scope(source_scope, bundle_root)
             .await
             .map_err(storage_api_error)?;
+        let (projection_source, documents_examined) = input.source_summary();
         let projection_request = request.clone();
-        let neighborhood =
-            run_blocking_domain(move || project_okf_neighborhood(&documents, &projection_request))
-                .await?;
+        let neighborhood = run_blocking_domain(move || input.project(&projection_request)).await?;
         let graph_version = store
             .current_graph_version()
             .await
@@ -76,6 +71,9 @@ impl RelayKnowledgeService {
                 requested_ref,
             ),
             request,
+            content_integrity: scoped_status.content_integrity,
+            projection_source: projection_source.to_owned(),
+            documents_examined,
             nodes: neighborhood.nodes,
             edges: neighborhood.edges,
             truncated: neighborhood.truncated,

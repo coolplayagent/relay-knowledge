@@ -81,6 +81,22 @@ Notes
 }
 
 #[test]
+fn markdown_amounts_preserve_both_import_and_concept_targets() {
+    let source = "---\ntype: Note\n---\n费用 $15.00, [guide](docs/guide.md)\nthen $20.00.\n";
+    let snapshot = parse_source_snapshot("guide.md", source.as_bytes());
+    let hit = snapshot
+        .imports
+        .iter()
+        .find(|i| i.module == "docs/guide.md")
+        .unwrap();
+    assert_eq!(hit.line_range.start, 4);
+    assert_eq!(hit.line_range.end, 4);
+    let facts: serde_json::Value =
+        serde_json::from_str(snapshot.files[0].okf_projection_v1.as_deref().unwrap()).unwrap();
+    assert_eq!(facts["links"], serde_json::json!(["docs/guide.md"]));
+}
+
+#[test]
 fn markdown_local_imports_resolve_to_indexed_files() {
     let registration =
         CodeRepositoryRegistration::new("repo", "alias", "/tmp/repo", Vec::new(), Vec::new())

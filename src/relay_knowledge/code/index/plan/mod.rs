@@ -3,22 +3,19 @@
 use std::{
     collections::{BTreeMap, VecDeque},
     path::PathBuf,
-    sync::atomic::{AtomicUsize, Ordering},
-    thread,
 };
 
 use crate::domain::{
-    CodeIndexBatch, CodeIndexCheckpoint, CodeIndexResourceBudget, CodeIndexSession,
-    CodeMonorepoWorkspace, CodeRepositoryRegistration, CodeRepositorySelector,
-    CodeWorkspaceDetectionConfig, code_query_index_repair, code_query_index_subphase,
-    code_reference_resolution, code_reference_resolution_query_index_repair,
-    code_reference_search_query_index_repair, code_reference_search_rebuild,
+    CodeIndexBatch, CodeIndexCheckpoint, CodeIndexResourceBudget, CodeIndexResumeStage,
+    CodeIndexSession, CodeMonorepoWorkspace, CodeRepositoryRegistration, CodeRepositorySelector,
+    CodeWorkspaceDetectionConfig,
 };
 
 use super::{
     CodeIndexError,
     changes::GitTreeEntry,
-    identity, parse_indexed_file,
+    identity,
+    parse_workers::parse_files,
     scope::scoped_source_snapshot,
     snapshot::{SnapshotBuild, SnapshotScopeFilters, detect_workspaces_for_source_snapshot},
     source::{
@@ -30,11 +27,6 @@ use super::{
 mod local_source;
 
 const GIT_BLOB_FETCH_GROUP: usize = CodeIndexResourceBudget::DEFAULT_MAX_FILES_PER_BATCH;
-const MIN_PARALLEL_PARSE_FILES: usize = 12;
-const MIN_PARALLEL_PARSE_BYTES: usize = 256 * 1024;
-const TARGET_PARSE_FILES_PER_WORKER: usize = 16;
-const TARGET_PARSE_BYTES_PER_WORKER: usize = 512 * 1024;
-
 #[derive(Debug, Clone)]
 struct PendingParsedFile {
     parsed_byte_count: usize,
@@ -198,9 +190,8 @@ impl CodeIndexPlan {
         &self,
         checkpoint: &CodeIndexCheckpoint,
     ) -> Result<(), CodeIndexError> {
-        let requires_complete_prefix =
-            checkpoint_state_requires_complete_prefix(checkpoint.state.as_str())
-                .ok_or_else(|| invalid_checkpoint("state is not resumable"))?;
+        let stage = CodeIndexResumeStage::decode(&checkpoint.state)
+            .ok_or_else(|| invalid_checkpoint("state is not resumable"))?;
         if checkpoint.parsed_file_count != checkpoint.committed_file_count {
             return Err(invalid_checkpoint(
                 "parsed and committed file counts must be equal",
@@ -223,7 +214,7 @@ impl CodeIndexPlan {
                 "committed file count exceeds the planned path count",
             ));
         }
-        if requires_complete_prefix && committed != self.paths.len() {
+        if stage != CodeIndexResumeStage::Batches && committed != self.paths.len() {
             return Err(invalid_checkpoint(
                 "finalizing or completed state requires every planned path to be committed",
             ));
@@ -258,19 +249,7 @@ impl CodeIndexPlan {
             return Ok((self, None));
         }
 
-        let mut build = SnapshotBuild::new_with_scope_filters(
-            &self.registration,
-            self.commit.clone(),
-            self.tree_hash.clone(),
-            SnapshotScopeFilters {
-                path_filters: self.path_filters.clone(),
-                language_filters: self.language_filters.clone(),
-            },
-            true,
-            self.paths.len(),
-            0,
-        );
-        build.bind_verified_source_scope(&self.source_scope)?;
+        let mut build = self.empty_build()?;
         let mut parsed_bytes = 0usize;
         loop {
             self.append_parsed_overflow(&mut build, &mut parsed_bytes);
@@ -303,6 +282,23 @@ impl CodeIndexPlan {
         self.next_batch_index += 1;
 
         Ok((self, Some(batch)))
+    }
+
+    fn empty_build(&self) -> Result<SnapshotBuild, CodeIndexError> {
+        let mut build = SnapshotBuild::new_with_scope_filters(
+            &self.registration,
+            self.commit.clone(),
+            self.tree_hash.clone(),
+            SnapshotScopeFilters {
+                path_filters: self.path_filters.clone(),
+                language_filters: self.language_filters.clone(),
+            },
+            true,
+            self.paths.len(),
+            0,
+        );
+        build.bind_verified_source_scope(&self.source_scope)?;
+        Ok(build)
     }
 
     fn append_parsed_overflow(&mut self, build: &mut SnapshotBuild, parsed_bytes: &mut usize) {
@@ -381,24 +377,6 @@ impl CodeIndexPlan {
     }
 }
 
-fn checkpoint_state_requires_complete_prefix(state: &str) -> Option<bool> {
-    if code_query_index_subphase(state).is_some()
-        || code_query_index_repair(state).is_some()
-        || code_reference_resolution(state).is_some()
-        || code_reference_resolution_query_index_repair(state).is_some()
-        || code_reference_search_query_index_repair(state).is_some()
-        || code_reference_search_rebuild(state).is_some()
-        || crate::domain::CodeQueryIndexRepairResumePhase::from_checkpoint_state(state).is_some()
-    {
-        return Some(true);
-    }
-    match state {
-        "indexing" => Some(false),
-        "completed" => Some(true),
-        _ => None,
-    }
-}
-
 fn invalid_checkpoint(message: &str) -> CodeIndexError {
     CodeIndexError::Invariant(format!("invalid code index resume checkpoint: {message}"))
 }
@@ -408,104 +386,19 @@ fn parse_fetched_files(
     paths: &[String],
     blobs: &[Vec<u8>],
 ) -> Result<Vec<SnapshotBuild>, CodeIndexError> {
-    let worker_count = worker_count(paths.len(), total_blob_bytes(blobs));
-    if paths.len() <= 1 || worker_count <= 1 {
-        return paths
-            .iter()
-            .zip(blobs.iter())
-            .map(|(path, bytes)| parse_one_file(plan, path, bytes))
-            .collect();
+    if paths.len() != blobs.len() {
+        return Err(CodeIndexError::InvalidInput(format!(
+            "parser received {} blobs for {} paths",
+            blobs.len(),
+            paths.len()
+        )));
     }
-
-    let next_index = AtomicUsize::new(0);
-    let mut parsed = thread::scope(|scope| {
-        let handles = (0..worker_count)
-            .map(|_| {
-                let next_index = &next_index;
-                scope
-                    .spawn(move || parse_worker_queue(plan, paths, blobs, next_index, worker_count))
-            })
-            .collect::<Vec<_>>();
-        let mut parsed = Vec::with_capacity(paths.len());
-        for handle in handles {
-            let worker_output = handle.join().map_err(|_| {
-                CodeIndexError::InvalidInput("code parser worker panicked".to_owned())
-            })??;
-            parsed.extend(worker_output);
-        }
-
-        Ok::<_, CodeIndexError>(parsed)
-    })?;
-    parsed.sort_by_key(|(index, _)| *index);
-
-    Ok(parsed.into_iter().map(|(_, build)| build).collect())
-}
-
-fn parse_one_file(
-    plan: &CodeIndexPlan,
-    path: &str,
-    bytes: &[u8],
-) -> Result<SnapshotBuild, CodeIndexError> {
-    let mut build = SnapshotBuild::new_with_scope_filters(
-        &plan.registration,
-        plan.commit.clone(),
-        plan.tree_hash.clone(),
-        SnapshotScopeFilters {
-            path_filters: plan.path_filters.clone(),
-            language_filters: plan.language_filters.clone(),
-        },
-        true,
-        plan.paths.len(),
-        0,
-    );
-    build.bind_verified_source_scope(&plan.source_scope)?;
-    parse_indexed_file(&mut build, path, bytes)?;
-
-    Ok(build)
-}
-
-fn parse_worker_queue(
-    plan: &CodeIndexPlan,
-    paths: &[String],
-    blobs: &[Vec<u8>],
-    next_index: &AtomicUsize,
-    worker_count: usize,
-) -> Result<Vec<(usize, SnapshotBuild)>, CodeIndexError> {
-    let mut parsed = Vec::with_capacity(paths.len().div_ceil(worker_count));
-    loop {
-        let index = next_index.fetch_add(1, Ordering::Relaxed);
-        if index >= paths.len() {
-            break;
-        }
-        parsed.push((index, parse_one_file(plan, &paths[index], &blobs[index])?));
-    }
-
-    Ok(parsed)
-}
-
-fn total_blob_bytes(blobs: &[Vec<u8>]) -> usize {
-    blobs
+    let files = paths
         .iter()
-        .fold(0usize, |total, blob| total.saturating_add(blob.len()))
-}
-
-fn worker_count(item_count: usize, total_bytes: usize) -> usize {
-    if item_count == 0 {
-        return 0;
-    }
-    if item_count < MIN_PARALLEL_PARSE_FILES && total_bytes < MIN_PARALLEL_PARSE_BYTES {
-        return 1;
-    }
-    let desired_workers = item_count
-        .div_ceil(TARGET_PARSE_FILES_PER_WORKER)
-        .max(total_bytes.div_ceil(TARGET_PARSE_BYTES_PER_WORKER))
-        .max(1);
-
-    thread::available_parallelism()
-        .map(usize::from)
-        .unwrap_or(1)
-        .min(item_count)
-        .min(desired_workers)
+        .zip(blobs)
+        .map(|(path, bytes)| (path.as_str(), bytes.as_slice()))
+        .collect::<Vec<_>>();
+    parse_files(&plan.empty_build()?, &files)
 }
 
 /// Prepares a full repository index as a bounded, checkpointable batch plan.

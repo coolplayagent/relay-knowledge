@@ -2,9 +2,16 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use serde::{Deserialize, Serialize};
 
-use super::{CodeRepositorySelector, DomainError};
+use super::{CodeRepositorySelector, DomainError, path_matches_filter};
 
 mod okf;
+pub(crate) use okf::{local_markdown_target, parse_markdown_inline};
+
+const MAX_GRAPH_PATH_BYTES: usize = 4096;
+// Resolving many short relative links against a deep directory can produce
+// much more data than the encoded input. Bound the retained relationship
+// payload independently of the source-read and response budgets.
+const MAX_RESOLVED_RELATIONSHIP_BYTES: usize = 32 * 1024 * 1024;
 
 pub const REPOSITORY_GRAPH_DEFAULT_NODE_LIMIT: usize = 100;
 pub const REPOSITORY_GRAPH_DEFAULT_EDGE_LIMIT: usize = 200;
@@ -18,6 +25,30 @@ pub struct IndexedRepositoryDocument {
     pub path: String,
     pub language_id: String,
     pub content: String,
+}
+
+/// Old scopes retain their original bounded source-read path. New snapshots
+/// store only root-independent facts and never mix snapshots in one response.
+#[derive(Debug)]
+pub enum IndexedRepositoryGraphInput {
+    Documents(Vec<IndexedRepositoryDocument>),
+    Projections(Vec<(String, String)>),
+}
+
+pub(crate) const MAX_OKF_PROJECTION_BYTES: usize = 256 * 1024;
+
+/// Runs inside the existing parser worker with a per-file output ceiling.
+/// SQL NULL means the original lossless source must be used. JSON null means
+/// extraction completed and the file is not a concept.
+pub(crate) fn index_okf_document(
+    path: &str,
+    content: &str,
+    blocks: Option<&tree_sitter::Tree>,
+) -> Option<String> {
+    if reserved_okf_path(path) || !content.trim_start_matches('\u{feff}').starts_with("---") {
+        return Some("null".into());
+    }
+    okf::encode_document(content, blocks)
 }
 
 /// Validated request for a bounded repository graph neighborhood.
@@ -38,31 +69,70 @@ impl RepositoryGraphNeighborhoodRequest {
         node_limit: usize,
         edge_limit: usize,
     ) -> Result<Self, DomainError> {
-        let focus_path = normalize_repository_path(&focus_path.into()).ok_or_else(|| {
+        let mut request = Self {
+            repository,
+            focus_path: focus_path.into(),
+            depth,
+            node_limit,
+            edge_limit,
+        };
+        request.validate_limits()?;
+        for filter in &mut request.repository.path_filters {
+            if filter == "." || filter == "./" {
+                *filter = ".".into();
+            } else {
+                *filter = normalize_repository_path(filter).ok_or_else(|| {
+                    DomainError::invalid("path_filter", "invalid repository graph bundle root")
+                })?;
+            }
+        }
+        request.focus_path = normalize_repository_path(&request.focus_path).ok_or_else(|| {
             DomainError::invalid(
                 "focus_path",
                 "must be a normalized relative repository path",
             )
         })?;
-        if depth == 0 || depth > REPOSITORY_GRAPH_MAX_DEPTH {
+        request.matching_root()?;
+        Ok(request)
+    }
+
+    fn validate_limits(&self) -> Result<(), DomainError> {
+        if self.focus_path.len() > MAX_GRAPH_PATH_BYTES
+            || self.repository.path_filters.len() > IndexedRepositoryGraphInput::MAX_PATH_FILTERS
+        {
+            return Err(DomainError::invalid(
+                "path_filter",
+                "repository graph path budget exceeded",
+            ));
+        }
+        if self.repository.path_filters.iter().any(|filter| {
+            filter.len() > MAX_GRAPH_PATH_BYTES || filter.split('/').any(|part| part == "..")
+        }) {
+            return Err(DomainError::invalid(
+                "path_filter",
+                "invalid repository graph bundle root",
+            ));
+        }
+        if !(1..=REPOSITORY_GRAPH_MAX_DEPTH).contains(&self.depth) {
             return Err(DomainError::invalid(
                 "depth",
                 format!("must be between 1 and {REPOSITORY_GRAPH_MAX_DEPTH}"),
             ));
         }
-        if node_limit == 0 || node_limit > REPOSITORY_GRAPH_MAX_NODE_LIMIT {
+        if !(1..=REPOSITORY_GRAPH_MAX_NODE_LIMIT).contains(&self.node_limit) {
             return Err(DomainError::invalid(
                 "node_limit",
                 format!("must be between 1 and {REPOSITORY_GRAPH_MAX_NODE_LIMIT}"),
             ));
         }
-        if edge_limit == 0 || edge_limit > REPOSITORY_GRAPH_MAX_EDGE_LIMIT {
+        if !(1..=REPOSITORY_GRAPH_MAX_EDGE_LIMIT).contains(&self.edge_limit) {
             return Err(DomainError::invalid(
                 "edge_limit",
                 format!("must be between 1 and {REPOSITORY_GRAPH_MAX_EDGE_LIMIT}"),
             ));
         }
-        if repository
+        if self
+            .repository
             .language_filters
             .iter()
             .any(|value| value != "markdown")
@@ -72,25 +142,43 @@ impl RepositoryGraphNeighborhoodRequest {
                 "repository graph neighborhoods only accept markdown",
             ));
         }
-        if repository.path_filters.is_empty()
-            || !repository
+        Ok(())
+    }
+
+    fn matching_root(&self) -> Result<&str, DomainError> {
+        if !is_canonical_path(&self.focus_path)
+            || self
+                .repository
                 .path_filters
                 .iter()
-                .any(|root| path_is_within(&focus_path, root))
+                .any(|root| root != "." && !is_canonical_path(root))
         {
             return Err(DomainError::invalid(
-                "focus_path",
-                "must be inside an explicit repository path filter",
+                "path_filter",
+                "expected normalized repository graph paths",
             ));
         }
+        // Canonical roots containing a single focus are nested. The longest
+        // matching prefix wins, including a one-character root over ".".
+        self.repository
+            .path_filters
+            .iter()
+            .map(String::as_str)
+            .filter(|root| path_matches_filter(&self.focus_path, root))
+            .max_by_key(|root| if *root == "." { 0 } else { root.len() })
+            .ok_or_else(|| {
+                DomainError::invalid(
+                    "focus_path",
+                    "must be inside an explicit repository path filter",
+                )
+            })
+    }
 
-        Ok(Self {
-            repository,
-            focus_path,
-            depth,
-            node_limit,
-            edge_limit,
-        })
+    /// Public fields and deserialization allow callers to bypass the constructor.
+    /// Revalidate before storage access and before any traversal allocation.
+    pub(crate) fn bundle_root(&self) -> Result<&str, DomainError> {
+        self.validate_limits()?;
+        self.matching_root()
     }
 }
 
@@ -154,7 +242,7 @@ enum EdgeCandidate<'a> {
     },
 }
 
-#[derive(Eq, Ord, PartialEq, PartialOrd)]
+#[derive(Clone, Copy, Eq, Ord, PartialEq, PartialOrd)]
 enum EdgeCandidateKey<'a> {
     Source {
         concept_path: &'a str,
@@ -172,18 +260,100 @@ pub fn project_okf_neighborhood(
     documents: &[IndexedRepositoryDocument],
     request: &RepositoryGraphNeighborhoodRequest,
 ) -> Result<RepositoryGraphNeighborhood, DomainError> {
-    let root = matching_repository_root(&request.focus_path, &request.repository.path_filters)
-        .expect("request validation requires a matching root");
-    let concepts = documents
-        .iter()
-        .filter(|document| {
-            document.language_id == "markdown"
-                && path_is_within(&document.path, root)
-                && !reserved_okf_path(&document.path)
-        })
-        .filter_map(|document| okf::parse_concept(document, root))
-        .map(|concept| (concept.path.clone(), concept))
-        .collect::<BTreeMap<_, _>>();
+    let root = request.bundle_root()?;
+    let mut bundle = ConceptBundle::default();
+    for document in documents {
+        if document.language_id == "markdown"
+            && bundle.admits(&document.path, root)?
+            && let Some(concept) = okf::parse_concept(document, root)
+        {
+            bundle.insert(concept)?;
+        }
+    }
+    assemble_neighborhood(bundle.concepts, request)
+}
+
+impl IndexedRepositoryGraphInput {
+    pub(crate) const MAX_PATH_FILTERS: usize = 256;
+    pub(crate) const MAX_DOCUMENT_FILES: usize = 2_048;
+    pub(crate) const MAX_DOCUMENT_BYTES: usize = 8 * 1_024 * 1_024;
+
+    pub(crate) fn source_summary(&self) -> (&'static str, usize) {
+        match self {
+            Self::Documents(documents) => ("indexed_markdown", documents.len()),
+            Self::Projections(rows) => ("indexed_okf_v1", rows.len()),
+        }
+    }
+
+    pub(crate) fn project(
+        self,
+        request: &RepositoryGraphNeighborhoodRequest,
+    ) -> Result<RepositoryGraphNeighborhood, DomainError> {
+        match self {
+            Self::Documents(documents) => project_okf_neighborhood(&documents, request),
+            Self::Projections(rows) => {
+                let root = request.bundle_root()?;
+                let mut bundle = ConceptBundle::default();
+                for (path, encoded) in rows {
+                    if bundle.admits(&path, root)?
+                        && let Some(concept) = okf::decode_concept(&path, root, &encoded)?
+                    {
+                        bundle.insert(concept)?;
+                    }
+                }
+                assemble_neighborhood(bundle.concepts, request)
+            }
+        }
+    }
+}
+
+#[derive(Default)]
+struct ConceptBundle {
+    concepts: BTreeMap<String, okf::OkfConcept>,
+    relationship_bytes: usize,
+}
+
+impl ConceptBundle {
+    fn admits(&self, path: &str, root: &str) -> Result<bool, DomainError> {
+        if path.len() > MAX_GRAPH_PATH_BYTES {
+            return Err(DomainError::invalid(
+                "path",
+                "indexed graph path exceeds 4096 bytes",
+            ));
+        }
+        if reserved_okf_path(path) || !is_canonical_path(path) || !path_matches_filter(path, root) {
+            return Ok(false);
+        }
+        if self.concepts.contains_key(path) {
+            return Err(DomainError::invalid(
+                "path",
+                "duplicate indexed graph concept",
+            ));
+        }
+        Ok(true)
+    }
+
+    fn insert(&mut self, concept: okf::OkfConcept) -> Result<(), DomainError> {
+        for target in concept.relationship_targets() {
+            self.relationship_bytes = self
+                .relationship_bytes
+                .saturating_add(size_of::<String>() + target.len());
+            if self.relationship_bytes > MAX_RESOLVED_RELATIONSHIP_BYTES {
+                return Err(DomainError::invalid(
+                    "path_filter",
+                    "resolved graph relationship byte budget exhausted, narrow the bundle path",
+                ));
+            }
+        }
+        self.concepts.insert(concept.path.clone(), concept);
+        Ok(())
+    }
+}
+
+fn assemble_neighborhood(
+    concepts: BTreeMap<String, okf::OkfConcept>,
+    request: &RepositoryGraphNeighborhoodRequest,
+) -> Result<RepositoryGraphNeighborhood, DomainError> {
     if !concepts.contains_key(&request.focus_path) {
         return Err(DomainError::invalid(
             "focus_path",
@@ -191,18 +361,17 @@ pub fn project_okf_neighborhood(
         ));
     }
 
-    let selected = selected_concepts(
-        &concepts,
-        &request.focus_path,
-        request.depth,
-        request.node_limit,
-    );
+    // Reserve a real connecting edge per additional node. Merely truncating
+    // the sorted edge list can otherwise leave the focus completely isolated.
+    let node_limit = request.node_limit.min(request.edge_limit.saturating_add(1));
+    let selected = selected_concepts(&concepts, &request.focus_path, request.depth, node_limit);
     let source_truncated = concepts.values().any(|concept| concept.truncated);
-    let nodes = assemble_nodes(&concepts, &selected, request.node_limit);
+    let nodes = assemble_nodes(&concepts, &selected, node_limit);
     let (edges, edges_truncated) = assemble_edges(
         &concepts,
         &nodes.concept_paths,
         &nodes.leaf_resources,
+        &selected.paths,
         request.edge_limit,
     );
 
@@ -228,10 +397,10 @@ fn selected_concepts(
         let mut candidates = BTreeSet::new();
         for (source_path, concept) in concepts {
             for target in concept.relationship_targets() {
-                if !concepts.contains_key(target) {
-                    continue;
-                }
-                let candidate = if frontier.contains(source_path) && !paths.contains_key(target) {
+                let candidate = if frontier.contains(source_path)
+                    && !paths.contains_key(target)
+                    && concepts.contains_key(target)
+                {
                     Some(target)
                 } else if frontier.contains(target) && !paths.contains_key(source_path) {
                     Some(source_path.as_str())
@@ -288,7 +457,10 @@ fn assemble_nodes(
                 truncated = true;
                 continue;
             }
-            nodes.push(concepts[path].node());
+            let mut node = concepts[path].node();
+            node.details
+                .insert("hop_distance".to_owned(), distance.to_string());
+            nodes.push(node);
             concept_paths.insert(path.clone());
         }
         if distance == 0 {
@@ -323,7 +495,10 @@ fn assemble_nodes(
             candidates.pop_last();
         }
         for source in candidates.into_values() {
-            nodes.push(source.leaf_node());
+            let mut node = source.leaf_node();
+            node.details
+                .insert("hop_distance".to_owned(), distance.to_string());
+            nodes.push(node);
             leaf_resources.insert(source.resource.clone());
         }
     }
@@ -340,11 +515,15 @@ fn assemble_edges(
     concepts: &BTreeMap<String, okf::OkfConcept>,
     concept_paths: &BTreeSet<String>,
     leaf_resources: &BTreeSet<String>,
+    distances: &BTreeMap<String, u8>,
     edge_limit: usize,
 ) -> (Vec<RepositoryGraphEdge>, bool) {
-    let candidate_capacity = edge_limit.saturating_add(1);
-    let mut candidates = BTreeMap::new();
-    let mut truncated = false;
+    let mut pool = EdgePool {
+        limit: edge_limit,
+        parents: BTreeMap::new(),
+        extras: BTreeMap::new(),
+        truncated: false,
+    };
     for path in concept_paths {
         let concept = &concepts[path];
         for source in &concept.sources {
@@ -366,37 +545,50 @@ fn assemble_edges(
                     .then_some(EdgeCandidate::SourceLeaf { concept, source })
             };
             if let Some(candidate) = candidate {
-                truncated |= insert_bounded_map(
-                    &mut candidates,
+                pool.consider(
+                    distances,
                     EdgeCandidateKey::Source {
                         concept_path: &concept.path,
                         resource: &source.resource,
                         source_id: source.id.as_deref(),
                     },
                     candidate,
-                    candidate_capacity,
                 );
             }
         }
         for target in &concept.links {
             if concept_paths.contains(target) {
-                truncated |= insert_bounded_map(
-                    &mut candidates,
+                pool.consider(
+                    distances,
                     EdgeCandidateKey::Link {
                         concept_path: &concept.path,
                         target,
                     },
                     EdgeCandidate::ConceptLink { concept, target },
-                    candidate_capacity,
                 );
             }
         }
     }
-    if candidates.len() > edge_limit {
-        truncated = true;
-        candidates.pop_last();
+    let mut retained = pool
+        .parents
+        .into_values()
+        .map(|(_, key, candidate)| (key, candidate))
+        .collect::<BTreeMap<_, _>>();
+    debug_assert_eq!(
+        retained.len() + 1,
+        concept_paths.len() + leaf_resources.len()
+    );
+    for (key, candidate) in pool.extras {
+        if retained.contains_key(&key) {
+            continue;
+        }
+        if retained.len() == edge_limit {
+            pool.truncated = true;
+            break;
+        }
+        retained.insert(key, candidate);
     }
-    let mut edges = candidates
+    let mut edges = retained
         .into_values()
         .map(|candidate| match candidate {
             EdgeCandidate::SourceConcept {
@@ -411,7 +603,53 @@ fn assemble_edges(
         })
         .collect::<Vec<_>>();
     edges.sort_by(|left, right| left.id.cmp(&right.id));
-    (edges, truncated)
+    (edges, pool.truncated)
+}
+
+/// Keep only one shortest-path witness per node plus an edge-budget-sized
+/// ordered sample of optional edges, even for a dense induced graph.
+struct EdgePool<'a> {
+    limit: usize,
+    parents: BTreeMap<(bool, &'a str), (u8, EdgeCandidateKey<'a>, EdgeCandidate<'a>)>,
+    extras: BTreeMap<EdgeCandidateKey<'a>, EdgeCandidate<'a>>,
+    truncated: bool,
+}
+
+impl<'a> EdgePool<'a> {
+    fn consider(
+        &mut self,
+        distances: &BTreeMap<String, u8>,
+        key: EdgeCandidateKey<'a>,
+        candidate: EdgeCandidate<'a>,
+    ) {
+        self.truncated |= insert_bounded_map(&mut self.extras, key, candidate, self.limit);
+        // Traverse either direction, retaining the authored direction on output.
+        let (child, distance) = match candidate {
+            EdgeCandidate::SourceLeaf { concept, source } => (
+                (true, source.resource.as_str()),
+                distances[&concept.path] + 1,
+            ),
+            EdgeCandidate::SourceConcept {
+                concept, target, ..
+            }
+            | EdgeCandidate::ConceptLink { concept, target } => {
+                let from = distances[&concept.path];
+                let to = distances[target];
+                match from.cmp(&to) {
+                    std::cmp::Ordering::Less => ((false, target), to),
+                    std::cmp::Ordering::Greater => ((false, concept.path.as_str()), from),
+                    std::cmp::Ordering::Equal => return,
+                }
+            }
+        };
+        let parent = self
+            .parents
+            .entry(child)
+            .or_insert((distance, key, candidate));
+        if (distance, key) < (parent.0, parent.1) {
+            *parent = (distance, key, candidate);
+        }
+    }
 }
 
 fn insert_bounded_set<T: Ord>(set: &mut BTreeSet<T>, value: T, capacity: usize) -> bool {
@@ -439,52 +677,14 @@ fn insert_bounded_map<K: Ord, V>(
     true
 }
 
-fn matching_repository_root<'a>(focus: &str, roots: &'a [String]) -> Option<&'a str> {
-    roots
-        .iter()
-        .filter(|root| path_is_within(focus, root))
-        .max_by_key(|root| root_specificity(root))
-        .map(String::as_str)
-}
-
-fn root_specificity(root: &str) -> (usize, usize) {
-    normalize_repository_root(root)
-        .map(|root| {
-            (
-                root.split('/')
-                    .filter(|component| !component.is_empty())
-                    .count(),
-                root.len(),
-            )
-        })
-        .unwrap_or_default()
-}
-
-fn normalize_repository_root(root: &str) -> Option<String> {
-    if root == "." {
-        Some(String::new())
-    } else {
-        normalize_repository_path(root)
-    }
+fn is_canonical_path(path: &str) -> bool {
+    !path.contains(['\0', '\\']) && !path.split('/').any(|part| matches!(part, "" | "." | ".."))
 }
 
 fn reserved_okf_path(path: &str) -> bool {
     path.rsplit('/')
         .next()
         .is_some_and(|name| matches!(name, "index.md" | "log.md"))
-}
-
-pub(super) fn path_is_within(path: &str, root: &str) -> bool {
-    let Some(path) = normalize_repository_path(path) else {
-        return false;
-    };
-    normalize_repository_root(root).is_some_and(|root| {
-        root.is_empty()
-            || path == root
-            || path
-                .strip_prefix(&root)
-                .is_some_and(|rest| rest.starts_with('/'))
-    })
 }
 
 pub(super) fn normalize_repository_path(path: &str) -> Option<String> {

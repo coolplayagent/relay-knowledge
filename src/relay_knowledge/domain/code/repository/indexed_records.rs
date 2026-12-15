@@ -19,6 +19,10 @@ pub struct RepositoryCodeFileRecord {
     pub is_generated: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub degraded_reason: Option<String>,
+    /// Bounded, root-independent OKF facts extracted from the exact Markdown blob.
+    /// Absent on older snapshots and when lossless source fallback is required.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub okf_projection_v1: Option<String>,
 }
 
 /// Previously indexed file hash used to skip unchanged incremental parses.

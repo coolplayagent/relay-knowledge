@@ -25,6 +25,7 @@ mod set;
 mod snapshot;
 mod software_projection_store;
 mod source_replan;
+mod source_store;
 mod symbols;
 mod tasks;
 mod views;
@@ -65,16 +66,16 @@ use crate::{
     domain::{
         BusinessKnowledgeProjection, BusinessKnowledgeProjectionInput,
         BusinessKnowledgeQueryRequest, BusinessKnowledgeStatus, CodeFeatureFlagGraph,
-        CodeFeatureFlagRequest, CodeFileFingerprint, CodeImpactRequest, CodeIndexBatch,
-        CodeIndexCheckpoint, CodeIndexPublicationFence, CodeIndexSession, CodeIndexSnapshot,
-        CodeIndexSummary, CodeRepositoryRegistration, CodeRepositoryReport, CodeRepositoryStatus,
+        CodeFeatureFlagRequest, CodeImpactRequest, CodeIndexBatch, CodeIndexCheckpoint,
+        CodeIndexPublicationFence, CodeIndexSession, CodeIndexSnapshot, CodeIndexSummary,
+        CodeRepositoryRegistration, CodeRepositoryReport, CodeRepositoryStatus,
         CodeRepositoryTotals, CodeRetrievalHit, CodeRetrievalRequest, CodeSymbolGenerationCounts,
-        CodebaseViewRequest, CodebaseViewSnapshot, IndexedRepositoryDocument,
+        CodebaseViewRequest, CodebaseViewSnapshot,
     },
     storage::{
-        BusinessKnowledgeStore, CodeImpactChanges, CodeIndexPublicationStore, CodeIndexSourceStore,
-        CodeIndexTaskStore, CodeQueryReadStore, CodeScopeRetentionStore, RepositoryCatalogStore,
-        StorageError, StorageFuture,
+        BusinessKnowledgeStore, CodeImpactChanges, CodeIndexPublicationInput,
+        CodeIndexPublicationStore, CodeIndexTaskStore, CodeQueryReadStore, CodeScopeRetentionStore,
+        RepositoryCatalogStore, StorageError, StorageFuture,
     },
 };
 
@@ -449,99 +450,6 @@ impl CodeScopeRetentionStore for SqliteGraphStore {
     }
 }
 
-impl CodeIndexSourceStore for SqliteGraphStore {
-    fn code_file_fingerprints(
-        &self,
-        repository_id: String,
-    ) -> StorageFuture<'_, Vec<CodeFileFingerprint>> {
-        self.run_read(move |connection| snapshot::file_fingerprints(connection, &repository_id))
-    }
-
-    fn code_file_fingerprints_for_scope(
-        &self,
-        source_scope: String,
-    ) -> StorageFuture<'_, Vec<CodeFileFingerprint>> {
-        self.run_read_snapshot(move |connection| {
-            ensure_queryable_code_scope(connection, &source_scope)?;
-            snapshot::file_fingerprints_for_scope(connection, &source_scope)
-        })
-    }
-
-    fn code_file_fingerprints_for_paths(
-        &self,
-        source_scope: String,
-        paths: Vec<String>,
-    ) -> StorageFuture<'_, Vec<CodeFileFingerprint>> {
-        self.run_read_snapshot(move |connection| {
-            ensure_queryable_code_scope(connection, &source_scope)?;
-            snapshot::file_fingerprints_for_paths(connection, &source_scope, &paths)
-        })
-    }
-
-    fn code_file_candidate_paths_for_scope(
-        &self,
-        source_scope: String,
-        path_filters: Vec<String>,
-        language_filters: Vec<String>,
-        exclude_generated: bool,
-        limit: usize,
-    ) -> StorageFuture<'_, Vec<String>> {
-        self.run_read_snapshot(move |connection| {
-            ensure_queryable_code_scope(connection, &source_scope)?;
-            snapshot::file_candidate_paths_for_scope(
-                connection,
-                &source_scope,
-                &path_filters,
-                &language_filters,
-                exclude_generated,
-                limit,
-            )
-        })
-    }
-
-    fn code_file_candidate_paths_for_query_scope(
-        &self,
-        source_scope: String,
-        query: String,
-        path_filters: Vec<String>,
-        language_filters: Vec<String>,
-        exclude_generated: bool,
-        limit: usize,
-    ) -> StorageFuture<'_, Vec<String>> {
-        self.run_read_snapshot(move |connection| {
-            ensure_queryable_code_scope(connection, &source_scope)?;
-            snapshot::file_candidate_paths_for_query_scope(
-                connection,
-                &source_scope,
-                &query,
-                &path_filters,
-                &language_filters,
-                exclude_generated,
-                limit,
-            )
-        })
-    }
-
-    fn repository_documents_for_scope(
-        &self,
-        source_scope: String,
-        path_filters: Vec<String>,
-        max_files: usize,
-        max_bytes: usize,
-    ) -> StorageFuture<'_, Vec<IndexedRepositoryDocument>> {
-        self.run_read_snapshot(move |connection| {
-            ensure_queryable_code_scope(connection, &source_scope)?;
-            documents::read_indexed_markdown_in_snapshot(
-                connection,
-                &source_scope,
-                &path_filters,
-                max_files,
-                max_bytes,
-            )
-        })
-    }
-}
-
 impl CodeIndexPublicationStore for SqliteGraphStore {
     fn cleanup_source_replan_with_fence(
         &self,
@@ -597,6 +505,14 @@ impl CodeIndexPublicationStore for SqliteGraphStore {
         snapshot: CodeIndexSnapshot,
         fence: CodeIndexPublicationFence,
     ) -> StorageFuture<'_, CodeIndexSummary> {
+        self.apply_code_index_snapshot_page(snapshot.into(), fence)
+    }
+
+    fn apply_code_index_snapshot_page(
+        &self,
+        snapshot: CodeIndexPublicationInput,
+        fence: CodeIndexPublicationFence,
+    ) -> StorageFuture<'_, CodeIndexSummary> {
         let authority_path = self.publication_authority_path.clone();
         self.run(move |connection| {
             let guard = lifecycle::publication_fence::prepare_guard(
@@ -604,7 +520,7 @@ impl CodeIndexPublicationStore for SqliteGraphStore {
                 fence,
                 authority_path.as_deref(),
             )?;
-            snapshot::apply_snapshot_with_fence(connection, snapshot, Some(&guard))
+            snapshot::apply_snapshot_with_fence(connection, &snapshot, &guard)
         })
     }
 

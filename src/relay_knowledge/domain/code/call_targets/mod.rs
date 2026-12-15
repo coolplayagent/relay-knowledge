@@ -1,16 +1,61 @@
 //! Owns cross-language call-target candidate and callable-definition policy.
 
+mod native;
+pub(crate) use native::NativeTargets;
+mod java;
+pub(crate) use java::{java_name_path, java_source_path, java_static_target};
+
+/// Offsets always refer to the unfiltered group for the original symbol name.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum CgoTarget<T> {
+pub(crate) enum CallTargetMatch {
     Missing,
-    Unique(T),
+    Unique(usize),
     Ambiguous,
 }
 
-mod cgo;
-pub(crate) use cgo::select_cgo_target;
-mod java;
-pub(crate) use java::{java_name_path, java_source_path, java_static_target};
+impl CallTargetMatch {
+    /// Resolve a value call in a single pass with constant auxiliary space.
+    /// Bang macros are bound from syntax, never from this name index. Native
+    /// preprocessor macros remain callable from non-Rust sources.
+    pub(crate) fn select_value<'a>(
+        path: &str,
+        symbols: impl Iterator<Item = (&'a str, &'a str, &'a str, &'a str)>,
+    ) -> Self {
+        let rust = rust_source_path(path);
+        let mut local = Self::Missing;
+        let mut definitions = Self::Missing;
+        let mut callable = Self::Missing;
+        for (index, (language, kind, signature, target_path)) in symbols.enumerate() {
+            if !callable_target_symbol_kind(kind)
+                || (kind == "macro" && (rust || language == "rust"))
+            {
+                continue;
+            }
+            callable.include(index);
+            if target_path == path {
+                local.include(index);
+            }
+            if !callable_declaration_symbol(kind, signature) {
+                definitions.include(index);
+            }
+            if local == Self::Ambiguous && definitions == Self::Ambiguous {
+                return Self::Ambiguous;
+            }
+        }
+        match (local, definitions) {
+            (Self::Unique(_), _) => local,
+            (_, Self::Missing) => callable,
+            _ => definitions,
+        }
+    }
+
+    fn include(&mut self, index: usize) {
+        *self = match self {
+            Self::Missing => Self::Unique(index),
+            Self::Unique(_) | Self::Ambiguous => Self::Ambiguous,
+        };
+    }
+}
 
 pub(crate) fn call_target_name_candidates(name: &str, path: &str) -> Vec<String> {
     let trimmed = name.trim();
@@ -84,7 +129,7 @@ fn contains_top_level_body_block(signature: &str) -> bool {
     false
 }
 
-fn cross_language_call_leaf<'a>(name: &'a str, path: &str) -> Option<&'a str> {
+pub(crate) fn cross_language_call_leaf<'a>(name: &'a str, path: &str) -> Option<&'a str> {
     if let Some((prefix, leaf)) = name.rsplit_once('.')
         && simple_identifier(leaf)
     {
@@ -115,12 +160,17 @@ fn foreign_member_prefix(prefix: &str) -> bool {
             .is_some_and(|crate_name| !crate_name.is_empty())
 }
 
+pub(crate) fn rust_source_path(path: &str) -> bool {
+    path.rsplit_once('.')
+        .is_some_and(|(_, extension)| extension.eq_ignore_ascii_case("rs"))
+}
+
 pub(crate) fn go_source_path(path: &str) -> bool {
     path.rsplit_once('.')
         .is_some_and(|(_, extension)| extension.eq_ignore_ascii_case("go"))
 }
 
-fn simple_identifier(value: &str) -> bool {
+pub(crate) fn simple_identifier(value: &str) -> bool {
     let mut characters = value.chars();
     characters
         .next()

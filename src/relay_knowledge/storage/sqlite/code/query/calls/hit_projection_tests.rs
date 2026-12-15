@@ -54,7 +54,7 @@ fn callees_project_the_resolved_callee_identity() {
         is_generated: false,
     }];
 
-    let hits = call_rows_to_hits(&status, &request, rows, 0.0);
+    let hits = call_rows_to_hits(&status, &request, rows, CallProjection::Standard);
 
     assert_eq!(hits.len(), 1);
     assert_eq!(hits[0].symbol_snapshot_id.as_deref(), Some("callee"));
@@ -81,7 +81,7 @@ fn callers_rank_production_symbols_before_embedded_test_symbols() {
         ),
     ];
 
-    let mut hits = call_rows_to_hits(&status, &request, rows, 0.0);
+    let mut hits = call_rows_to_hits(&status, &request, rows, CallProjection::Standard);
     hits.sort_by(|left, right| right.score.total_cmp(&left.score));
 
     assert!(hits[0].excerpt.starts_with("check_key_valid calls"));
@@ -180,5 +180,46 @@ fn caller_row(caller_name: &str, canonical_id: &str, line: u32) -> CallRow {
         )),
         callee_excerpt: Some("fn check_claims_from_token() {}".to_owned()),
         is_generated: false,
+    }
+}
+
+#[test]
+fn supplemental_fts_preserves_direct_and_supported_indirect_callers() {
+    let status = status();
+    let request = request("route", CodeQueryKind::Callers);
+    let identity = super::super::identity_query::call_identity_query(&request).unwrap();
+    for (callee, confidence, backed) in [
+        ("route", 2_500, true),
+        ("callback", 7_000, true),
+        ("callback", 6_999, false),
+    ] {
+        let rows = || {
+            let mut row = caller_row("poll", "Engine.poll", 9);
+            row.callee_name = callee.to_owned();
+            row.target_hint = Some("Engine.route".to_owned());
+            row.callee_symbol_snapshot_id = None;
+            row.callee_canonical_symbol_id = None;
+            row.callee_signature = None;
+            row.resolution_state = "inferred".to_owned();
+            row.confidence_basis_points = confidence;
+            row.caller_excerpt = Some(format!("fn poll() {{ {callee}(); }}"));
+            vec![row]
+        };
+        let ordinary = call_rows_to_hits(&status, &request, rows(), CallProjection::Standard);
+        let extra = call_rows_to_hits(
+            &status,
+            &request,
+            rows(),
+            CallProjection::Supplement(&identity),
+        );
+        assert_eq!(ordinary.len(), 1);
+        assert_eq!(extra.len(), 1);
+        if backed {
+            assert_eq!(ordinary, extra);
+        } else {
+            assert!(extra[0].score > 0.0 && extra[0].score < ordinary[0].score);
+            assert_eq!(extra[0].edge_target_hint, ordinary[0].edge_target_hint);
+            assert_eq!(extra[0].edge_confidence_basis_points, Some(confidence));
+        }
     }
 }

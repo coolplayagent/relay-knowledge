@@ -16,19 +16,39 @@ impl KnowledgeMapService {
     pub(super) fn initialization_response(
         &self,
         context: &RequestContext,
-        map_version: u64,
+        map: &crate::domain::KnowledgeMap,
         summary: String,
     ) -> KnowledgeMapMutationResponse {
-        let mut response = self.mutation_response(context, map_version, summary);
-        if self.map_type == RepositoryMapType::Knowledge {
-            response.business_bootstrap = Some(crate::api::BusinessKnowledgeBootstrap::default());
+        let mut response = self.mutation_response(context, map.map_version, summary);
+        if self.map_type == RepositoryMapType::Knowledge
+            && let Some(source) = map
+                .sources
+                .iter()
+                .find(|source| source.id == crate::domain::BUSINESS_KNOWLEDGE_SOURCE_ID)
+        {
+            response.business_bootstrap = Some(crate::api::BusinessKnowledgeBootstrap {
+                default_glossary_path: source.uri.clone(),
+                ..Default::default()
+            });
         }
         response
     }
 
-    pub(super) async fn ensure_default_business_glossary(
+    pub(super) async fn ensure_business_glossary(
         &self,
+        snapshot: &super::MutableKnowledgeMap,
     ) -> Result<bool, KnowledgeMapServiceError> {
+        let uri = crate::domain::KnowledgeMap::validate_glossary_layout(
+            &snapshot.map.sources,
+            &snapshot.directories,
+        )?;
+        if let Some(uri) = uri
+            && uri != crate::project::BUSINESS_GLOSSARY_RELATIVE_PATH
+        {
+            let path = super::safe_repository_source_path(&self.repository_root, uri).await?;
+            BusinessGlossary::parse(&fs::read(path).await?)?;
+            return Ok(false);
+        }
         let contract = self.repository_root.join(self.contract_dir_name());
         let owned_contract = ensure_owned_directory(&self.repository_root, &contract).await?;
         let path = self.business_glossary_path();

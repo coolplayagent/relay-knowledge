@@ -6,7 +6,7 @@ use super::*;
 
 pub(in crate::storage::sqlite::code::snapshot) fn batched_delta_completion(
     connection: &mut rusqlite::Connection,
-    snapshot: &CodeIndexSnapshot,
+    snapshot: &CodeIndexPublicationInput,
     guard: &PublicationFenceGuard,
 ) -> Result<Option<CloneCompletion>, StorageError> {
     guard.validate_repository(&snapshot.repository_id)?;
@@ -14,11 +14,7 @@ pub(in crate::storage::sqlite::code::snapshot) fn batched_delta_completion(
         return Ok(None);
     }
     let budget = guard.resource_budget(connection)?;
-    let identity = CloneIdentity::from_snapshot(
-        snapshot,
-        admission::snapshot_delta_digest(snapshot)?,
-        budget,
-    )?;
+    let identity = CloneIdentity::from_snapshot(snapshot, budget)?;
     let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
     guard.validate_target_scope(&transaction, &snapshot.source_scope)?;
     guard.validate(&transaction)?;
@@ -106,17 +102,13 @@ pub(in crate::storage::sqlite::code::snapshot) fn start_batched_delta(
 
 pub(in crate::storage::sqlite::code::snapshot) fn finish_batched_delta(
     connection: &mut rusqlite::Connection,
-    snapshot: &CodeIndexSnapshot,
+    snapshot: &CodeIndexPublicationInput,
     completion: &CloneCompletion,
     delta_batch_count: usize,
     guard: &PublicationFenceGuard,
 ) -> Result<(), StorageError> {
     let budget = guard.resource_budget(connection)?;
-    let identity = CloneIdentity::from_snapshot(
-        snapshot,
-        admission::snapshot_delta_digest(snapshot)?,
-        budget,
-    )?;
+    let identity = CloneIdentity::from_snapshot(snapshot, budget)?;
     let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
     guard.validate_target_scope(&transaction, &snapshot.source_scope)?;
     guard.validate(&transaction)?;

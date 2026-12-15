@@ -48,19 +48,7 @@ impl CodeIndexPlan {
                     Err(error) => return Err(error),
                 }
             }
-            let mut build = SnapshotBuild::new_with_scope_filters(
-                &self.registration,
-                self.commit.clone(),
-                self.tree_hash.clone(),
-                SnapshotScopeFilters {
-                    path_filters: self.path_filters.clone(),
-                    language_filters: self.language_filters.clone(),
-                },
-                true,
-                self.paths.len(),
-                0,
-            );
-            build.bind_verified_source_scope(&self.source_scope)?;
+            let mut build = self.empty_build()?;
             build.diagnostics.push(
                 self.skipped_paths[&entry.path]
                     .diagnostic(&build.repository_id, &build.source_scope),

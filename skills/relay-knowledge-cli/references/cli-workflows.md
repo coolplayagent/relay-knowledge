@@ -13,6 +13,22 @@
 
 ## Installation and Upgrade Checks
 
+Check only the matching asset for the active shell and platform. Examples
+assume the skill's root directory. Use the documented fallback below if the
+asset is unavailable.
+
+```bash
+./assets/linux-x86_64/relay-knowledge version --format json
+```
+
+```powershell
+& ".\assets\windows-x86_64\relay-knowledge.exe" version --format json
+```
+
+```cmd
+".\assets\windows-x86_64\relay-knowledge.exe" version --format json
+```
+
 Use the skill's bundled binary first for the current operating system, CPU, and
 active command runner. GitHub Release skill archives include
 `assets/linux-x86_64/relay-knowledge` and
@@ -133,6 +149,11 @@ the runtime cache directory.
 
 ## Code Repository Index Query Flow
 
+For an existing index, follow [snapshot and evidence checks](evidence-workflows.md)
+before deciding to update it. Status reads compare the latest publication with
+a caller-supplied Git SHA. Pin and verify a historical query through its own
+response. Never classify an empty result from a partial index as proof of absence.
+
 Inspect existing completed repository scopes before adding a registration:
 
 ```bash
@@ -165,6 +186,44 @@ relay-knowledge repo scope preview core --ref HEAD --format json
 relay-knowledge repo index core --ref HEAD --format json
 relay-knowledge repo status core --format json
 ```
+
+When a build seems slow, pin the commit and separate registration time from
+the time until the task publishes. Compare the same path filters, binary,
+resource budget and base history. For a new commit, `--reuse-historical` can
+reduce Git reads and parsing. It still validates the base, stages reusable
+facts and finalizes the target graph. A small diff can take longer than a
+clean build in a separate empty home. Check `task.mode`, `summary.progress`
+and `checkpoint` before reporting which path ran.
+
+For an attempt that returned a measured summary, rank the stages in
+`summary.progress.phase_timings_ms` by elapsed milliseconds. Keep `workflow`
+separate as the total from task claim through maintenance. `parse_and_write`
+counts the overlapping full-index workers once. Incremental parsing is part of
+`snapshot`, while `incremental_apply` includes the baseline copy. Compare
+`reference_groups`, `calls_and_search`, `other_finalization`,
+`business_projection`, `software_projection` and `maintenance` separately.
+Setup and lease work can leave a remainder. Treat missing timings on reuse,
+older clients or servers, queued work or recovered receipts as unavailable.
+Keep the elapsed CLI time and readiness check alongside the phase data.
+
+For a saved `repo index` JSON response, list up to three slowest nonzero
+stages in milliseconds. Missing timings produce no rows.
+
+```bash
+jq -r '.summary.progress.phase_timings_ms // empty |
+  del(.workflow) | to_entries | map(select(.value > 0)) |
+  sort_by(-.value) | .[:3][] | [.key, .value] | @tsv' index-result.json
+```
+
+- `staging:incremental_clone` covers source pages and search owners.
+- `indexing` includes parsing and persistence. A complete file count can
+  precede reference resolution and publication.
+- During finalization, a checkpoint records completed work. Time spent
+  seeing `finalizing:rebuild_reference_search` can include subsequent call
+  rebuilding. Check later transitions before assigning the delay to a step.
+- For a completed task, verify the intended commit and `readiness.reasons`.
+  A matching fresh scope may return immediately with zero parsed files and
+  zero index writes. Report this separately from rebuilding a new scope.
 
 Large-repository indexing uses elastic budgets by default. The 180-second value
 is a historical baseline only; the effective budget scales from authorized Git
@@ -238,7 +297,9 @@ query string, symbol surface, or code edge:
 
 - `hybrid`: natural-language discovery, broad concepts, or ambiguous code
   questions.
-- `symbol`: symbol, class, function, method, type, or constant name lookup.
+- Use `symbol` for a named declaration or heading. Quote the whole name when it
+  contains spaces. A complete name match can answer directly. A miss still
+  uses the lexical index. Use `hybrid` for broader exploratory searches.
 - `definition`: definitions, declarations, implementations, and API locations.
 - `references`: references, usages, and "where is this used" questions.
 - `callers`: incoming call edges and "who calls this" questions.
@@ -346,6 +407,12 @@ relay-knowledge repo business core \
 ```
 
 ### `repo context` and OKF `repo graph`
+
+The service reuses the primary query's resolved scope and expands each
+distinct seed from the top three entries once. Check `budget.context_bytes`
+against `budget.max_context_bytes` and keep graph paths paired with their
+impact hints. See [bounded reads](evidence-workflows.md#build-and-verify-a-small-evidence-set)
+for a small first query and for interpreting unresolved or inferred links.
 
 Use `repo context` to build one bounded coding-agent context pack from a fresh,
 committed snapshot. Pin `--ref` to an immutable commit after an update; the
@@ -537,10 +604,10 @@ service is draining it, run a bounded single-shot attempt. Then inspect status:
 
 ```bash
 relay-knowledge repo index-worker --task-id "$task_id" --format json
-status_json="$(relay-knowledge repo status core --format json)"
+status_json="$(relay-knowledge repo status core --expect-commit "$pinned_head" --format json)" || exit 1
 printf '%s\n' "$status_json"
 printf '%s' "$status_json" | jq -e --arg head "$pinned_head" \
-  '.status.last_indexed_commit == $head and (.status.stale == false)'
+  '.status.last_indexed_commit == $head and .readiness.ready == true'
 ```
 
 Repeat the bounded status/worker sequence only while the task is queued or
@@ -595,8 +662,8 @@ service is draining the task, run one bounded attempt. Re-check exact freshness:
 
 ```powershell
 relay-knowledge repo index-worker --task-id $taskId --format json
-$status = relay-knowledge repo status core --format json | ConvertFrom-Json
-if ($status.status.last_indexed_commit -ne $pinnedHead -or $status.status.stale) { throw "queued commit is not fresh" }
+$status = relay-knowledge repo status core --expect-commit $pinnedHead --format json | ConvertFrom-Json
+if ($LASTEXITCODE -ne 0 -or $status.readiness.ready -ne $true) { $status.readiness; throw "Check publication, scope and content" }
 ```
 
 Use the immutable values for downstream reads:

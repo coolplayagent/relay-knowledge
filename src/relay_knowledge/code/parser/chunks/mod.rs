@@ -63,14 +63,16 @@ pub(super) fn chunks_for_symbols(
     } else if keeps_file_chunk_with_symbol_chunks(content, symbols) {
         add_file_chunk_to_vec(build, path, file_id, language_id, content, &mut chunks)?;
     } else {
-        chunks.extend(uncovered_source_surface_chunks(
+        let windows = uncovered_source_surface_chunks(
             build,
             path,
             file_id,
             language_id,
             content,
             symbols,
-        ));
+            &chunks,
+        );
+        chunks.extend(windows);
     }
 
     Ok(chunks)
@@ -83,6 +85,7 @@ fn uncovered_source_surface_chunks(
     language_id: &str,
     content: &str,
     symbols: &[RepositoryCodeSymbolRecord],
+    symbol_chunks: &[RepositoryCodeChunkRecord],
 ) -> Vec<RepositoryCodeChunkRecord> {
     let mut covered_ranges = symbols
         .iter()
@@ -92,7 +95,6 @@ fn uncovered_source_surface_chunks(
             (start < end && end <= content.len()).then_some((start, end))
         })
         .collect::<Vec<_>>();
-    covered_ranges.sort_unstable_by_key(|range| range.0);
     let line_starts = source_line_starts(content);
     let context = UncoveredChunkContext {
         build,
@@ -103,17 +105,41 @@ fn uncovered_source_surface_chunks(
         line_starts: &line_starts,
     };
     let mut chunks = Vec::new();
+    // Preserve existing top-level evidence first. Only spend the remaining
+    // per-file allowance on source outside the retained symbol prefixes.
+    fill_source_gaps(&context, &mut covered_ranges, &mut chunks);
+    if chunks.len() < MAX_UNCOVERED_SOURCE_CHUNKS_PER_FILE
+        && symbols
+            .iter()
+            .zip(symbol_chunks)
+            .any(|(symbol, chunk)| chunk.byte_range.end < symbol.byte_range.end)
+    {
+        covered_ranges.clear();
+        covered_ranges.extend(symbol_chunks.iter().chain(&chunks).filter_map(|chunk| {
+            let start = chunk.byte_range.start as usize;
+            let end = chunk.byte_range.end as usize;
+            (start < end && content.get(start..end).is_some()).then_some((start, end))
+        }));
+        fill_source_gaps(&context, &mut covered_ranges, &mut chunks);
+    }
+    chunks
+}
+
+fn fill_source_gaps(
+    context: &UncoveredChunkContext<'_>,
+    ranges: &mut [(usize, usize)],
+    chunks: &mut Vec<RepositoryCodeChunkRecord>,
+) {
+    ranges.sort_unstable_by_key(|range| range.0);
     let mut covered_end = 0usize;
-    for (start, end) in covered_ranges {
-        push_uncovered_range_chunks(&context, covered_end, start, &mut chunks);
+    for &(start, end) in ranges.iter() {
+        push_uncovered_range_chunks(context, covered_end, start, chunks);
         covered_end = covered_end.max(end);
         if chunks.len() >= MAX_UNCOVERED_SOURCE_CHUNKS_PER_FILE {
-            return chunks;
+            return;
         }
     }
-    push_uncovered_range_chunks(&context, covered_end, content.len(), &mut chunks);
-
-    chunks
+    push_uncovered_range_chunks(context, covered_end, context.content.len(), chunks);
 }
 
 struct UncoveredChunkContext<'a> {
@@ -232,7 +258,30 @@ fn chunk_for_symbol(
 ) -> RepositoryCodeChunkRecord {
     let start = symbol.byte_range.start as usize;
     let end = symbol.byte_range.end as usize;
-    let excerpt = content.get(start..end).unwrap_or(&symbol.signature).trim();
+    let source = content.get(start..end);
+    let excerpt = source.unwrap_or(&symbol.signature).trim();
+    let mut retained = trim_to_budget(excerpt, MAX_SOURCE_SURFACE_CHUNK_BYTES);
+    let mut byte_range = symbol.byte_range.clone();
+    let mut line_range = symbol.line_range.clone();
+    if let Some(raw) = source
+        && retained.len() < excerpt.len()
+    {
+        // Keep the full symbol span on the symbol fact. A clipped chunk must
+        // not claim to contain calls outside the source it actually retains.
+        if let Some(boundary) = retained.rfind('\n')
+            && boundary >= MAX_SOURCE_SURFACE_CHUNK_BYTES / 2
+        {
+            retained.truncate(retained[..boundary].trim_end().len());
+        }
+        let leading = raw.len() - raw.trim_start().len();
+        byte_range.start = (start + leading) as u32;
+        byte_range.end = (start + leading + retained.len()) as u32;
+        let skipped_lines = raw[..leading].bytes().filter(|&byte| byte == b'\n').count();
+        line_range.start = line_range.start.saturating_add(skipped_lines as u32);
+        line_range.end = line_range
+            .start
+            .saturating_add(retained.bytes().filter(|&byte| byte == b'\n').count() as u32);
+    }
     RepositoryCodeChunkRecord {
         repository_id: build.repository_id.clone(),
         source_scope: build.source_scope.clone(),
@@ -249,9 +298,9 @@ fn chunk_for_symbol(
         file_id: file_id.to_owned(),
         path: path.to_owned(),
         language_id: language_id.to_owned(),
-        content: trim_to_budget(excerpt, MAX_SOURCE_SURFACE_CHUNK_BYTES),
-        byte_range: symbol.byte_range.clone(),
-        line_range: symbol.line_range.clone(),
+        content: retained,
+        byte_range,
+        line_range,
         symbol_snapshot_id: Some(symbol.symbol_snapshot_id.clone()),
     }
 }

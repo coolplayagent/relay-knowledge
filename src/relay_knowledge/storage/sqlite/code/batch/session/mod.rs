@@ -5,11 +5,7 @@ use rusqlite::{Connection, OptionalExtension, Transaction, params};
 use super::super::{cleanup::delete_scope_index, lifecycle::commit_scope};
 use super::{checkpoint, finalize};
 use crate::{
-    domain::{
-        CodeIndexCheckpoint, CodeIndexSession, code_query_index_repair, code_query_index_subphase,
-        code_reference_resolution, code_reference_resolution_query_index_repair,
-        code_reference_search_query_index_repair, code_reference_search_rebuild,
-    },
+    domain::{CodeIndexCheckpoint, CodeIndexResumeStage, CodeIndexSession},
     storage::StorageError,
 };
 
@@ -244,7 +240,7 @@ fn begin_session_once(
         fence.validate(&transaction)?;
         if matches!(
             resume,
-            CheckpointResume::Restart | CheckpointResume::Batches
+            CodeIndexResumeStage::Restart | CodeIndexResumeStage::Batches
         ) {
             super::super::publication::reject_fenced_active_scope_rebuild(
                 &transaction,
@@ -259,7 +255,7 @@ fn begin_session_once(
             &session.source_scope,
         )?;
     }
-    if resume == CheckpointResume::Restart {
+    if resume == CodeIndexResumeStage::Restart {
         delete_scope_index(&transaction, &session.source_scope)?;
         transaction.execute(
             "DELETE FROM code_repository_index_batch_staging WHERE source_scope = ?1",
@@ -271,7 +267,7 @@ fn begin_session_once(
         )?;
         super::super::schema::prepare_restart_query_indexes(&transaction)?;
     }
-    if resume == CheckpointResume::Restart {
+    if resume == CodeIndexResumeStage::Restart {
         commit_scope::preserve_existing_scope_commit(
             &transaction,
             &session.repository_id,
@@ -280,7 +276,7 @@ fn begin_session_once(
     }
     if matches!(
         resume,
-        CheckpointResume::Restart | CheckpointResume::Batches
+        CodeIndexResumeStage::Restart | CodeIndexResumeStage::Batches
     ) {
         transaction.execute(
             "
@@ -291,7 +287,7 @@ fn begin_session_once(
             params![session.repository_id],
         )?;
     }
-    if resume == CheckpointResume::Restart {
+    if resume == CodeIndexResumeStage::Restart {
         checkpoint::insert(&transaction, session, "indexing", None)?;
     }
     if let Some(fence) = fence {
@@ -322,14 +318,6 @@ fn validate_checkpoint_expectation(
     )))
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum CheckpointResume {
-    Restart,
-    Batches,
-    Finalization,
-    Publication,
-}
-
 struct CheckpointResumeRecord {
     processed_path_count: usize,
     state: String,
@@ -348,9 +336,9 @@ struct CheckpointResumeRecord {
 fn checkpoint_resume(
     connection: &Connection,
     session: &CodeIndexSession,
-) -> Result<CheckpointResume, StorageError> {
+) -> Result<CodeIndexResumeStage, StorageError> {
     let Some(persisted) = load_checkpoint_resume_record(connection, session)? else {
-        return Ok(CheckpointResume::Restart);
+        return Ok(CodeIndexResumeStage::Restart);
     };
     let completed_commit_alias_restart = persisted.state == "completed"
         && persisted.content_identity_matches
@@ -358,35 +346,11 @@ fn checkpoint_resume(
     if !persisted.identity_matches && !completed_commit_alias_restart {
         return Err(checkpoint_identity_error(session));
     }
-    validate_checkpoint_resume_record(&persisted, session)?;
+    let stage = validate_checkpoint_resume_record(&persisted, session)?;
     if completed_commit_alias_restart {
-        return Ok(CheckpointResume::Restart);
+        return Ok(CodeIndexResumeStage::Restart);
     }
-    if matches!(
-        persisted.state.as_str(),
-        finalize::phases::PARTITIONED_PUBLISH | "completed"
-    ) || crate::domain::code_software_projection_phase(&persisted.state).is_some()
-    {
-        return Ok(CheckpointResume::Publication);
-    }
-    if persisted.state == "indexing" {
-        return Ok(CheckpointResume::Batches);
-    }
-    if finalize::phases::position(&persisted.state).is_some()
-        || code_query_index_repair(&persisted.state).is_some()
-        || code_query_index_subphase(&persisted.state).is_some()
-        || code_reference_resolution_query_index_repair(&persisted.state).is_some()
-        || code_reference_resolution(&persisted.state).is_some()
-        || code_reference_search_query_index_repair(&persisted.state).is_some()
-        || code_reference_search_rebuild(&persisted.state).is_some()
-    {
-        return Ok(CheckpointResume::Finalization);
-    }
-
-    Err(checkpoint_invariant_error(
-        session,
-        "checkpoint state is not resumable",
-    ))
+    Ok(stage)
 }
 
 fn load_checkpoint_resume_record(
@@ -485,22 +449,9 @@ fn load_checkpoint_resume_record(
 fn validate_checkpoint_resume_record(
     checkpoint: &CheckpointResumeRecord,
     session: &CodeIndexSession,
-) -> Result<(), StorageError> {
-    let state_is_known = checkpoint.state == "indexing"
-        || checkpoint.state == "completed"
-        || finalize::phases::position(&checkpoint.state).is_some()
-        || code_query_index_repair(&checkpoint.state).is_some()
-        || code_query_index_subphase(&checkpoint.state).is_some()
-        || code_reference_resolution_query_index_repair(&checkpoint.state).is_some()
-        || code_reference_resolution(&checkpoint.state).is_some()
-        || code_reference_search_query_index_repair(&checkpoint.state).is_some()
-        || code_reference_search_rebuild(&checkpoint.state).is_some();
-    if !state_is_known {
-        return Err(checkpoint_invariant_error(
-            session,
-            "checkpoint state is not recognized",
-        ));
-    }
+) -> Result<CodeIndexResumeStage, StorageError> {
+    let stage = CodeIndexResumeStage::decode(&checkpoint.state)
+        .ok_or_else(|| checkpoint_invariant_error(session, "checkpoint state is not recognized"))?;
     if checkpoint.resource_budget != session.resource_budget {
         return Err(checkpoint_invariant_error(
             session,
@@ -522,7 +473,7 @@ fn validate_checkpoint_resume_record(
             "committed file count exceeds total path count",
         ));
     }
-    if checkpoint.state != "indexing" && committed != checkpoint.total_path_count {
+    if stage != CodeIndexResumeStage::Batches && committed != checkpoint.total_path_count {
         return Err(checkpoint_invariant_error(
             session,
             "finalizing or completed checkpoint has an incomplete file prefix",
@@ -548,7 +499,7 @@ fn validate_checkpoint_resume_record(
         ));
     }
 
-    Ok(())
+    Ok(stage)
 }
 
 fn checkpoint_identity_error(session: &CodeIndexSession) -> StorageError {

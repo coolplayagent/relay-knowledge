@@ -185,6 +185,8 @@ pub(in crate::interfaces::cli::spec) fn repo_graph() -> CliCommandSpec {
         &[
             "The graph is derived only from indexed Markdown at the resolved commit; it never reads the live worktree.",
             "The selected snapshot must be fresh, and the focus must stay inside an explicit path root.",
+            "projection_source and documents_examined describe the indexed input. Narrow --path when a complete bundle exceeds its read budget.",
+            "Every additional node retains a connecting edge. hop_distance is measured from the focus, and truncated warns of incomplete evidence.",
         ],
     )
 }
@@ -293,6 +295,9 @@ pub(in crate::interfaces::cli::spec) fn repo_context() -> CliCommandSpec {
         &[
             "The command orchestrates existing code graph queries and does not trigger repository indexing or refresh.",
             "JSON includes entry_points, related_symbols, graph_paths, impact_hints, code_excerpts, freshness, budget, and truncation diagnostics.",
+            "When a resolved reference repeats a caller's exact byte span, its lines can appear in impact_hints[].call_site_line_range to keep both call directions in budget.",
+            "Expansion pins the primary snapshot and filters, uses up to three distinct names, and flags ambiguous symbols for owner and path verification.",
+            "max_context_bytes covers the compact JSON evidence pack. Check freshness and truncation before drawing conclusions about missing relationships.",
         ],
     )
 }

@@ -401,3 +401,81 @@ fn registration() -> CodeRepositoryRegistration {
     )
     .expect("registration should validate")
 }
+
+#[test]
+fn oversized_symbol_chunks_cover_only_their_retained_utf8_prefix() {
+    let build = SnapshotBuild::new(
+        &registration(),
+        "commit".to_owned(),
+        "tree".to_owned(),
+        true,
+        1,
+        0,
+    );
+    for filler in ["长".repeat(3020), "  // 多字节内容\r\n".repeat(600)] {
+        let source = format!("fn large() {{ /*{filler}*/ finish(123); }}");
+        let owner = symbol("large", "function", 0, source.len(), 1);
+        let chunks =
+            chunks_for_symbols(&build, "src/large.rs", "source", "rust", &source, &[owner])
+                .unwrap();
+        let call = source.find("finish(").unwrap();
+        let head = &chunks[0];
+        assert!(head.symbol_snapshot_id.is_some());
+        assert!(head.byte_range.end as usize <= MAX_SOURCE_SURFACE_CHUNK_BYTES);
+        assert!(head.byte_range.end as usize <= call);
+        for chunk in &chunks {
+            assert_eq!(
+                &source[chunk.byte_range.start as usize..chunk.byte_range.end as usize],
+                chunk.content
+            );
+            assert_eq!(
+                chunk.line_range.start as usize,
+                1 + source[..chunk.byte_range.start as usize]
+                    .matches('\n')
+                    .count()
+            );
+            assert_eq!(
+                chunk.line_range.end as usize,
+                1 + source[..chunk.byte_range.end as usize]
+                    .matches('\n')
+                    .count()
+            );
+        }
+        assert!(chunks.iter().any(|chunk| {
+            chunk.symbol_snapshot_id.is_none()
+                && chunk.content.contains("finish(123)")
+                && chunk.byte_range.start as usize <= call
+                && call < chunk.byte_range.end as usize
+        }));
+    }
+}
+
+#[test]
+fn code_index_persistence_performance_suite_symbol_tails_share_the_top_level_gap_budget() {
+    let build = SnapshotBuild::new(
+        &registration(),
+        "commit".to_owned(),
+        "tree".to_owned(),
+        true,
+        1,
+        0,
+    );
+    let mut source = String::from("fn large() {\n");
+    source.push_str(&"    repeat_operation();\n".repeat(28_000));
+    source.push_str("}\n");
+    let owner = symbol("large", "function", 0, source.len(), 1);
+    source.push_str("register_global_target();\n");
+    let chunks =
+        chunks_for_symbols(&build, "src/large.rs", "source", "rust", &source, &[owner]).unwrap();
+    assert_eq!(chunks.len(), MAX_UNCOVERED_SOURCE_CHUNKS_PER_FILE + 1);
+    assert!(
+        chunks
+            .iter()
+            .any(|chunk| chunk.content == "register_global_target();")
+    );
+    assert!(chunks[1..].iter().all(|chunk| {
+        chunk.symbol_snapshot_id.is_none()
+            && chunk.content.len() <= MAX_SOURCE_SURFACE_CHUNK_BYTES
+            && chunk.content.lines().count() <= MAX_SOURCE_SURFACE_CHUNK_LINES
+    }));
+}

@@ -14,7 +14,7 @@ pub(super) enum CodeScopeCursor {
 pub(super) const CODE_SCOPE_TABLES: &[CodeScopeTable] = &[
     CodeScopeTable {
         table: "code_repository_files",
-        columns: "repository_id, source_scope, file_id, path, language_id, blob_hash, byte_len, line_count, parse_status, is_generated, degraded_reason",
+        columns: "repository_id, source_scope, file_id, path, language_id, blob_hash, byte_len, line_count, parse_status, is_generated, degraded_reason, okf_projection_v1",
         cursor: CodeScopeCursor::Key("path"),
     },
     CodeScopeTable {

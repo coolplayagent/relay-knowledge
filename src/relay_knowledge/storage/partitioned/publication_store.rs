@@ -6,7 +6,7 @@ use crate::{
         CodeIndexBatch, CodeIndexCheckpoint, CodeIndexPublicationFence, CodeIndexSession,
         CodeIndexSnapshot, CodeIndexSummary,
     },
-    storage::{CodeIndexPublicationStore, StorageFuture},
+    storage::{CodeIndexPublicationInput, CodeIndexPublicationStore, StorageFuture},
 };
 
 impl CodeIndexPublicationStore for PartitionedSqliteKnowledgeStore {
@@ -45,7 +45,15 @@ impl CodeIndexPublicationStore for PartitionedSqliteKnowledgeStore {
         snapshot: CodeIndexSnapshot,
         fence: CodeIndexPublicationFence,
     ) -> StorageFuture<'_, CodeIndexSummary> {
-        indexing::lifecycle::apply_snapshot_with_fence(self, snapshot, fence)
+        self.apply_code_index_snapshot_page(snapshot.into(), fence)
+    }
+
+    fn apply_code_index_snapshot_page(
+        &self,
+        input: CodeIndexPublicationInput,
+        fence: CodeIndexPublicationFence,
+    ) -> StorageFuture<'_, CodeIndexSummary> {
+        indexing::lifecycle::apply_snapshot_inner(self, input, Some(fence))
     }
 
     fn clear_code_workspace_state(

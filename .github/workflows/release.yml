@@ -111,6 +111,7 @@ jobs:
           test -f skills/relay-knowledge-cli/SKILL.md
           test -f skills/relay-knowledge-cli/agents/openai.yaml
           test -f skills/relay-knowledge-cli/references/cli-workflows.md
+          test -s skills/relay-knowledge-cli/references/evidence-workflows.md
           test -f skills/relay-knowledge-cli/references/knowledge-map-workflows.md
           test -f skills/relay-knowledge-cli/references/knowledge-map.schema.json
           test -f skills/relay-knowledge-cli/references/codespec-map.schema.json
@@ -396,6 +397,8 @@ jobs:
             "dist/$package/SKILL.md" "${{ needs.verify.outputs.version }}"
           tar -C dist -czf "dist/$package.tar.gz" "$package"
           tar -tzf "dist/$package.tar.gz" | grep -Fx "$package/README.md" >/dev/null
+          tar -tzf "dist/$package.tar.gz" \
+            | grep -Fx "$package/references/evidence-workflows.md" >/dev/null
           tar -tzf "dist/$package.tar.gz" \
             | grep -Fx "$package/references/knowledge-map.schema.json" >/dev/null
           tar -tzf "dist/$package.tar.gz" \

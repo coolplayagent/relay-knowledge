@@ -1,4 +1,4 @@
 interface:
   display_name: "Relay Knowledge CLI"
-  short_description: "Code-map-backed repository knowledge loop"
-  default_prompt: "Use $relay-knowledge-cli to initialize or validate the knowledge map and code map together, treat the code map as primary truth, wait for the exact resolved ref, and read the same-scope software model plus architecture view before writing a spec or code. After a commit, pin the immutable base/head, run the durable update/status/impact/context loop without replaying update, refresh software/OKF views when relevant, validate the map, and report freshness, evidence, and retention diagnostics."
+  short_description: "Verify Git snapshots and trace code and knowledge graphs"
+  default_prompt: "Use $relay-knowledge-cli to check the knowledge map and code map together, verify the target commit and files, then use the code map as primary truth for the software model plus architecture view. After a commit, run the update/status/impact/context workflow, check affected links, validate the map, and cite scoped evidence."

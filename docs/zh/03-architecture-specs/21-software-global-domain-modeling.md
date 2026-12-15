@@ -105,6 +105,8 @@ source or manifest changed
 
 ## 7. 首版实现切片
 
+软件图谱在构造实体和语句后释放路径与去重索引，再验证形状。验证期间借用输入的键、名称和作用域，直接记录首个作用域。只有同一标识出现在其他作用域时才为它分配额外的集合节点。跨作用域证据和无效端点仍会产生诊断。对于有效的 `supersedes` 语句，同一主体指向不同对象时保留全部冲突，重复指向同一个对象不会产生冲突。
+
 首版基础能力以 repository snapshot/source scope 为边界，把现有代码索引事实投影为软件全域读模型：
 
 - `software_components` 从 `code_repository_dependencies` 生成，区分 manifest `declared` 和 lockfile `locked`，保留 ecosystem、package name、requirement、resolved version、dependency group、证据路径和行号。Declared row 继续按证据位置独立保留，因为 manifest 目录承担 dependency-usage owner 语义；重复 locked row 只在该派生模型内按 repository/source-scope 级语义键 `(ecosystem, package_name, requirement, resolved_version, dependency_group, source_kind, language_id)` 合并，并确定性选择排序最前的 `(evidence_path, line_start, line_end)` 作为代表。合并后的投影仍严格限制为 65,536 个 component，第 65,537 个不同语义 component 必须使投影失败；权威 `code_repository_dependencies` row 与 `repo query --kind sbom` 证据不得删除或合并。

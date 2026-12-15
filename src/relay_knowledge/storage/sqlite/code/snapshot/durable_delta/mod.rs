@@ -4,7 +4,7 @@ use rusqlite::OptionalExtension;
 
 use crate::{
     domain::{CodeIndexResourceBudget, CodeIndexSnapshot},
-    storage::StorageError,
+    storage::{CodeIndexPublicationInput, StorageError},
 };
 
 use super::durable_clone;
@@ -24,7 +24,7 @@ pub(super) enum DeltaAdvance {
 
 pub(super) fn resume(
     connection: &mut rusqlite::Connection,
-    snapshot: &CodeIndexSnapshot,
+    snapshot: &CodeIndexPublicationInput,
     guard: &PublicationFenceGuard,
 ) -> Result<Option<DeltaAdvance>, StorageError> {
     let Some(completion) = durable_clone::batched_delta_completion(connection, snapshot, guard)?
@@ -38,7 +38,7 @@ pub(super) fn resume(
 
 pub(super) fn start(
     connection: &mut rusqlite::Connection,
-    snapshot: &CodeIndexSnapshot,
+    snapshot: &CodeIndexPublicationInput,
     session: &durable_clone::CloneSession,
     guard: &PublicationFenceGuard,
 ) -> Result<DeltaAdvance, StorageError> {
@@ -51,7 +51,7 @@ pub(super) fn start(
 
 fn advance(
     connection: &mut rusqlite::Connection,
-    snapshot: &CodeIndexSnapshot,
+    snapshot: &CodeIndexPublicationInput,
     completion: &durable_clone::CloneCompletion,
     guard: &PublicationFenceGuard,
     budget: CodeIndexResourceBudget,

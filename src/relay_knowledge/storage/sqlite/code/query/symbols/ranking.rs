@@ -118,9 +118,9 @@ pub(super) fn symbol_rows_to_hits(
                         excerpt,
                         is_generated: row.is_generated,
                         degraded_reason: None,
-                        edge_kind: None,
-                        edge_resolution_state: None,
-                        edge_target_hint: None,
+                        edge_kind: row.owner.as_ref().map(|_| "type_owner".to_owned()),
+                        edge_resolution_state: row.owner.as_ref().map(|owner| owner.state.clone()),
+                        edge_target_hint: row.owner.map(|owner| owner.hint),
                         edge_confidence_basis_points: None,
                         edge_confidence_tier: None,
                     },
@@ -232,6 +232,13 @@ fn scoped_member_identity_bonus(
     let Some(identity) = identity.filter(|identity| identity.is_scoped()) else {
         return 0.0;
     };
+    if row
+        .owner
+        .as_ref()
+        .is_some_and(|owner| owner.state != "resolved")
+    {
+        return 0.0;
+    }
     if identity.matches_symbol(
         &row.name,
         &row.qualified_name,

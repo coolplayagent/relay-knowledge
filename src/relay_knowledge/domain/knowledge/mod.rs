@@ -12,7 +12,10 @@ pub use file_index::{
     FileIndexRootStatus, FileIndexRootUpdate, FileIndexScanSummary, FileKnowledgeFactCandidate,
     FileSearchHit, FileSearchRequest,
 };
-pub(crate) use map::{BUSINESS_GLOSSARY_RELATIVE_PATH, LEGACY_BUSINESS_GLOSSARY_RELATIVE_PATH};
+pub(crate) use map::{
+    BUSINESS_GLOSSARY_FILE_NAME, BUSINESS_GLOSSARY_RELATIVE_PATH, BUSINESS_KNOWLEDGE_SOURCE_ID,
+    LEGACY_BUSINESS_GLOSSARY_RELATIVE_PATH,
+};
 pub use map::{
     KnowledgeMap, KnowledgeMapChange, KnowledgeMapHistoryEntry, KnowledgeMapRoute,
     KnowledgeMapSource, KnowledgeMapSourceKind, KnowledgeMapTopic,

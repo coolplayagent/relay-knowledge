@@ -1,6 +1,6 @@
 //! Direct tests for bounded call-target disambiguation.
 
-use super::{CallTargetSymbol, unique_preferred_callable};
+use super::{CallTargetIndex, CallTargetSymbol, TargetResolution};
 
 #[test]
 fn java_static_targets_use_exact_ownership_without_same_path_or_leaf_fallback() {
@@ -117,9 +117,14 @@ fn preferred_callable_selects_the_only_definition_over_declarations() {
         symbol("definition", "function", "int connect() {"),
     ];
 
-    let preferred = unique_preferred_callable(&symbols).expect("definition should be unique");
-
-    assert_eq!(preferred.symbol_snapshot_id, "definition");
+    let index = CallTargetIndex {
+        by_name: [("connect".into(), Vec::from(symbols))].into(),
+        callable_snapshot_ids: Default::default(),
+        java_targets: Default::default(),
+        native_targets: Default::default(),
+    };
+    assert!(matches!(index.resolve("connect", "src/client.c"),
+        TargetResolution::Resolved(symbol, _) if symbol.symbol_snapshot_id == "definition"));
 }
 
 fn symbol(symbol_snapshot_id: &str, kind: &str, signature: &str) -> CallTargetSymbol {

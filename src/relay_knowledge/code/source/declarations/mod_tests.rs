@@ -43,6 +43,30 @@ fn declaration_lines_require_definition_shape_and_identifier_boundaries() {
 }
 
 #[test]
+fn code_index_persistence_performance_suite_generic_declarations_exclude_callback_calls() {
+    for line in [
+        "pub(super) async fn convert<T>(input: T) -> T {",
+        "fn\tconvert <'a, R>(",
+        "pub const fn convert<const N: usize>(",
+        "fn convert(x: u8) -> u8 { x }",
+        "std::vector<int> convert(int value);",
+    ] {
+        assert!(source_line_defines_identity(line, "convert"), "{line}");
+    }
+    for line in [
+        ".map(|input| convert(input))",
+        "items.map(|v| convert(v))",
+        "items.map(|v| { convert(v) })",
+        "chain( convert(value), other)",
+        "chain(other, convert(value))",
+        "fn wrap(x: u8) { convert(x) }",
+        "fn converter<T>(x: T) { convert(x) }",
+    ] {
+        assert!(!source_line_defines_identity(line, "convert"), "{line}");
+    }
+}
+
+#[test]
 fn git_blob_paths_reject_absolute_parent_empty_and_backslash_components() {
     assert!(safe_git_blob_path("src/module/file.rs"));
     for path in [

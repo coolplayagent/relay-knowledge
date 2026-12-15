@@ -5,8 +5,8 @@ use std::sync::Mutex;
 use rusqlite::{Connection, limits::Limit, params};
 
 use super::{
-    EXACT_SEARCH_OWNER_PREDICATE_SQL, SEARCH_DOCUMENT_INSERT_BATCH_SIZE,
-    SEARCH_DOCUMENT_MAX_ROWID_EXISTS_SQL, SearchDocumentInserter, search_document_content,
+    EXACT_SEARCH_OWNER_PREDICATE_SQL, IdentifierTerms, SEARCH_DOCUMENT_INSERT_BATCH_SIZE,
+    SEARCH_DOCUMENT_ROWID_HEADROOM_SQL, SearchDocumentInserter, search_document_content,
     search_document_content_into,
 };
 
@@ -100,7 +100,8 @@ fn non_symbol_search_content_keeps_only_nonempty_fields() {
 #[test]
 fn reusable_search_content_buffers_do_not_leak_previous_terms() {
     let mut content = String::from("stale content");
-    let mut symbol_terms = vec!["stale".to_owned()];
+    let mut symbol_terms = IdentifierTerms::default();
+    symbol_terms.collect("stale");
     search_document_content_into(
         &mut content,
         &mut symbol_terms,
@@ -114,7 +115,8 @@ fn reusable_search_content_buffers_do_not_leak_previous_terms() {
 
     search_document_content_into(&mut content, &mut symbol_terms, "chunk", ["new chunk"]);
     assert_eq!(content, "new chunk");
-    assert!(symbol_terms.is_empty());
+    assert!(symbol_terms.folded.is_empty());
+    assert!(symbol_terms.spans.is_empty());
 }
 
 #[test]
@@ -629,14 +631,17 @@ fn code_index_persistence_performance_suite_search_insert_uses_post_insert_inter
         }),
         "search insertion must not scan the FTS virtual table for max(rowid): {trace:?}"
     );
-    assert_eq!(
-        trace
-            .iter()
-            .filter(|statement| statement.contains("9223372036854775807"))
-            .count(),
-        2,
-        "each of the full and tail flushes needs one exact maximum-rowid probe: {trace:?}"
-    );
+    for count in [SEARCH_DOCUMENT_INSERT_BATCH_SIZE as i64, 1] {
+        let constraint = format!("rowid > {}", i64::MAX - count);
+        assert_eq!(
+            trace
+                .iter()
+                .filter(|statement| statement.contains(&constraint))
+                .count(),
+            1,
+            "expected one probe for exactly {count} rowids: {trace:?}"
+        );
+    }
     assert_eq!(
         trace
             .iter()
@@ -687,18 +692,18 @@ fn code_index_persistence_performance_suite_search_insert_uses_post_insert_inter
 
     let plan = connection
         .prepare(&format!(
-            "EXPLAIN QUERY PLAN {SEARCH_DOCUMENT_MAX_ROWID_EXISTS_SQL}"
+            "EXPLAIN QUERY PLAN {SEARCH_DOCUMENT_ROWID_HEADROOM_SQL}"
         ))
         .expect("probe plan should prepare")
-        .query_map(params![i64::MAX], |row| row.get::<_, String>(3))
+        .query_map(params![i64::MAX - 1_024], |row| row.get::<_, String>(3))
         .expect("probe plan should run")
         .collect::<Result<Vec<_>, _>>()
         .expect("probe plan should collect");
     assert!(
         plan.iter().any(|detail| {
-            detail.contains("code_repository_search VIRTUAL TABLE INDEX") && detail.contains('=')
+            detail.contains("code_repository_search VIRTUAL TABLE INDEX") && detail.contains('>')
         }),
-        "maximum-rowid admission must use the FTS rowid equality plan: {plan:?}"
+        "batch admission must use the indexed FTS rowid range: {plan:?}"
     );
 }
 
@@ -707,4 +712,76 @@ fn capture_search_sql(statement: &str) {
         .lock()
         .expect("trace should lock")
         .push(statement.to_owned());
+}
+
+#[test]
+fn code_index_persistence_performance_suite_identifier_expansion_reuses_the_token_buffer() {
+    let mut content = String::new();
+    let mut terms = IdentifierTerms::default();
+    let fields = [
+        "getHTTP2Response__Body_",
+        "包::路由::_MAX_Key9Plus4OK2Name-ABC_DD",
+        "π::ignored",
+    ];
+    search_document_content_into(&mut content, &mut terms, "symbol", fields);
+    assert_eq!(
+        content,
+        concat!(
+            "getHTTP2Response__Body_ 包::路由::_MAX_Key9Plus4OK2Name-ABC_DD π::ignored ",
+            "_max_ abc abc_dd body body_ dd get gethttp2response http2 key9 ",
+            "key9plus4ok2name max name ok2 plus4 response__"
+        )
+    );
+    // Terms from overlapping decompositions must not copy the token text.
+    assert_eq!(
+        terms.folded,
+        "gethttp2response__body__max_key9plus4ok2nameabc_dd"
+    );
+    let storage = (terms.folded.as_ptr(), terms.spans.as_ptr());
+    let capacity = (terms.folded.capacity(), terms.spans.capacity());
+    for _ in 0..1024 {
+        search_document_content_into(&mut content, &mut terms, "symbol", fields);
+        assert_eq!(storage, (terms.folded.as_ptr(), terms.spans.as_ptr()));
+        assert_eq!(capacity, (terms.folded.capacity(), terms.spans.capacity()));
+    }
+}
+
+#[test]
+fn code_index_persistence_performance_suite_rowid_capacity_covers_the_whole_fts_batch() {
+    for available in [1, 2] {
+        let mut connection = Connection::open_in_memory().unwrap();
+        super::super::schema::initialize_code_schema(&connection).unwrap();
+        let transaction = connection.transaction().unwrap();
+        transaction
+            .execute(
+                "INSERT INTO code_repository_search (rowid, content) VALUES (?1, 'prior')",
+                [i64::MAX - available],
+            )
+            .unwrap();
+        let mut inserter = SearchDocumentInserter::new(&transaction).unwrap();
+        for id in ["first", "second"] {
+            inserter
+                .insert("owned", "symbol", id, "a.rs", "rust", ["new"])
+                .unwrap();
+        }
+        let result = inserter.finish();
+        let expected = if available == 1 {
+            assert!(
+                result
+                    .unwrap_err()
+                    .to_string()
+                    .contains("maximum SQLite rowid")
+            );
+            0
+        } else {
+            result.expect("exactly enough rowids remain for the batch");
+            2
+        };
+        let counts = transaction.query_row(
+            "SELECT (SELECT COUNT(*) FROM code_repository_search WHERE source_scope = 'owned'),
+                    (SELECT COUNT(*) FROM code_repository_search_metadata WHERE source_scope = 'owned')",
+            [], |row| Ok((row.get::<_, usize>(0)?, row.get::<_, usize>(1)?))
+        ).unwrap();
+        assert_eq!(counts, (expected, expected));
+    }
 }

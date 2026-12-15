@@ -78,7 +78,7 @@ pub(in crate::storage::partitioned) fn reconcile(
         }
         if raw_checkpoint.is_none() && !active_target && !adopted {
             match shard
-                .refresh_software_global_projection_with_fence(
+                .refresh_software_global_status_with_fence(
                     target.source_scope.clone(),
                     fence.clone(),
                 )
@@ -104,7 +104,7 @@ pub(in crate::storage::partitioned) fn reconcile(
         };
         if !publication_status_matches_target(&status, &target) && raw_checkpoint.is_none() {
             shard
-                .refresh_software_global_projection_with_fence(
+                .refresh_software_global_status_with_fence(
                     target.source_scope.clone(),
                     fence.clone(),
                 )
@@ -140,7 +140,7 @@ pub(in crate::storage::partitioned) fn reconcile(
                 return Ok(false);
             }
             shard
-                .refresh_software_global_projection_with_fence(
+                .refresh_software_global_status_with_fence(
                     target.source_scope.clone(),
                     fence.clone(),
                 )

@@ -463,10 +463,13 @@ async fn same_tree_commit_adoption_clears_the_previous_shard_incremental_receipt
     )
     .await
     .expect("initial business projection should stage");
-    store
-        .refresh_software_global_projection_with_fence(source_scope.to_owned(), initial_fence)
+    let published = store
+        .refresh_software_global_status_with_fence(source_scope.to_owned(), initial_fence)
         .await
         .expect("initial fenced full publication should complete");
+    assert_eq!(published.source_scope, source_scope);
+    assert_eq!(published.repository_id, initial_task.repository_id);
+    assert!(!published.stale);
     let shard = store
         .catalog
         .checkpoint_repository_store("repo".to_owned())
@@ -876,6 +879,7 @@ pub(super) fn publication_fence(
 
 pub(super) fn snapshot(source_scope: &str) -> CodeIndexSnapshot {
     let file = RepositoryCodeFileRecord {
+        okf_projection_v1: None,
         repository_id: "repo".to_owned(),
         source_scope: source_scope.to_owned(),
         file_id: "file".to_owned(),

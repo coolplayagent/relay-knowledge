@@ -69,7 +69,7 @@ impl MetricObservation {
         let Some(budget) = self.budget else {
             return 1.0;
         };
-        if budget <= 0.0 || self.value < 0.0 {
+        if budget < 0.0 || self.value < 0.0 || (!self.lower_is_better && budget == 0.0) {
             return 1.0;
         }
         if self.lower_is_better {

@@ -60,6 +60,12 @@ business-to-technical links, agents should read `map route business-knowledge`
 and then use `repo business --kind terms|mappings|all` at the same immutable ref
 as `repo context`, software, and architecture/business-domain views.
 
+For a Git checkout, [check the expected commit and files](references/evidence-workflows.md)
+with `repo status <alias> --expect-commit <sha> --require-path <file>`.
+Read `readiness.ready` and `readiness.reasons`. Missing fields in an older
+client or service leave the check unverified. For partial indexes, report
+the available positive evidence and the limits of the result.
+
 For YAML-frontmatter Markdown knowledge bundles, agents should use `repo graph`
 with an explicit focus file, bundle-root path, and immutable indexed ref. This
 returns the bounded OKF v0.2 concept/source neighborhood; it is distinct from
@@ -128,6 +134,8 @@ bounded by an explicit cap.
 - `SKILL.md`: agent instructions and skill metadata.
 - `agents/openai.yaml`: UI metadata for OpenAI-compatible agent surfaces.
 - `references/cli-workflows.md`: detailed CLI workflows and safety defaults.
+- [Evidence workflows](references/evidence-workflows.md) covers exact snapshot
+  and path checks, directed graph evidence, citations and context budgets.
 - `references/knowledge-map-workflows.md`: agent workflow for CRUD operations
   on the visible CodeSpec and Knowledge navigation contracts plus repository
   bootstrap and spec-grounded incremental development.

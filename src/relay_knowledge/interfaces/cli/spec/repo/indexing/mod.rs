@@ -6,7 +6,7 @@ pub(in crate::interfaces::cli::spec) fn repo_index() -> CliCommandSpec {
     command!(
         &["repo", "index"],
         "relay-knowledge repo index <alias> [--ref <ref>] [--dry-run|--reset] [--reuse-historical]",
-        "Index a registered repository ref.",
+        "Index a registered repository ref. Completed builds include summary.progress.phase_timings_ms when measured.",
         "code.repo.index",
         CommandEffect::WritesIndexes,
         &[arg(

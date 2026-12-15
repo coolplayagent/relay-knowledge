@@ -1,6 +1,7 @@
+use crate::storage::StorageError;
 use std::collections::BTreeMap;
 
-use super::{super::symbols::SymbolKey, ImportResolution};
+use super::{super::symbols::ImportSymbols, ImportResolution};
 
 mod c;
 mod go;
@@ -13,16 +14,16 @@ pub(super) fn resolve(
     import_path: &str,
     statement: &str,
     module_paths: &BTreeMap<String, Vec<String>>,
-    symbols_by_name: &BTreeMap<String, Vec<SymbolKey>>,
-) -> ImportResolution {
-    match language {
+    symbols: &mut ImportSymbols<'_>,
+) -> Result<ImportResolution, StorageError> {
+    Ok(match language {
         Some("c" | "cpp") => c::resolve(import_path, statement, module_paths),
-        Some("python") => python::resolve(import_path, statement, module_paths, symbols_by_name),
+        Some("python") => python::resolve(import_path, statement, module_paths, symbols)?,
         Some("go") => go::resolve(statement, module_paths),
-        Some("java") => java::resolve(statement, module_paths, symbols_by_name),
+        Some("java") => java::resolve(statement, module_paths, symbols)?,
         Some("typescript" | "tsx") => {
-            typescript::resolve_import(import_path, statement, module_paths, symbols_by_name)
+            typescript::resolve_import(import_path, statement, module_paths, symbols)?
         }
         _ => ImportResolution::Unresolved,
-    }
+    })
 }

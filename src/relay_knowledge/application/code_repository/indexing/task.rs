@@ -1,11 +1,16 @@
 //! Owns durable code-index task leases and worker liveness recovery.
 
-use std::{future::Future, time::Duration};
+use std::{
+    future::Future,
+    time::{Duration, Instant},
+};
 
 use crate::{
     api::{ApiError, ErrorKind},
+    application::service::duration_millis,
     domain::{
         CodeIndexCheckpoint, CodeIndexMode, CodeIndexSession, CodeIndexSummary, CodeIndexTaskState,
+        CodeQueryIndexRepairResumePhase, code_reference_search_rebuild,
     },
     storage::{
         CODE_INDEX_TASK_LEASE_RECOVERY_UNAVAILABLE, CODE_INDEX_TASK_LEASE_RENEWAL_UNAVAILABLE,
@@ -312,6 +317,34 @@ fn require_leased_finalization_checkpoint(
     Ok(checkpoint)
 }
 
+#[derive(Default)]
+struct FinalizationTimes {
+    reference_groups: Duration,
+    calls_and_search: Duration,
+    other: Duration,
+}
+
+impl FinalizationTimes {
+    fn record(&mut self, from: &str, step: &CodeIndexFinalizationStep, elapsed: Duration) {
+        // A checkpoint records the last committed phase. Only a transition
+        // into RebuildCalls includes both the edge and search writes.
+        let bucket = match step {
+            CodeIndexFinalizationStep::Pending { checkpoint_state }
+                if checkpoint_state
+                    == CodeQueryIndexRepairResumePhase::RebuildCalls.checkpoint_state()
+                    && from
+                        == CodeQueryIndexRepairResumePhase::RebuildReferenceSearch
+                            .checkpoint_state() =>
+            {
+                &mut self.calls_and_search
+            }
+            _ if code_reference_search_rebuild(from).is_some() => &mut self.reference_groups,
+            _ => &mut self.other,
+        };
+        *bucket = bucket.saturating_add(elapsed);
+    }
+}
+
 async fn drive_code_index_finalization<Renew, RenewFuture, Advance, AdvanceFuture>(
     source_scope: &str,
     initial_checkpoint_state: String,
@@ -326,9 +359,12 @@ where
     AdvanceFuture: Future<Output = Result<CodeIndexFinalizationStep, ApiError>>,
 {
     let mut previous_state = initial_checkpoint_state;
+    let mut times = FinalizationTimes::default();
     for _ in 0..max_steps {
         renew().await?;
+        let started = Instant::now();
         let step = advance().await?;
+        times.record(&previous_state, &step, started.elapsed());
         renew().await?;
         match step {
             CodeIndexFinalizationStep::Pending { checkpoint_state } => {
@@ -339,7 +375,13 @@ where
                 }
                 previous_state = checkpoint_state;
             }
-            CodeIndexFinalizationStep::Ready(summary) => return Ok(*summary),
+            CodeIndexFinalizationStep::Ready(mut summary) => {
+                let timings = summary.progress.phase_timings_ms.get_or_insert_default();
+                timings.reference_groups = duration_millis(times.reference_groups);
+                timings.calls_and_search = duration_millis(times.calls_and_search);
+                timings.other_finalization = duration_millis(times.other);
+                return Ok(*summary);
+            }
         }
     }
     Err(storage_api_error(StorageError::Invariant(format!(

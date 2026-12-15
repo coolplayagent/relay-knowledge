@@ -47,8 +47,17 @@ struct Progress {
 #[derive(Clone, Copy)]
 enum SymbolOwners {
     Missing,
-    Unique(usize),
+    Unique { rowid: i64, id_bytes: usize },
     Ambiguous,
+}
+
+// One entry per admitted non-call. Neither the symbol ID nor the reference
+// ID is copied into the parameter. Rowids never escape this transaction.
+#[derive(serde::Serialize)]
+struct Decision {
+    reference: i64,
+    symbol: Option<i64>,
+    ambiguous: bool,
 }
 
 pub(in crate::storage::sqlite::code::batch) fn initialize(
@@ -156,7 +165,7 @@ pub(in crate::storage::sqlite::code::batch) fn advance(
         )));
     }
     require_progress_matches_checkpoint(transaction, source_scope, &progress, checkpoint)?;
-    let plan = page_plan(transaction, source_scope, &progress)?;
+    let (plan, decisions) = page_plan(transaction, source_scope, &progress)?;
     require_admitted_page(source_scope, OWNER, progress.limits, &plan)?;
     let Some(last_cursor) = plan.last_cursor.as_deref() else {
         if progress.resolved_reference_count != progress.expected_reference_count {
@@ -199,17 +208,30 @@ pub(in crate::storage::sqlite::code::batch) fn advance(
         return Ok(ReferenceResolutionAdvance::Complete);
     };
 
-    let updated = match progress.cursor_reference_id.as_deref() {
-        Some(cursor) => transaction.execute(
-            paged_sql::UPDATE_AFTER,
-            params![source_scope, cursor, last_cursor],
-        )?,
-        None => transaction.execute(paged_sql::UPDATE_FIRST, params![source_scope, last_cursor])?,
-    };
-    if updated != plan.mutation_count {
-        return Err(StorageError::Invariant(format!(
-            "reference-resolution page for scope '{source_scope}' did not update its exact planned range"
-        )));
+    if !decisions.is_empty() {
+        // One bounded parameter keeps the update independent of SQLite's
+        // variable limit. Even two signed 64-bit rowids and the JSON keys
+        // fit within the fixed 153 bytes reserved per non-call by the scan.
+        let batch = serde_json::to_string(&decisions).map_err(|error| {
+            StorageError::Invariant(format!(
+                "cannot encode reference-resolution decisions: {error}"
+            ))
+        })?;
+        let updated = match progress.cursor_reference_id.as_deref() {
+            Some(cursor) => transaction.execute(
+                paged_sql::UPDATE_AFTER,
+                params![source_scope, batch, last_cursor, cursor],
+            )?,
+            None => transaction.execute(
+                paged_sql::UPDATE_FIRST,
+                params![source_scope, batch, last_cursor],
+            )?,
+        };
+        if updated != plan.mutation_count {
+            return Err(StorageError::Invariant(format!(
+                "reference-resolution page for scope '{source_scope}' did not update its exact planned range"
+            )));
+        }
     }
     let next_page = progress
         .completed_page_ordinal
@@ -388,7 +410,7 @@ fn page_plan(
     transaction: &Transaction<'_>,
     source_scope: &str,
     progress: &Progress,
-) -> Result<TextPagePlan, StorageError> {
+) -> Result<(TextPagePlan, Vec<Decision>), StorageError> {
     let control_bytes = page_control_bytes(transaction, source_scope)?;
     let mut statement = match progress.cursor_reference_id.as_deref() {
         Some(_) => transaction.prepare(paged_sql::SCAN_AFTER)?,
@@ -405,7 +427,7 @@ fn page_plan(
     let mut name_owners = HashMap::<String, SymbolOwners>::new();
     let mut path_owners = HashMap::<(String, String), SymbolOwners>::new();
     let mut row_count = 0usize;
-    let mut mutation_count = 0usize;
+    let mut decisions = Vec::new();
     let mut owner_bytes = 0usize;
     let mut first_row_bytes = None;
     let mut last_candidate_rowid = None;
@@ -440,18 +462,12 @@ fn page_plan(
             first_row_bytes.get_or_insert(minimum_quantum);
             break;
         }
-        let (_, path, name) = transaction.query_row(
-            paged_sql::FETCH_CANDIDATE,
-            params![source_scope, candidate_rowid],
-            |row| {
-                Ok((
-                    row.get::<_, String>(0)?,
-                    row.get::<_, String>(1)?,
-                    row.get::<_, String>(2)?,
-                ))
-            },
-        )?;
-        let decision_bytes = resolution_decision_bytes(
+        let (path, name) = transaction
+            .prepare_cached(paged_sql::FETCH_CANDIDATE)?
+            .query_row(params![source_scope, candidate_rowid], |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+            })?;
+        let owners = resolve_owners(
             transaction,
             source_scope,
             &name,
@@ -459,6 +475,13 @@ fn page_plan(
             &mut name_owners,
             &mut path_owners,
         )?;
+        let (decision_bytes, symbol) = match owners {
+            SymbolOwners::Missing => ("unresolved".len() + "ambiguous".len(), None),
+            SymbolOwners::Ambiguous => ("ambiguous".len() * 2, None),
+            SymbolOwners::Unique { rowid, id_bytes } => {
+                (id_bytes + "resolved".len() + "inferred".len(), Some(rowid))
+            }
+        };
         let next_owner_bytes = base_owner_bytes
             .checked_add(decision_bytes)
             .ok_or_else(|| control_overflow(source_scope))?;
@@ -477,9 +500,11 @@ fn page_plan(
         row_count = row_count
             .checked_add(1)
             .ok_or_else(|| page_overflow(source_scope, "page row count"))?;
-        mutation_count = mutation_count
-            .checked_add(1)
-            .ok_or_else(|| page_overflow(source_scope, "page mutation count"))?;
+        decisions.push(Decision {
+            reference: candidate_rowid,
+            symbol,
+            ambiguous: matches!(owners, SymbolOwners::Ambiguous),
+        });
         last_candidate_rowid = Some(candidate_rowid);
     }
     let last_cursor = last_candidate_rowid
@@ -491,22 +516,25 @@ fn page_plan(
             )
         })
         .transpose()?;
-    Ok(TextPagePlan {
-        row_count,
-        mutation_count,
-        last_cursor,
-        first_row_bytes,
-    })
+    Ok((
+        TextPagePlan {
+            row_count,
+            mutation_count: decisions.len(),
+            last_cursor,
+            first_row_bytes,
+        },
+        decisions,
+    ))
 }
 
-fn resolution_decision_bytes(
+fn resolve_owners(
     transaction: &Transaction<'_>,
     source_scope: &str,
     name: &str,
     path: &str,
     name_cache: &mut HashMap<String, SymbolOwners>,
     path_cache: &mut HashMap<(String, String), SymbolOwners>,
-) -> Result<usize, StorageError> {
+) -> Result<SymbolOwners, StorageError> {
     let name_owners = cached_symbol_owners(
         transaction,
         paged_sql::NAME_OWNERS,
@@ -514,11 +542,8 @@ fn resolution_decision_bytes(
         name_cache,
         name.to_owned(),
     )?;
-    if let SymbolOwners::Unique(owner_bytes) = name_owners {
-        return Ok(owner_bytes + "resolved".len() + "inferred".len());
-    }
-    if matches!(name_owners, SymbolOwners::Missing) {
-        return Ok("unresolved".len() + "ambiguous".len());
+    if !matches!(name_owners, SymbolOwners::Ambiguous) {
+        return Ok(name_owners);
     }
     let pair = (name.to_owned(), path.to_owned());
     let path_owners = cached_symbol_owners(
@@ -528,10 +553,10 @@ fn resolution_decision_bytes(
         path_cache,
         pair,
     )?;
-    if let SymbolOwners::Unique(owner_bytes) = path_owners {
-        return Ok(owner_bytes + "resolved".len() + "inferred".len());
-    }
-    Ok("ambiguous".len() * 2)
+    Ok(match path_owners {
+        SymbolOwners::Unique { .. } => path_owners,
+        SymbolOwners::Missing | SymbolOwners::Ambiguous => SymbolOwners::Ambiguous,
+    })
 }
 
 fn cached_symbol_owners<K, P>(
@@ -542,22 +567,27 @@ fn cached_symbol_owners<K, P>(
     key: K,
 ) -> Result<SymbolOwners, StorageError>
 where
-    K: std::hash::Hash + Eq + Clone,
+    K: std::hash::Hash + Eq,
     P: rusqlite::Params,
 {
-    if let Some(owners) = cache.get(&key) {
-        return Ok(*owners);
-    }
-    let mut statement = transaction.prepare_cached(sql)?;
-    let owners = statement
-        .query_map(parameters, |row| row.get::<_, usize>(0))?
-        .collect::<Result<Vec<_>, _>>()?;
-    let summary = match owners.as_slice() {
-        [] => SymbolOwners::Missing,
-        [owner] => SymbolOwners::Unique(*owner),
-        [_, _, ..] => SymbolOwners::Ambiguous,
+    let vacant = match cache.entry(key) {
+        std::collections::hash_map::Entry::Occupied(entry) => return Ok(*entry.get()),
+        std::collections::hash_map::Entry::Vacant(entry) => entry,
     };
-    cache.insert(key, summary);
+    let mut statement = transaction.prepare_cached(sql)?;
+    let mut rows = statement.query(parameters)?;
+    let summary = if let Some(row) = rows.next()? {
+        let id_bytes = row.get(0)?;
+        let rowid = row.get(1)?;
+        if rows.next()?.is_some() {
+            SymbolOwners::Ambiguous
+        } else {
+            SymbolOwners::Unique { rowid, id_bytes }
+        }
+    } else {
+        SymbolOwners::Missing
+    };
+    vacant.insert(summary);
     Ok(summary)
 }
 

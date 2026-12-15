@@ -10,7 +10,7 @@ use crate::{
         CodeIncrementalClonePhase, CodeIndexResourceBudget, CodeIndexSnapshot,
         code_snapshot_scope_is_fact_versioned, code_snapshot_scope_matches_identity,
     },
-    storage::StorageError,
+    storage::{CodeIndexPublicationInput, StorageError},
 };
 
 use super::{
@@ -23,6 +23,7 @@ mod affected_paths;
 mod base;
 mod delta;
 mod initialization;
+mod page_budget;
 mod progress;
 mod search_bulk;
 mod search_page;
@@ -102,8 +103,7 @@ struct CloneBaseHeader<'a> {
 
 impl CloneIdentity {
     pub(super) fn from_snapshot(
-        snapshot: &CodeIndexSnapshot,
-        delta_digest: String,
+        snapshot: &CodeIndexPublicationInput,
         resource_budget: CodeIndexResourceBudget,
     ) -> Result<Self, StorageError> {
         let base_resolved_commit_sha = snapshot
@@ -131,7 +131,7 @@ impl CloneIdentity {
                 .map_err(|error| StorageError::InvalidInput(error.to_string()))?,
             language_filters_json: serde_json::to_string(&snapshot.language_filters)
                 .map_err(|error| StorageError::InvalidInput(error.to_string()))?,
-            delta_digest,
+            delta_digest: snapshot.delta_digest()?.to_owned(),
             affected_paths,
             path_filters: snapshot.path_filters.clone(),
             language_filters: snapshot.language_filters.clone(),
@@ -142,7 +142,7 @@ impl CloneIdentity {
 
 pub(super) fn begin_or_resume(
     connection: &mut rusqlite::Connection,
-    snapshot: &CodeIndexSnapshot,
+    snapshot: &CodeIndexPublicationInput,
     guard: &PublicationFenceGuard,
 ) -> Result<CloneSession, StorageError> {
     if snapshot.full_replace {
@@ -152,11 +152,7 @@ pub(super) fn begin_or_resume(
     }
     guard.validate_repository(&snapshot.repository_id)?;
     let budget = guard.resource_budget(connection)?;
-    let identity = CloneIdentity::from_snapshot(
-        snapshot,
-        admission::snapshot_delta_digest(snapshot)?,
-        budget,
-    )?;
+    let identity = CloneIdentity::from_snapshot(snapshot, budget)?;
     let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
     guard.validate(&transaction)?;
     validate_partitioned_target(&transaction, guard, &identity)?;
@@ -544,27 +540,6 @@ pub(super) fn table_at(ordinal: usize) -> Option<&'static super::scope_tables::C
 
 pub(super) fn table_count() -> usize {
     CODE_SCOPE_TABLES.len() + 1
-}
-
-fn source_row_budget(
-    progress: &progress::CloneProgress,
-    identity: &CloneIdentity,
-    row_multiplier: usize,
-    byte_multiplier: usize,
-) -> Result<(usize, usize), StorageError> {
-    let row_budget = progress
-        .page_row_limit
-        .saturating_sub(PAGE_FIXED_MUTATION_ROWS)
-        / row_multiplier;
-    let byte_budget = progress
-        .page_byte_limit
-        .saturating_sub(page_control_bytes(progress, identity)?)
-        / byte_multiplier;
-    let row_budget = row_budget.min(MAX_SOURCE_ROWS_PER_PAGE);
-    if row_budget == 0 || byte_budget == 0 {
-        return Err(clone_capacity_error(&progress.source_scope));
-    }
-    Ok((row_budget, byte_budget))
 }
 
 fn durable_page_byte_limit(budget: CodeIndexResourceBudget) -> usize {

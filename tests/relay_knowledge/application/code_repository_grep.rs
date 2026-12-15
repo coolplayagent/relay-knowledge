@@ -31,6 +31,8 @@ use relay_knowledge::{
     },
 };
 
+mod definitions;
+
 #[tokio::test]
 async fn reference_query_uses_internal_text_fallback_for_comment_reference() {
     let repo = FixtureRepo::create("code-source-fallback-reference");

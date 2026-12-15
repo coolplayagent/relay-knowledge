@@ -10,6 +10,7 @@ pub(in crate::code) mod filesystem_delta;
 mod full_snapshot;
 mod impact_paths;
 mod incremental;
+mod parse_workers;
 mod preview;
 pub use preview::preview_repository_scope;
 pub(crate) use preview::preview_repository_scope_cancellable;
@@ -232,7 +233,8 @@ pub(in crate::code) fn impact_paths_from_changes(changes: Vec<GitChange>) -> Vec
     let mut paths = Vec::new();
     for change in changes {
         match change {
-            GitChange::AddedOrModified { path }
+            GitChange::ModifiedFile { path }
+            | GitChange::AddedOrModified { path }
             | GitChange::Deleted { path }
             | GitChange::TypeChanged { path } => paths.push(path),
             GitChange::Renamed { old_path, new_path } => {

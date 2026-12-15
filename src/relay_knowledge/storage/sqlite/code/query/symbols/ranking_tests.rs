@@ -121,6 +121,7 @@ fn exact_hybrid_type_identity_prefers_concrete_production_declarations() {
 
 fn symbol_row(name: &str, qualified_name: &str, kind: &str, signature: &str) -> SymbolRow {
     SymbolRow {
+        owner: None,
         symbol_snapshot_id: "symbol".to_owned(),
         canonical_symbol_id: format!("repo://repo/{qualified_name}"),
         file_id: "file".to_owned(),

@@ -74,32 +74,6 @@ fn shebang_exclusions_keep_durable_prefixes_and_distinct_language_scopes() {
 }
 
 #[test]
-fn parser_worker_count_keeps_tiny_batches_serial() {
-    assert_eq!(worker_count(7, 32 * 1024), 1);
-}
-
-#[test]
-fn parser_worker_count_scales_with_bounded_batch_work() {
-    let available = thread::available_parallelism()
-        .map(usize::from)
-        .unwrap_or(1);
-    let workers = worker_count(96, 4 * 1024 * 1024);
-
-    assert_eq!(workers, available.min(8).min(96));
-    assert!(workers >= 1);
-}
-
-#[test]
-fn parser_worker_count_caps_thread_fanout_for_small_byte_batches() {
-    let available = thread::available_parallelism()
-        .map(usize::from)
-        .unwrap_or(1);
-    let workers = worker_count(40, 128 * 1024);
-
-    assert_eq!(workers, available.min(3).min(40));
-}
-
-#[test]
 fn row_budget_overflow_reuses_one_fetched_parse_group() {
     let repo = TempGitRepo::create("row-budget-parse-overflow");
     let expected_paths = (0..5)
@@ -562,4 +536,59 @@ fn enabled_workspace_plan_binds_session_batches_and_nested_facts_to_one_scope() 
     }
     assert_eq!(batch_count, 2, "one-file budget should produce two batches");
     std::fs::remove_dir_all(root).expect("fixture directory should clean up");
+}
+
+#[test]
+fn code_index_persistence_performance_suite_software_projection_checkpoints_resume_without_reparsing()
+ {
+    let (_repo, plan) = three_file_resume_plan("software-publication-checkpoints");
+    let mut phase = Some(crate::domain::CodeSoftwareProjectionPhase::Reset);
+    let mut states = vec![
+        "finalizing:software_projection",
+        "finalizing:software_projection:v1:topics",
+        "finalizing:software_projection:v2:relationships",
+    ];
+    while let Some(current) = phase {
+        states.push(current.checkpoint_state());
+        phase = current.next();
+    }
+    for state in states {
+        let checkpoint = checkpoint_for_plan(&plan, state, 3, 3);
+        let (resumed, batch) = plan
+            .clone()
+            .resume_from_checkpoint(&checkpoint)
+            .expect("every publication quantum must reopen")
+            .parse_next_batch()
+            .unwrap();
+        assert!(batch.is_none(), "{state}");
+        assert_eq!((resumed.cursor, resumed.next_batch_index), (3, 4));
+        let partial = checkpoint_for_plan(&plan, state, 2, 2);
+        assert!(
+            plan.clone().resume_from_checkpoint(&partial).is_err(),
+            "{state}"
+        );
+        let mut drifted = checkpoint.clone();
+        drifted.tree_hash.push_str("-other");
+        assert!(
+            plan.clone().resume_from_checkpoint(&drifted).is_err(),
+            "{state}"
+        );
+        let mut mislabeled = checkpoint;
+        mislabeled.last_path = Some("unrelated.rs".to_owned());
+        assert!(
+            plan.clone().resume_from_checkpoint(&mislabeled).is_err(),
+            "{state}"
+        );
+    }
+    for state in [
+        "finalizing:software_projection:v4:publish",
+        "finalizing:software_projection:v3:other",
+        "finalizing:software_projection:v3:publish:tail",
+    ] {
+        let checkpoint = checkpoint_for_plan(&plan, state, 3, 3);
+        assert!(
+            plan.clone().resume_from_checkpoint(&checkpoint).is_err(),
+            "{state}"
+        );
+    }
 }

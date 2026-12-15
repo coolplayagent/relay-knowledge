@@ -118,3 +118,71 @@ fn query_degradation_survives_file_diagnostics_and_hit_consolidation() {
     let legacy: CodeRetrievalHit = serde_json::from_value(legacy).unwrap();
     assert!(!legacy.query_degraded);
 }
+
+#[test]
+fn typed_calls_keep_distinct_windows_then_sites_and_merge_only_matching_provenance() {
+    for (kind, layer) in [
+        (CodeQueryKind::Callers, CodeRetrievalLayer::CallGraph),
+        (CodeQueryKind::Callees, CodeRetrievalLayer::CallGraph),
+        (CodeQueryKind::References, CodeRetrievalLayer::Reference),
+    ] {
+        let mut first = make_hit(Some(StalenessHint::Fresh));
+        first.retrieval_layers = vec![layer];
+        first.edge_kind = Some("call".into());
+        first.path = "src/a.rs".into();
+        first.score = 7.0;
+        let mut second = first.clone();
+        second.byte_range = RepositoryCodeRange { start: 12, end: 13 };
+        second.score = 6.0;
+        let mut copy = second.clone();
+        copy.query_degraded = true;
+        copy.score = 1.0;
+        let mut neighbor = first.clone();
+        neighbor.path = "src/b.rs".into();
+        neighbor.score = 5.0;
+        let candidates = vec![copy, neighbor.clone(), second.clone(), first.clone()];
+        let mut compact = candidates.clone();
+        dedupe_sort_truncate(&mut compact, kind, 2);
+        assert_eq!(compact, [first.clone(), neighbor.clone()]);
+        let mut detailed = candidates.clone();
+        dedupe_sort_truncate(&mut detailed, kind, 8);
+        second.query_degraded = true;
+        assert_eq!(detailed, [first, neighbor, second]);
+        let mut hybrid = candidates;
+        dedupe_sort_truncate(&mut hybrid, CodeQueryKind::Hybrid, 8);
+        assert_eq!(hybrid.len(), 2);
+    }
+}
+
+#[test]
+fn reference_completion_cannot_displace_a_call_when_the_limit_grows() {
+    let mut rows = Vec::new();
+    for path in ["src/a.rs", "src/b.rs"] {
+        for start in [3, 13] {
+            let mut site = make_hit(None);
+            site.path = path.into();
+            site.retrieval_layers = vec![CodeRetrievalLayer::Reference];
+            site.edge_kind = Some("call".into());
+            site.byte_range = RepositoryCodeRange {
+                start,
+                end: start + 4,
+            };
+            site.score = 9.0;
+            rows.push(site);
+        }
+    }
+    let mut small = rows.clone();
+    dedupe_sort_truncate(&mut small, CodeQueryKind::References, 4);
+    assert_eq!(small.len(), 4);
+    for number in 0..5 {
+        let mut extra = make_hit(None);
+        extra
+            .retrieval_layers
+            .push(CodeRetrievalLayer::TextFallback);
+        extra.path = format!("other-{number}.rs");
+        rows.push(extra);
+    }
+    dedupe_sort_truncate(&mut rows, CodeQueryKind::References, 5);
+    assert_eq!(rows.len(), 5);
+    assert_eq!(&rows[..4], small);
+}

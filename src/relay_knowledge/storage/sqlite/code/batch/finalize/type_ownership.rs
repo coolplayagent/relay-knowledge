@@ -8,12 +8,16 @@ use rusqlite::{Connection, Transaction, params};
 
 const MAX_METADATA: usize = 64 * 1024;
 const MAX_CANDIDATES: usize = 64;
+// Sparse scans can read cheap cursor keys without retaining a Symbol for
+// each one. Keep both the scan and the expensive ownership work bounded.
+const MAX_SCAN_ROWS: usize = 8_192;
+const MAX_OWNERS_PER_PAGE: usize = 256;
 
 struct Symbol {
     id: String,
     path: String,
     language: String,
-    metadata: Option<String>,
+    metadata: String,
     unchanged_record_bytes: usize,
 }
 
@@ -132,83 +136,104 @@ fn advance_page(
     let mut query = transaction.prepare(
         "SELECT symbol_snapshot_id, path, language_id,
         CASE WHEN length(CAST(type_owner_json AS BLOB))<=65536 THEN type_owner_json ELSE NULL END,
-        coalesce(length(CAST(type_owner_json AS BLOB)),0),
+        length(CAST(type_owner_json AS BLOB)),
+        CASE WHEN type_owner_json IS NULL THEN 0 ELSE
         length(CAST(repository_id AS BLOB)) + length(CAST(source_scope AS BLOB))
         + length(CAST(symbol_snapshot_id AS BLOB)) + length(CAST(canonical_symbol_id AS BLOB))
         + length(CAST(file_id AS BLOB)) + length(CAST(path AS BLOB))
         + length(CAST(language_id AS BLOB)) + length(CAST(name AS BLOB))
         + length(CAST(qualified_name AS BLOB)) + length(CAST(kind AS BLOB))
         + length(CAST(signature AS BLOB)) + length(CAST(coalesce(doc_comment,'') AS BLOB))
-        + length(CAST(coalesce(symbol_role_json,'') AS BLOB)) + 4*9 + 15*9 + 9
+        + length(CAST(coalesce(symbol_role_json,'') AS BLOB)) + 4*9 + 15*9 + 9 END
         FROM code_repository_symbols WHERE source_scope=?1 AND symbol_snapshot_id>?2
         ORDER BY symbol_snapshot_id LIMIT ?3",
     )?;
     let mut rows = query.query(params![
         session.source_scope,
         cursor.as_deref().unwrap_or(""),
-        limits.document_limit.min(256)
+        limits.document_limit.min(MAX_SCAN_ROWS)
     ])?;
-    let mut symbols = Vec::new();
+    let mut updates = Vec::new();
     let mut cpp_imports = std::collections::BTreeMap::new();
+    let mut owner_count = 0;
+    let mut next = String::new();
     while let Some(row) = rows.next()? {
-        let metadata_bytes: usize = row.get(4)?;
-        if metadata_bytes > MAX_METADATA {
+        let metadata_bytes: Option<usize> = row.get(4)?;
+        if metadata_bytes.is_some_and(|size| size > MAX_METADATA) {
             return Err(capacity("ownership metadata exceeds 64 KiB"));
         }
-        let symbol = Symbol {
-            id: row.get(0)?,
-            path: row.get(1)?,
-            language: row.get(2)?,
-            metadata: row.get(3)?,
-            unchanged_record_bytes: row.get(5)?,
-        };
-        // Charge source evidence and the next cursor; replacement metadata is
-        // admitted at its actual serialized size after candidate resolution.
-        if symbol.id.len() > 512 {
+        let text = |column: usize| -> rusqlite::Result<&str> { Ok(row.get_ref(column)?.as_str()?) };
+        let id = text(0)?;
+        if id.len() > 512 {
             return Err(capacity("symbol identity exceeds the cursor budget"));
         }
-        let cost = symbol
-            .id
+        let path = text(1)?;
+        let language = text(2)?;
+        // Charge the original source fields and cursor even for symbols
+        // without ownership. Only owners can incur replacement write costs.
+        let cost = id
             .len()
             .saturating_mul(5)
-            .saturating_add(symbol.path.len())
-            .saturating_add(symbol.language.len())
-            .saturating_add(metadata_bytes)
+            .saturating_add(path.len())
+            .saturating_add(language.len())
+            .saturating_add(metadata_bytes.unwrap_or(0))
             .saturating_add(32);
-        if bytes.saturating_add(cost) > limits.byte_limit {
-            if symbols.is_empty() {
+        let mut admitted_bytes = bytes.saturating_add(cost);
+        if admitted_bytes > limits.byte_limit {
+            if next.is_empty() {
                 return Err(capacity(
                     "one ownership record exceeds the durable byte budget",
                 ));
             }
             break;
         }
-        let mut admitted_bytes = bytes.saturating_add(cost);
-        let update = resolve_record(
-            transaction,
-            session,
-            &symbol,
-            &mut admitted_bytes,
-            limits.byte_limit,
-            &mut cpp_imports,
-        );
-        let update = match update {
-            Err(StorageError::CapacityExceeded(_)) if !symbols.is_empty() => break,
-            other => other?,
-        };
+        if metadata_bytes.is_some() {
+            let symbol = Symbol {
+                id: id.to_owned(),
+                path: path.to_owned(),
+                language: language.to_owned(),
+                metadata: row.get(3)?,
+                unchanged_record_bytes: row.get(5)?,
+            };
+            match resolve_record(
+                transaction,
+                session,
+                &symbol,
+                &mut admitted_bytes,
+                limits.byte_limit,
+                &mut cpp_imports,
+            ) {
+                Err(StorageError::CapacityExceeded(_)) if !next.is_empty() => break,
+                Err(error) => return Err(error),
+                Ok(Some((metadata, identity))) => updates.push((symbol.id, metadata, identity)),
+                Ok(None) => {}
+            }
+            owner_count += 1;
+        }
         bytes = admitted_bytes;
-        symbols.push((symbol, update));
-    }
-    drop(rows);
-    if symbols.is_empty() {
-        return Ok(true);
-    }
-    for (symbol, update) in &symbols {
-        if let Some((metadata, identity)) = update {
-            transaction.execute("UPDATE code_repository_symbols SET type_owner_json=?3,type_owner_identity=?4 WHERE source_scope=?1 AND symbol_snapshot_id=?2", params![session.source_scope, symbol.id, metadata, identity])?;
+        next.clear();
+        next.push_str(id);
+        if owner_count == MAX_OWNERS_PER_PAGE {
+            break;
         }
     }
-    let next = &symbols.last().expect("nonempty page").0.id;
+    drop(rows);
+    if next.is_empty() {
+        return Ok(true);
+    }
+    if !updates.is_empty() {
+        let mut update = transaction.prepare_cached(
+            "UPDATE code_repository_symbols SET type_owner_json=?3,type_owner_identity=?4
+             WHERE source_scope=?1 AND symbol_snapshot_id=?2",
+        )?;
+        for (id, metadata, identity) in updates {
+            if update.execute(params![session.source_scope, id, metadata, identity])? != 1 {
+                return Err(StorageError::Invariant(
+                    "type ownership update missed its symbol".into(),
+                ));
+            }
+        }
+    }
     let changed = transaction.execute("UPDATE code_repository_index_checkpoints SET type_owner_cursor=?3 WHERE source_scope=?1 AND type_owner_cursor IS ?2", params![session.source_scope, cursor, next])?;
     if changed != 1 {
         return Err(StorageError::Invariant(
@@ -226,10 +251,7 @@ fn resolve_record(
     limit: usize,
     cpp_imports: &mut std::collections::BTreeMap<String, Vec<String>>,
 ) -> Result<Option<(String, String)>, StorageError> {
-    let Some(metadata) = &symbol.metadata else {
-        return Ok(None);
-    };
-    let mut owner: CodeTypeOwner = serde_json::from_str(metadata).map_err(|error| {
+    let mut owner: CodeTypeOwner = serde_json::from_str(&symbol.metadata).map_err(|error| {
         StorageError::Invariant(format!("invalid indexed type ownership: {error}"))
     })?;
     if owner

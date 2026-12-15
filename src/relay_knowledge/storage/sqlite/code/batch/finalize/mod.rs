@@ -1,5 +1,6 @@
 //! Stable internal facade for checkpointed code-index finalization stages.
 
+mod call_pages;
 mod call_targets;
 mod calls;
 mod files;

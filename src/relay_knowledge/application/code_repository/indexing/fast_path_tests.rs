@@ -16,6 +16,7 @@ fn publication_recovery_reports_the_durable_task_budget() {
 
     let progress = publication_recovery_progress(11, budget);
 
+    assert!(progress.phase_timings_ms.is_none());
     assert_eq!(progress.resource_budget, budget);
     assert_eq!(progress.skipped_file_count, 11);
     assert_eq!(progress.checkpoint_file_count, 11);
@@ -51,6 +52,7 @@ fn incremental_publication_recovery_preserves_receipt_metrics_and_identity() {
     );
     let progress = incremental_recovery_progress(&receipt, budget);
 
+    assert!(progress.phase_timings_ms.is_none());
     assert_eq!(progress.git_file_count, 2);
     assert_eq!(progress.blob_read_count, 1);
     assert_eq!(progress.parsed_file_count, 1);

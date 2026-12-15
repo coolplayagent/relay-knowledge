@@ -191,11 +191,12 @@ async fn code_repository_query(
     State(state): State<WebState>,
     AxumPath(alias): AxumPath<String>,
     headers: HeaderMap,
-    Json(mut request): Json<CodeRetrievalRequest>,
+    Json(request): Json<CodeRetrievalRequest>,
 ) -> Response {
-    if let Some(error) = normalize_query_request(&mut request) {
-        return api_error_response(error);
-    }
+    let request = match request.revalidate() {
+        Ok(request) => request,
+        Err(error) => return api_error_response(ApiError::invalid_argument(error.to_string())),
+    };
     if let Some(error) = path_alias_error(&alias, &request.repository) {
         return api_error_response(error);
     }
@@ -447,9 +448,25 @@ async fn code_repository_status(
         Ok(selector) => selector,
         Err(error) => return api_error_response(ApiError::invalid_argument(error.to_string())),
     };
+    let paths = match query
+        .required_paths
+        .map(|value| serde_json::from_str::<Vec<String>>(&value))
+        .transpose()
+    {
+        Ok(paths) => paths.unwrap_or_default(),
+        Err(error) => return api_error_response(ApiError::invalid_argument(error.to_string())),
+    };
+    let request = match crate::domain::CodeRepositoryStatusRequest::new(
+        selector.repository,
+        query.expect_commit,
+        paths,
+    ) {
+        Ok(request) => request,
+        Err(error) => return api_error_response(ApiError::invalid_argument(error.to_string())),
+    };
     match state
         .service
-        .code_repository_status(selector, api_context(&headers))
+        .code_repository_status(request, api_context(&headers))
         .await
     {
         Ok(response) => Json(response).into_response(),
@@ -461,6 +478,8 @@ async fn code_repository_status(
 struct CodeRepositoryStatusQuery {
     #[serde(rename = "ref")]
     ref_selector: Option<String>,
+    expect_commit: Option<String>,
+    required_paths: Option<String>,
 }
 
 fn api_context(headers: &HeaderMap) -> RequestContext {
@@ -479,27 +498,6 @@ fn header_text(headers: &HeaderMap, name: &'static str) -> Option<String> {
         .map(str::trim)
         .filter(|value| !value.is_empty())
         .map(ToOwned::to_owned)
-}
-
-fn normalize_query_request(request: &mut CodeRetrievalRequest) -> Option<ApiError> {
-    if let Some(error) = normalize_selector(&mut request.repository) {
-        return Some(error);
-    }
-    let exclude_generated = request.exclude_generated;
-    match CodeRetrievalRequest::new(
-        std::mem::take(&mut request.query),
-        request.repository.clone(),
-        request.code_query_kind,
-        request.limit,
-        request.freshness_policy,
-    ) {
-        Ok(mut validated) => {
-            validated.exclude_generated = exclude_generated;
-            *request = validated;
-            None
-        }
-        Err(error) => Some(ApiError::invalid_argument(error.to_string())),
-    }
 }
 
 fn normalize_context_request(request: &mut CodeGraphContextRequest) -> Option<ApiError> {

@@ -35,9 +35,14 @@ fn call_materialization_keeps_scoped_hint_and_resolved_callee_name() {
         1,
         0,
     );
+    build.symbols.push(RepositoryCodeSymbolRecord {
+        language_id: "c".to_owned(),
+        signature: "int rk_c_decode(void) {".to_owned(),
+        ..symbol("c-definition", "src/c_entry.c", "rk_c_decode", 1, 3)
+    });
     build
         .symbols
-        .push(symbol("c-definition", "src/c_entry.c", "rk_c_decode", 1, 3));
+        .push(symbol("rust-name", "src/lib.rs", "rk_c_decode", 5, 7));
     build
         .references
         .push(reference("ffi-call", "src/lib.rs", "ffi::rk_c_decode", 2));

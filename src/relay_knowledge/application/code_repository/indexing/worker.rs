@@ -1,8 +1,10 @@
 //! One-shot durable index-worker claim, completion, retry, and recovery.
 
+use std::time::Instant;
+
 use crate::{
     api::{ApiError, CodeRepositoryIndexResponse, RequestContext},
-    application::service::RelayKnowledgeService,
+    application::service::{RelayKnowledgeService, duration_millis},
     domain::{CodeIndexMode, CodeIndexRequest, CodeIndexTaskRecord},
     storage::{
         CodeIndexTaskClaimRequest, CodeIndexTaskCompletion, CodeIndexTaskFailure,
@@ -56,6 +58,7 @@ impl RelayKnowledgeService {
         else {
             return Ok(None);
         };
+        let started = Instant::now();
         let mut request = match serde_json::from_str::<CodeIndexRequest>(&task.payload_json) {
             Ok(request) => request,
             Err(error) => {
@@ -121,7 +124,7 @@ impl RelayKnowledgeService {
             .index_code_repository_inner(request, context, Some(lease_context.clone()))
             .await;
         match result {
-            Ok(response) => {
+            Ok(mut response) => {
                 refresh_code_index_task_lease(&store, Some(&lease_context)).await?;
                 let completed = store
                     .complete_code_index_task(CodeIndexTaskCompletion {
@@ -133,6 +136,7 @@ impl RelayKnowledgeService {
                     })
                     .await
                     .map_err(storage_api_error)?;
+                let maintenance = Instant::now();
                 if let Err(error) = store
                     .run_code_index_post_maintenance(
                         response.summary.repository_id.clone(),
@@ -162,6 +166,10 @@ impl RelayKnowledgeService {
                         error = %error,
                         "code index published but bounded scope retention did not complete"
                     );
+                }
+                if let Some(timings) = response.summary.progress.phase_timings_ms.as_mut() {
+                    timings.maintenance = duration_millis(maintenance.elapsed());
+                    timings.workflow = duration_millis(started.elapsed());
                 }
                 Ok(Some((completed, response)))
             }

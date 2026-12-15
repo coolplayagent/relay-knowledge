@@ -84,7 +84,7 @@ pub(in crate::interfaces::cli::spec) fn repo_remove() -> CliCommandSpec {
 pub(in crate::interfaces::cli::spec) fn repo_status() -> CliCommandSpec {
     command!(
         &["repo", "status"],
-        "relay-knowledge repo status <alias>",
+        "relay-knowledge repo status <alias> [--expect-commit <sha>] [--require-path <file>]",
         "Read repository index status.",
         "code.repo.status",
         CommandEffect::ReadOnly,
@@ -96,10 +96,33 @@ pub(in crate::interfaces::cli::spec) fn repo_status() -> CliCommandSpec {
             None,
             &[],
         )],
-        &[],
-        &["relay-knowledge repo status core --format json"],
         &[
-            "JSON status includes active code-index task, checkpoint counters, and scope retention when available."
+            opt(
+                "--expect-commit",
+                Some("sha"),
+                false,
+                false,
+                "Check the published snapshot against a full 40- or 64-digit Git commit.",
+                None,
+                &[]
+            ),
+            opt(
+                "--require-path",
+                Some("file"),
+                false,
+                true,
+                "Check an exact repository-relative indexed file. Requires --expect-commit. Repeat for up to 64 files.",
+                None,
+                &[]
+            ),
+        ],
+        &[
+            "relay-knowledge repo status core --format json",
+            "relay-knowledge repo status core --expect-commit 0123456789012345678901234567890123456789 --require-path src/lib.rs --format json"
+        ],
+        &[
+            "JSON status includes active code-index task, checkpoint counters, and scope retention when available.",
+            "With --expect-commit, inspect readiness.ready and readiness.reasons. A mismatch returns a successful status response with ready=false. This read does not refresh the index or resolve HEAD."
         ],
     )
 }

@@ -24,15 +24,22 @@ use super::{
     counts::{caller_target_call_counts, caller_target_call_key},
     display::{call_display_name, inferred_caller_name_from_excerpt},
     execution_order::{callee_execution_order, callee_execution_order_bonus},
+    identity_query::CallIdentityQuery,
     site_scoring::exact_caller_named_receiver_member_call_bonus,
     target_ranking::{exact_local_binding_bonus, high_confidence_inferred_target_bonus},
 };
+
+pub(super) enum CallProjection<'a> {
+    Standard,
+    ClassMember,
+    Supplement(&'a CallIdentityQuery),
+}
 
 pub(super) fn call_rows_to_hits(
     status: &CodeRepositoryStatus,
     request: &CodeRetrievalRequest,
     rows: Vec<CallRow>,
-    minimum_identity_score: f64,
+    projection: CallProjection<'_>,
 ) -> Vec<CodeRetrievalHit> {
     let query = request.query.as_str();
     let score_query = ScoreQuery::new(query);
@@ -109,7 +116,11 @@ pub(super) fn call_rows_to_hits(
             };
             // A structured class/member match remains evidence even when the
             // method's name or display signature does not repeat its owner.
-            let base_score = base_score.max(minimum_identity_score);
+            let base_score = if matches!(projection, CallProjection::ClassMember) {
+                base_score.max(4.0)
+            } else {
+                base_score
+            };
             let source_path_bonus = call_site_source_path_bonus(
                 base_score,
                 &row.path,
@@ -140,6 +151,15 @@ pub(super) fn call_rows_to_hits(
             } else {
                 0.0
             };
+            let inferred_target_bonus = high_confidence_inferred_target_bonus(
+                base_score,
+                query,
+                &row.callee_name,
+                target_hint,
+                &row.resolution_state,
+                row.confidence_basis_points,
+                request,
+            );
             let score = base_score
                 + scoped_identity_bonus
                 + directional_call_context_bonus(
@@ -173,15 +193,7 @@ pub(super) fn call_rows_to_hits(
                     request,
                     call_site_query_intent,
                 )
-                + high_confidence_inferred_target_bonus(
-                    base_score,
-                    query,
-                    &row.callee_name,
-                    target_hint,
-                    &row.resolution_state,
-                    row.confidence_basis_points,
-                    request,
-                )
+                + inferred_target_bonus
                 + exact_local_binding_bonus(base_score, &row.confidence_tier, request)
                 + same_named_caller_penalty(row.caller_name.as_deref(), &row.callee_name, request)
                 + caller_context_density_bonus(
@@ -212,7 +224,19 @@ pub(super) fn call_rows_to_hits(
                     query_has_test_intent,
                 );
             (score > 0.0).then(|| {
-                let line_range = if minimum_identity_score > 0.0 {
+                let mut score =
+                    score + 1.25 + call_edge_confidence_bonus(row.confidence_basis_points);
+                // An edge can be reliable and still name a different endpoint.
+                // Keep lexical recall for signature and name fragments without
+                // letting the unrelated edge's bonuses displace a direct match.
+                if let CallProjection::Supplement(identity) = projection
+                    && !identity.matches_row(&row)
+                    && inferred_target_bonus == 0.0
+                    && base_score > 0.0
+                {
+                    score = score.min(base_score);
+                }
+                let line_range = if matches!(projection, CallProjection::ClassMember) {
                     row.line_range.clone()
                 } else {
                     call_result_line_range(request.code_query_kind, &row)
@@ -264,9 +288,7 @@ pub(super) fn call_rows_to_hits(
                         canonical_symbol_id,
                         file_id: Some(row.file_id),
                         retrieval_layers: vec![CodeRetrievalLayer::CallGraph],
-                        score: score
-                            + 1.25
-                            + call_edge_confidence_bonus(row.confidence_basis_points),
+                        score,
                         is_generated: row.is_generated,
                         excerpt,
                         degraded_reason: None,

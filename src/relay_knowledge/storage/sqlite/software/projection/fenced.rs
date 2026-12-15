@@ -161,11 +161,12 @@ fn is_terminal_checkpoint(state: &str) -> bool {
     matches!(state, "completed" | "finalizing:partitioned_publish")
 }
 
-/// Rehydrates the same slices historically returned by the atomic refresh path.
-pub(in crate::storage::sqlite) fn refreshed_fenced_projection(
-    connection: &mut Connection,
+/// Both publication results require a fresh status for the exact fenced repository.
+pub(in crate::storage::sqlite) fn refreshed_fenced_status(
+    connection: &Connection,
     source_scope: &str,
-) -> Result<SoftwareGlobalProjection, StorageError> {
+    repository_id: &str,
+) -> Result<SoftwareGlobalStatus, StorageError> {
     let status = status_for_scope(connection, source_scope)?.ok_or_else(|| {
         StorageError::Invariant(format!(
             "software projection status for scope '{source_scope}' disappeared after publication"
@@ -176,6 +177,20 @@ pub(in crate::storage::sqlite) fn refreshed_fenced_projection(
             "software projection for scope '{source_scope}' remained stale after publication"
         )));
     }
+    if status.repository_id != repository_id {
+        return Err(StorageError::Invariant(format!(
+            "software projection for scope '{source_scope}' no longer belongs to repository '{repository_id}'"
+        )));
+    }
+    Ok(status)
+}
+
+/// Loads the published slices in the same snapshot for callers requesting a full result.
+pub(in crate::storage::sqlite) fn refreshed_fenced_projection(
+    connection: &Connection,
+    status: SoftwareGlobalStatus,
+) -> Result<SoftwareGlobalProjection, StorageError> {
+    let source_scope = status.source_scope.as_str();
     let request = unfiltered_request(&status);
     let dependency_usage_count = count_dependency_usages(connection, source_scope)?;
 

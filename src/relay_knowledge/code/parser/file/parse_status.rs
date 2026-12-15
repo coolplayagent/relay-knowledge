@@ -11,6 +11,7 @@ use super::contracts::{FileParseOutput, SyntaxFileInput};
 use crate::code::parser::recovery;
 
 pub(super) struct FileStatusInput<'a> {
+    pub(super) document: Option<(&'a str, Option<&'a tree_sitter::Tree>)>,
     pub(super) path: &'a str,
     pub(super) file_id: &'a str,
     pub(super) language_id: &'a str,
@@ -24,6 +25,12 @@ pub(super) struct FileStatusInput<'a> {
 
 pub(super) fn record_file_status(build: &mut SnapshotBuild, input: FileStatusInput<'_>) {
     build.files.push(RepositoryCodeFileRecord {
+        okf_projection_v1: match (input.language_id, input.document) {
+            ("markdown", Some((content, blocks))) => {
+                crate::domain::index_okf_document(input.path, content, blocks)
+            }
+            _ => None,
+        },
         repository_id: build.repository_id.clone(),
         source_scope: build.source_scope.clone(),
         file_id: input.file_id.to_owned(),
@@ -85,6 +92,7 @@ pub(super) fn record_tree_sitter_failure(
     record_file_status(
         build,
         FileStatusInput {
+            document: None,
             path: input.path,
             file_id: input.file_id,
             language_id: input.language.id,

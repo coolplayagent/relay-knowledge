@@ -8,7 +8,7 @@ mod schema;
 
 pub(super) use projection::{
     FencedProjectionAdvance, advance_fenced_projection, projection, projection_for_scope,
-    refresh_projection, refreshed_fenced_projection,
+    refresh_projection, refreshed_fenced_projection, refreshed_fenced_status,
 };
 pub(super) use schema::initialize_schema;
 

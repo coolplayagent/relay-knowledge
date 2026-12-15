@@ -4,6 +4,7 @@ use crate::storage::sqlite::code::query::rows::SymbolRow;
 
 pub(super) fn row_to_symbol(row: &rusqlite::Row<'_>) -> rusqlite::Result<SymbolRow> {
     Ok(SymbolRow {
+        owner: None,
         symbol_snapshot_id: row.get(0)?,
         canonical_symbol_id: row.get(1)?,
         file_id: row.get(2)?,

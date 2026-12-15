@@ -1,8 +1,12 @@
-use std::collections::BTreeSet;
+use std::{cell::Cell, collections::BTreeSet};
 
 use rusqlite::Connection;
 
-use super::{CloneIdentity, all_clone_tables, base, page_control_bytes, progress, table_count};
+use super::{
+    CloneIdentity, all_clone_tables, base,
+    page_budget::{MeasuredRow, PageBudget},
+    page_control_bytes, progress, require_page_budget, table_count,
+};
 use crate::{domain::CodeIndexResourceBudget, storage::StorageError};
 
 #[test]
@@ -150,7 +154,7 @@ fn sample_progress(
     }
 }
 
-fn sample_identity(
+pub(super) fn sample_identity(
     source_scope: &str,
     repository_id: &str,
     resource_budget: CodeIndexResourceBudget,
@@ -168,5 +172,172 @@ fn sample_identity(
         path_filters: Vec::new(),
         language_filters: Vec::new(),
         resource_budget,
+    }
+}
+
+#[test]
+fn code_index_persistence_performance_suite_clone_next_cursor_fits_without_rescans() {
+    let connection = Connection::open_in_memory().unwrap();
+    let mut statement = connection
+        .prepare(
+            "WITH RECURSIVE ids(n) AS (
+           VALUES(1) UNION ALL SELECT n + 1 FROM ids WHERE n < 2049
+         ) SELECT n FROM ids",
+        )
+        .unwrap();
+    let budget = CodeIndexResourceBudget::default();
+    let identity = sample_identity("target", "repo", budget);
+    let mut current = sample_progress("target", "repo", budget);
+    current.table_ordinal = 5;
+    current.completed_table_ordinal = Some(4);
+    current.expected_table_rows = Some(0);
+    current.completed_page_ordinal = 8;
+    current.scanned_total_rows = 12_000;
+    let key = "k".repeat(21);
+    let payload = 384;
+    let old_control = page_control_bytes(&current, &identity).unwrap();
+    current.page_byte_limit = old_control + 3 * 2048 * payload + key.len() - 1;
+    let mut next = current.clone();
+    next.completed_page_ordinal += 1;
+    next.scanned_total_rows += 2048;
+    next.cursor_key = Some(key.clone());
+    assert_eq!(
+        page_control_bytes(&next, &identity).unwrap() + 3 * 2048 * payload,
+        current.page_byte_limit + 1
+    );
+
+    for extra in 0..=1 {
+        current.page_byte_limit += extra;
+        let visits = Cell::new(0);
+        let probes = Cell::new(0);
+        let allowed = PageBudget::new(&current, &identity, 2, 3)
+            .unwrap()
+            .select(
+                &mut statement.query([]).unwrap(),
+                |row| {
+                    visits.set(visits.get() + 1);
+                    let rowid = row.get(0)?;
+                    Ok(MeasuredRow {
+                        rowid,
+                        bytes: payload,
+                        excluded: rowid % 2 == 0,
+                        references: 2,
+                    })
+                },
+                |rowid| {
+                    assert_eq!(rowid, 2048);
+                    probes.set(probes.get() + 1);
+                    Ok(key.len())
+                },
+            )
+            .unwrap();
+        let expected = 2047 + extra;
+        assert_eq!(allowed.row_count, expected);
+        assert_eq!(allowed.last_rowid, Some(expected as i64));
+        assert_eq!(allowed.bytes, expected * payload);
+        assert_eq!(allowed.excluded_count, expected / 2);
+        assert_eq!(allowed.references, 2 * expected);
+        assert_eq!(allowed.reference_bounds, Some((1, expected as i64)));
+        assert!(allowed.has_more);
+        assert_eq!(visits.get(), 2049);
+        assert_eq!(probes.get(), 1);
+    }
+}
+
+#[test]
+fn clone_prefix_matches_actual_checkpoint_cost_for_variable_keys_and_end_of_source() {
+    let connection = Connection::open_in_memory().unwrap();
+    let mut statement = connection.prepare("VALUES (1), (2), (3), (4)").unwrap();
+    let budget = CodeIndexResourceBudget::default();
+    let identity = sample_identity("target", "repo", budget);
+    // Variable keys, decimal growth of both counters, and a final row
+    // whose key need not be stored at all when the source ends.
+    let keys = ["a", "long second key", "z", "last key with spaces"];
+    let sizes = [259, 275, 259, 289];
+    for (phase, table, row_factor, byte_factor) in [
+        (progress::PHASE_TABLES, 9, 2, 3),
+        (progress::PHASE_TABLES, table_count() - 1, 2, 3),
+        (progress::PHASE_SEARCH, table_count(), 4, 5),
+    ] {
+        let mut current = sample_progress("target", "repo", budget);
+        current.phase = phase.to_owned();
+        current.table_ordinal = table;
+        current.completed_page_ordinal = 9;
+        current.scanned_total_rows = 98;
+        current.cursor_key = Some("previous".repeat(32));
+        current.cursor_tiebreaker = Some("previous identifier".to_owned());
+        let mut boundaries = Vec::new();
+        for (index, key) in keys.iter().enumerate() {
+            let mut next = current.clone();
+            let count = index + 1;
+            next.completed_page_ordinal += 1;
+            next.scanned_total_rows += count;
+            next.scanned_table_rows += count;
+            next.cursor_key = Some((*key).to_owned());
+            next.cursor_tiebreaker = Some("pair".to_owned());
+            let bytes = sizes[..count].iter().sum::<usize>();
+            boundaries.push((
+                count,
+                true,
+                page_control_bytes(&next, &identity).unwrap() + bytes * byte_factor,
+            ));
+            if count == keys.len() {
+                next.finish_source().unwrap();
+                boundaries.push((
+                    count,
+                    false,
+                    page_control_bytes(&next, &identity).unwrap() + bytes * byte_factor,
+                ));
+            }
+        }
+        for &(_, _, cost) in &boundaries {
+            for limit in [cost - 1, cost, cost + 1] {
+                current.page_byte_limit = limit;
+                let expected = boundaries.iter().rev().find(|entry| entry.2 <= limit);
+                let admitted = PageBudget::new(&current, &identity, row_factor, byte_factor)
+                    .unwrap()
+                    .select(
+                        &mut statement.query([]).unwrap(),
+                        |row| {
+                            let rowid: usize = row.get(0)?;
+                            Ok(MeasuredRow {
+                                rowid: rowid as i64,
+                                bytes: sizes[rowid - 1],
+                                excluded: false,
+                                references: 0,
+                            })
+                        },
+                        |id| Ok(keys[id as usize - 1].len() + "pair".len()),
+                    );
+                if let Some(&(count, more, _)) = expected {
+                    let admitted = admitted.unwrap();
+                    assert_eq!(
+                        (admitted.row_count, admitted.has_more),
+                        (count, more),
+                        "{phase}, {limit}"
+                    );
+                    let mut next = current.clone();
+                    next.completed_page_ordinal += 1;
+                    next.scanned_total_rows += count;
+                    next.scanned_table_rows += count;
+                    next.cursor_key = Some(keys[count - 1].to_owned());
+                    next.cursor_tiebreaker = Some("pair".to_owned());
+                    if !more {
+                        next.finish_source().unwrap();
+                    }
+                    require_page_budget(
+                        &next,
+                        &identity,
+                        count,
+                        admitted.bytes,
+                        row_factor,
+                        byte_factor,
+                    )
+                    .unwrap();
+                } else {
+                    assert!(matches!(admitted, Err(StorageError::CapacityExceeded(_))));
+                }
+            }
+        }
     }
 }

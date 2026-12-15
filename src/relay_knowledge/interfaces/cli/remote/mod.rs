@@ -54,7 +54,7 @@ pub(super) fn supports(action: &CliAction) -> bool {
                 | RepoCommand::SoftwareExport { .. }
                 | RepoCommand::Business { .. }
                 | RepoCommand::View(_)
-                | RepoCommand::Status { .. }
+                | RepoCommand::Status(_)
         )
     )
 }
@@ -222,6 +222,9 @@ pub(super) async fn run_remote(
                 *freshness,
             )
             .map_err(|error| CliError::invalid_api_argument(error.to_string(), format))?;
+            // Older servers rebuild filters from the query text. Keep that
+            // text alongside the validated fields so both forms agree.
+            request.query.clone_from(query);
             request.exclude_generated = *exclude_generated;
             let response = client
                 .post_repository::<_, CodeRepositoryQueryResponse>(alias, "query", &request)
@@ -547,10 +550,13 @@ pub(super) async fn run_remote(
             )
             .map(Some)
         }
-        RepoCommand::Status { alias } => {
-            let response = client
-                .get_repository_status::<CodeRepositoryStatusResponse>(alias, "HEAD")
-                .await?;
+        RepoCommand::Status(request) => {
+            let response = client.get_repository_status(request).await?;
+            if !request.matches_response(&response.status, response.readiness.as_ref()) {
+                return Err(CliError::ApiFailed(
+                    "remote service did not return the requested snapshot readiness check".to_owned()
+                ));
+            }
 
             render_response(
                 "code.repo.status",
@@ -690,12 +696,19 @@ impl RemoteCliClient {
         decode_response(response, self.format).await
     }
 
-    async fn get_repository_status<R>(&self, alias: &str, ref_selector: &str) -> Result<R, CliError>
-    where
-        R: DeserializeOwned,
-    {
-        let mut url = repository_url(&self.base_url, alias, "status", self.format)?;
-        url.query_pairs_mut().append_pair("ref", ref_selector);
+    async fn get_repository_status(
+        &self,
+        request: &crate::domain::CodeRepositoryStatusRequest,
+    ) -> Result<CodeRepositoryStatusResponse, CliError> {
+        let mut url = repository_url(&self.base_url, &request.repository, "status", self.format)?;
+        url.query_pairs_mut().append_pair("ref", "HEAD");
+        if let Some(commit) = &request.expect_commit {
+            let paths = serde_json::to_string(&request.required_paths)
+                .map_err(|error| CliError::RenderFailed(error.to_string()))?;
+            url.query_pairs_mut()
+                .append_pair("expect_commit", commit)
+                .append_pair("required_paths", &paths);
+        }
         let response = http::send_request_with_qos(
             &self.qos,
             &self.qos_policy,

@@ -1,3 +1,5 @@
+mod java_chains;
+
 use rusqlite::{Connection, params_from_iter, types::Value};
 
 use crate::{
@@ -10,13 +12,19 @@ use crate::{
 
 use super::super::{
     HitParts, escape_sql_like, filter_dedupe_sort_truncate, hit_from_parts,
-    prepare_code_search_statement, required_scope,
+    prepare_code_search_statement,
+    relevance::{
+        path_filter_sql_for_column, push_path_filter_values, push_query_path_substring_filter_sql,
+        push_query_path_substring_filter_values,
+    },
+    required_scope,
     rows::CallRow,
     scoring::path_ranking::{path_looks_like_test_or_benchmark, query_mentions_test_or_benchmark},
     selected_row,
 };
 
 struct AmbiguousCalleeContext {
+    java_return: Option<java_chains::FactoryReturn>,
     callee_name: String,
     path: String,
     language_id: String,
@@ -29,6 +37,8 @@ struct AmbiguousCalleeContext {
 }
 
 struct CalleeImplementationCandidate {
+    java_owner_header: Option<String>,
+    java_owner_id: Option<String>,
     file_id: String,
     path: String,
     language_id: String,
@@ -60,7 +70,17 @@ pub(super) fn search_ambiguous_callee_implementation_hits(
     if request.code_query_kind != CodeQueryKind::Callees {
         return Ok(Vec::new());
     }
-    let contexts = ambiguous_callee_contexts(rows);
+    let mut contexts = ambiguous_callee_contexts(rows);
+    if !request.query_path_substrings.is_empty() {
+        contexts.retain(|context| {
+            context.java_return.is_none()
+                || super::super::hits::path_substrings_allow_hit(
+                    &context.path,
+                    &request.query_path_substrings,
+                )
+        });
+    }
+    java_chains::check_owners(connection, status, &mut contexts)?;
     if contexts.is_empty() {
         return Ok(Vec::new());
     }
@@ -69,11 +89,11 @@ pub(super) fn search_ambiguous_callee_implementation_hits(
         connection,
         status,
         &contexts,
-        request.exclude_generated,
+        request,
         AMBIGUOUS_CALLEE_IMPLEMENTATION_LIMIT,
     )?;
     let query_has_test_intent = query_mentions_test_or_benchmark(&request.query);
-    let mut hits = candidates
+    let candidates = candidates
         .into_iter()
         .filter(|candidate| {
             selected_row(
@@ -84,6 +104,10 @@ pub(super) fn search_ambiguous_callee_implementation_hits(
                 request,
             ) && (query_has_test_intent || !path_looks_like_test_or_benchmark(&candidate.path))
         })
+        .collect::<Vec<_>>();
+    contexts.retain(|context| java_chains::visible_contract(context, &candidates));
+    let mut hits = candidates
+        .into_iter()
         .filter_map(|candidate| {
             let (context, context_score) = best_ambiguous_callee_context(&candidate, &contexts)?;
             let caller = context.caller_name.as_deref().unwrap_or("<module>");
@@ -98,6 +122,16 @@ pub(super) fn search_ambiguous_callee_implementation_hits(
                     .clone()
                     .filter(|target_hint| !target_hint.trim().is_empty())
                     .unwrap_or_else(|| candidate.name.clone());
+                let excerpt = ambiguous_callee_implementation_excerpt(
+                    caller,
+                    &candidate.name,
+                    &candidate.signature,
+                    candidate.body_excerpt.as_deref(),
+                    context
+                        .java_return
+                        .as_ref()
+                        .map(|_| edge_target_hint.as_str()),
+                );
                 hit_from_parts(
                     status,
                     HitParts {
@@ -113,12 +147,7 @@ pub(super) fn search_ambiguous_callee_implementation_hits(
                             CodeRetrievalLayer::Definition,
                         ],
                         score,
-                        excerpt: ambiguous_callee_implementation_excerpt(
-                            caller,
-                            &candidate.name,
-                            &candidate.signature,
-                            candidate.body_excerpt.as_deref(),
-                        ),
+                        excerpt,
                         is_generated: candidate.is_generated,
                         degraded_reason: candidate.degraded_reason,
                         edge_kind: Some("call".to_owned()),
@@ -138,12 +167,14 @@ pub(super) fn search_ambiguous_callee_implementation_hits(
 
 fn ambiguous_callee_contexts(rows: &[CallRow]) -> Vec<AmbiguousCalleeContext> {
     let mut contexts = Vec::new();
-    for row in rows {
-        if row.resolution_state != "ambiguous" || row.callee_name.trim().is_empty() {
-            continue;
-        }
+    let ambiguous = rows
+        .iter()
+        .filter(|row| row.resolution_state == "ambiguous" && !row.callee_name.trim().is_empty())
+        .map(|row| (row, None));
+    for (row, java_return) in ambiguous.chain(java_chains::chained_receivers(rows)) {
         let duplicate = contexts.iter().any(|context: &AmbiguousCalleeContext| {
             context.callee_name == row.callee_name
+                && context.java_return == java_return
                 && context.path == row.path
                 && context.caller_name == row.caller_name
                 && context.target_hint == row.target_hint
@@ -152,6 +183,7 @@ fn ambiguous_callee_contexts(rows: &[CallRow]) -> Vec<AmbiguousCalleeContext> {
         });
         if !duplicate {
             contexts.push(AmbiguousCalleeContext {
+                java_return,
                 callee_name: row.callee_name.clone(),
                 path: row.path.clone(),
                 language_id: row.language_id.clone(),
@@ -175,7 +207,7 @@ fn search_callee_implementation_candidates(
     connection: &Connection,
     status: &CodeRepositoryStatus,
     contexts: &[AmbiguousCalleeContext],
-    exclude_generated: bool,
+    request: &CodeRetrievalRequest,
     limit: usize,
 ) -> Result<Vec<CalleeImplementationCandidate>, StorageError> {
     let callee_names = ambiguous_context_callee_lookup_names(contexts);
@@ -196,10 +228,26 @@ fn search_callee_implementation_candidates(
         callee_candidate_scope_predicate(&exact_paths, &path_prefixes, &target_hint_term_sets);
     let target_hint_order_expression =
         callee_candidate_target_hint_order_expression(&target_hint_term_sets);
-    let generated_filter = if exclude_generated {
+    let mut path_filter = path_filter_sql_for_column("s.path", status, request);
+    let mut path_conditions = Vec::new();
+    push_query_path_substring_filter_sql(
+        &mut path_conditions,
+        "s.path",
+        &request.query_path_substrings,
+    );
+    for condition in path_conditions {
+        path_filter.push_str(" AND ");
+        path_filter.push_str(&condition);
+    }
+    let generated_filter = if request.exclude_generated {
         "AND f.is_generated = 0"
     } else {
         ""
+    };
+    let owner_header = if contexts.iter().any(|context| context.java_return.is_some()) {
+        java_chains::OWNER_HEADER
+    } else {
+        "NULL, NULL"
     };
     let sql = format!(
         "
@@ -216,7 +264,7 @@ fn search_callee_implementation_candidates(
                             chunk.line_start ASC,
                             chunk.chunk_id ASC
                    LIMIT 1
-               ) AS body_excerpt
+               ) AS body_excerpt, {owner_header}
         FROM code_repository_symbols s
         INNER JOIN code_repository_files f
             ON f.source_scope = s.source_scope AND f.path = s.path
@@ -225,6 +273,7 @@ fn search_callee_implementation_candidates(
           AND s.language_id IN ({language_placeholders})
           AND ({candidate_scope_predicate})
           AND s.kind IN ('function', 'method')
+          {path_filter}
           {generated_filter}
         ORDER BY f.is_generated ASC, {target_hint_order_expression} ASC, s.path ASC, s.line_start ASC
         LIMIT ?
@@ -236,6 +285,9 @@ fn search_callee_implementation_candidates(
     values.extend(exact_paths.into_iter().map(Value::Text));
     values.extend(path_prefixes.into_iter().map(Value::Text));
     push_target_hint_term_values(&mut values, &target_hint_term_sets);
+    push_path_filter_values(&mut values, &status.path_filters);
+    push_path_filter_values(&mut values, &request.repository.path_filters);
+    push_query_path_substring_filter_values(&mut values, &request.query_path_substrings);
     push_target_hint_term_values(&mut values, &target_hint_term_sets);
     values.push(Value::Integer(limit as i64));
 
@@ -261,6 +313,8 @@ fn search_callee_implementation_candidates(
             degraded_reason: row.get(12)?,
             is_generated: row.get::<_, i64>(13)? != 0,
             body_excerpt: row.get(14)?,
+            java_owner_header: row.get(15)?,
+            java_owner_id: row.get(16)?,
         })
     })?;
 
@@ -317,6 +371,10 @@ fn ambiguous_context_target_hint_term_sets(
 ) -> Vec<Vec<String>> {
     let mut sets = Vec::new();
     for context in contexts {
+        // A factory method name is not a type or namespace hint.
+        if context.java_return.is_some() {
+            continue;
+        }
         let callee_leaf = callable_leaf_name(&context.callee_name).unwrap_or_default();
         let terms = specific_target_hint_terms(context.target_hint.as_deref(), &callee_leaf)
             .into_iter()
@@ -420,6 +478,13 @@ fn ambiguous_callee_context_score(
         return 0.0;
     }
 
+    if let Some(contract) = &context.java_return
+        && (!(candidate.path == context.path || same_parent_path(&candidate.path, &context.path))
+            || !java_chains::is_override(candidate, contract))
+    {
+        return 0.0;
+    }
+
     let mut score = 0.6;
     if candidate.path == context.path {
         score += 2.4;
@@ -477,12 +542,17 @@ fn ambiguous_callee_implementation_excerpt(
     callee: &str,
     signature: &str,
     body_excerpt: Option<&str>,
+    receiver_call: Option<&str>,
 ) -> String {
     let body = body_excerpt
         .map(str::trim)
         .filter(|body| !body.is_empty())
         .unwrap_or(signature);
-    format!("{caller} calls {callee}: {}", compact_excerpt(body))
+    let body = compact_excerpt(body);
+    match receiver_call {
+        Some(target) => format!("Possible implementation of {target} called from {caller}\n{body}"),
+        None => format!("{caller} calls {callee}: {body}"),
+    }
 }
 
 fn compact_excerpt(body: &str) -> String {

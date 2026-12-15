@@ -232,11 +232,16 @@ fn symbol(id: &str, path: &str, name: &str) -> RepositoryCodeSymbolRecord {
         canonical_symbol_id: format!("repo://repo/{}::{name}", path.replace('/', "::")),
         file_id: format!("file-{id}"),
         path: path.to_owned(),
-        language_id: "cpp".to_owned(),
+        language_id: match path.rsplit_once('.').map(|(_, extension)| extension) {
+            Some("c") => "c",
+            Some("rs") => "rust",
+            _ => "cpp",
+        }
+        .to_owned(),
         name: name.to_owned(),
         qualified_name: format!("{}::{name}", path.replace('/', "::")),
         kind: "function".to_owned(),
-        signature: format!("void {name}()"),
+        signature: format!("void {name}() {{"),
         doc_comment: None,
         byte_range: RepositoryCodeRange { start: 0, end: 8 },
         line_range: RepositoryCodeRange { start: 1, end: 1 },
@@ -285,4 +290,24 @@ fn cgo_uppercase_paths_respect_inherited_internal_linkage() {
         references[0].target_symbol_snapshot_id.as_deref(),
         Some("public-def")
     );
+}
+
+#[test]
+fn rust_ffi_leaf_rejects_incomplete_or_private_native_targets_and_rust_collisions() {
+    let mut symbols = [
+        symbol("local", "src/lib.rs", "encode"),
+        symbol("native", "src/adapter.c", "encode"),
+    ];
+    for signature in [
+        "void encode()",
+        "static void encode() {",
+        "int /* truncated",
+    ] {
+        symbols[1].signature = signature.into();
+        let mut calls = [reference("foreign", "src/lib.rs", "ffi::encode")];
+        resolve_reference_targets(&symbols, &mut calls);
+        assert_eq!(calls[0].resolution_state, "unresolved");
+        assert_eq!(calls[0].target_symbol_snapshot_id, None);
+        assert_eq!(calls[0].target_hint.as_deref(), Some("ffi::encode"));
+    }
 }

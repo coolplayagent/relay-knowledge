@@ -10,7 +10,8 @@ fn stable_hash_matches_the_persisted_fnv1a_contract() {
 fn incremental_hashing_matches_single_buffer_hashing() {
     let mut hasher = StableHasher64::new();
     hasher.update(b"relay-");
-    hasher.update(b"knowledge");
+    std::io::Write::write_all(&mut hasher, b"knowledge").unwrap();
+    std::io::Write::flush(&mut hasher).unwrap();
 
     assert_eq!(hasher.finish(), stable_hash64(b"relay-knowledge"));
 }

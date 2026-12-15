@@ -170,6 +170,13 @@ pub(super) fn parse_manifest(
                 "repository map manifest map_type is required".to_owned(),
             )
         })?;
+        if manifest.schema_version != ARTIFACT_SCHEMA_VERSION
+            && map_type.uses_bundle_directories(&manifest.directories)
+        {
+            return Err(KnowledgeMapServiceError::Integrity(
+                "bundle directories require a v4 knowledge map".into(),
+            ));
+        }
         validate_directory_collection(map_type, &manifest.directories, true)?;
     }
     let mut topic_ids = std::collections::HashSet::new();
@@ -328,7 +335,7 @@ pub(super) fn validate_topic_shard(
             summary: "Validate an isolated topic shard.".to_owned(),
         }],
     }
-    .validate()?;
+    .validate_snapshot(0)?;
     Ok(())
 }
 
@@ -337,7 +344,14 @@ pub(super) fn validate_recent_history(
 ) -> Result<(), KnowledgeMapServiceError> {
     if manifest.history.recent.is_empty() || manifest.history.recent.len() > RECENT_HISTORY_LIMIT {
         return Err(KnowledgeMapServiceError::Integrity(format!(
-            "recent history must contain 1..={RECENT_HISTORY_LIMIT} entries"
+            "recent history must contain 1..={RECENT_HISTORY_LIMIT} entries, found {} (last version {}, map_version {})",
+            manifest.history.recent.len(),
+            manifest
+                .history
+                .recent
+                .last()
+                .map_or_else(|| "none".to_owned(), |entry| entry.version.to_string()),
+            manifest.map_version,
         )));
     }
     let checkpoint = if manifest.schema_version == ARTIFACT_SCHEMA_VERSION {
@@ -362,9 +376,11 @@ pub(super) fn validate_recent_history(
         })?;
     }
     if expected.saturating_sub(1) != manifest.map_version {
-        return Err(KnowledgeMapServiceError::Integrity(
-            "recent history does not end at map_version".to_owned(),
-        ));
+        return Err(KnowledgeMapServiceError::Integrity(format!(
+            "recent history does not end at map_version (last version {}, map_version {})",
+            expected.saturating_sub(1),
+            manifest.map_version
+        )));
     }
     if manifest.schema_version != ARTIFACT_SCHEMA_VERSION {
         if (manifest.history.archived_through == 0) != manifest.history.archive.is_none() {

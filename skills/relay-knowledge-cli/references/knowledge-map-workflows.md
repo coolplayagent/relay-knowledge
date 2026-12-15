@@ -49,7 +49,7 @@ It also ensures the authored business entry:
 - topic: `business-knowledge`
 - source: `repository-business-glossary`
 - kind: `file`
-- URI: `knowledge/glossary/business-glossary.yaml`
+- Default URI for a new map is `knowledge/glossary/business-glossary.yaml`.
 - scope: `repo`
 
 The Knowledge Map remains routing metadata. The glossary is the intentionally
@@ -119,8 +119,19 @@ conflict. Do not overwrite it.
 
 `map init` without `--type` idempotently initializes both maps. Read-only
 `show`, `history`, and `validate` also default to `all`; every targeted mutation
-must name one concrete map type. The five baseline directories in each map are
-required and cannot be removed, while custom confined directories may be added.
+must name one concrete map type. For new and standard layouts keep all five baseline directories. Custom
+confined directories may be added. Preserve an existing visible v4 Knowledge
+bundle with its own complete taxonomy. Every top-level entry must own
+`knowledge/<name>/**` and `knowledge/<name>/index.md`. A partially missing
+standard layout fails validation. CodeSpec still uses its standard directories.
+
+For bundles, inspect `map route business-knowledge --type knowledge`. The
+reserved glossary must be a regular `business-glossary.yaml` beneath a reviewed
+owner. `business_bootstrap.default_glossary_path` reports the routed location.
+A missing custom glossary needs source restoration. Do not create a parallel
+default layout. If history exceeds 16 entries or ends before `map_version`,
+preserve the failed validation and compare with a known-good Git revision.
+An indexed business projection alone cannot certify the whole map.
 
 ```bash
 relay-knowledge map show --directory design --type codespec --format json
@@ -173,7 +184,10 @@ recoverable workflow, not an atomic cross-file/database transaction.
    only bounded single-shot `repo index-worker` attempts for queued/retrying
    work.
 5. Wait for the exact target and completed checkpoint. Do not treat stale,
-   queued, running, retrying, or dead-letter state as success.
+   queued, running, retrying, or dead-letter state as success. Check
+   `repo status <alias> --expect-commit <sha> --require-path <file>` for the
+   exact files used. Follow [evidence checks](evidence-workflows.md) if
+   `readiness.ready` is false or missing.
 6. At that same immutable ref, read `repo business --kind all`, `repo software
    --kind all`, and both architecture/business-domain views, then validate the
    map once more.

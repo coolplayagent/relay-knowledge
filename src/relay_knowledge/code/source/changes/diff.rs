@@ -3,7 +3,7 @@ use std::{path::Path, time::Duration};
 use crate::code::{
     CodeIndexError,
     source::{
-        change_status::{GitChange, parse_name_status_z},
+        change_status::{GitChange, parse_diff_z},
         git::{GitNameStatusBudget, git_name_status_z_bounded, validate_git_ref_arg},
     },
 };
@@ -25,7 +25,8 @@ pub(in crate::code) fn diff_changes(
         &[
             "diff",
             "--no-ext-diff",
-            "--name-status",
+            "--raw",
+            "--no-abbrev",
             "--find-renames",
             "-z",
             "--end-of-options",
@@ -41,7 +42,7 @@ pub(in crate::code) fn diff_changes(
         },
     )?;
 
-    parse_name_status_z(&bytes)
+    parse_diff_z(&bytes)
 }
 
 #[cfg(test)]

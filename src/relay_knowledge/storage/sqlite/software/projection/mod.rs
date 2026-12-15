@@ -32,6 +32,7 @@ mod fenced;
 
 pub(in super::super) use fenced::{
     FencedProjectionAdvance, advance_fenced_projection, refreshed_fenced_projection,
+    refreshed_fenced_status,
 };
 
 const MAX_DEPENDENCY_COMPONENTS_PER_SCOPE: usize = 524_288;

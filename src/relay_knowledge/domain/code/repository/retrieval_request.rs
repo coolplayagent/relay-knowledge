@@ -2,6 +2,7 @@ use serde::{Deserialize, Serialize};
 
 use super::super::{DomainError, FreshnessPolicy, error::required_text};
 use super::CodeRepositorySelector;
+use super::validation::{check_qualifier_budget, normalize_filter_list};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct FieldQualifiers {
@@ -12,7 +13,7 @@ struct FieldQualifiers {
     name_substrings: Vec<String>,
 }
 
-fn parse_field_qualifiers(query: &str) -> FieldQualifiers {
+fn parse_field_qualifiers(query: &str) -> Result<FieldQualifiers, DomainError> {
     let mut plain_terms = Vec::new();
     let mut qualifiers = FieldQualifiers {
         search_text: String::new(),
@@ -23,7 +24,7 @@ fn parse_field_qualifiers(query: &str) -> FieldQualifiers {
     };
 
     for token in query.split_whitespace() {
-        if !push_field_qualifier(token, &mut qualifiers) {
+        if !push_field_qualifier(token, &mut qualifiers)? {
             plain_terms.push(token);
         }
     }
@@ -33,53 +34,46 @@ fn parse_field_qualifiers(query: &str) -> FieldQualifiers {
         qualifiers.search_text = query.trim().to_owned();
     }
 
-    qualifiers
+    Ok(qualifiers)
 }
 
-fn push_field_qualifier(token: &str, qualifiers: &mut FieldQualifiers) -> bool {
+fn push_field_qualifier(
+    token: &str,
+    qualifiers: &mut FieldQualifiers,
+) -> Result<bool, DomainError> {
     let Some((prefix, value)) = token.split_once(':') else {
-        return false;
+        return Ok(false);
     };
-    if value.trim().is_empty() || value.starts_with(':') {
-        return false;
+    if value.is_empty() || value.starts_with(':') {
+        return Ok(false);
     }
-
-    match prefix.to_ascii_lowercase().as_str() {
-        "kind" => {
-            extend_qualifier_values(&mut qualifiers.kind_filters, value, true);
-            true
-        }
-        "lang" | "language" => {
-            extend_qualifier_values(&mut qualifiers.language_filters, value, true);
-            true
-        }
-        "path" => {
-            extend_qualifier_values(&mut qualifiers.path_substrings, value, false);
-            true
-        }
-        "name" => {
-            extend_qualifier_values(&mut qualifiers.name_substrings, value, false);
-            true
-        }
-        _ => false,
-    }
-}
-
-fn extend_qualifier_values(values: &mut Vec<String>, raw_value: &str, ascii_lowercase: bool) {
-    for value in raw_value
-        .split(',')
-        .map(str::trim)
-        .filter(|value| !value.is_empty())
-    {
-        let value = if ascii_lowercase {
+    let (field, values, lowercase) = match prefix.to_ascii_lowercase().as_str() {
+        "kind" => ("query_kind_filters", &mut qualifiers.kind_filters, true),
+        "lang" | "language" => ("language_filter", &mut qualifiers.language_filters, true),
+        "path" => (
+            "query_path_substrings",
+            &mut qualifiers.path_substrings,
+            false,
+        ),
+        "name" => (
+            "query_name_substrings",
+            &mut qualifiers.name_substrings,
+            false,
+        ),
+        _ => return Ok(false),
+    };
+    for value in value.split(',').filter(|value| !value.is_empty()) {
+        let value = if lowercase {
             value.to_ascii_lowercase()
         } else {
             value.to_owned()
         };
         if !values.contains(&value) {
             values.push(value);
+            check_qualifier_budget(field, values)?;
         }
     }
+    Ok(true)
 }
 
 /// Retrieval query kind for code graph and lexical search.
@@ -119,6 +113,94 @@ pub struct CodeRetrievalRequest {
 }
 
 impl CodeRetrievalRequest {
+    /// An explicit Rust scope and a two-part type name request an inherent
+    /// method or enum variant. Module paths and `Self` need different lexical evidence.
+    pub(crate) fn rust_type_member(&self) -> Option<(&str, &str)> {
+        if !matches!(
+            self.code_query_kind,
+            CodeQueryKind::Definition | CodeQueryKind::Symbol
+        ) || (self.query_language_filters != ["rust"]
+            && self.repository.language_filters != ["rust"])
+        {
+            return None;
+        }
+        let (owner, member) = self.query.split_once("::")?;
+        (owner != "Self"
+            && owner.starts_with(|c: char| c.is_ascii_uppercase())
+            && crate::domain::code_call_targets::simple_identifier(owner)
+            && crate::domain::code_call_targets::simple_identifier(member))
+        .then_some((owner, member))
+    }
+
+    /// Recheck a deserialized request. A typed client may have already
+    /// extracted the filters and sent only the search terms in `query`.
+    pub(crate) fn revalidate(self) -> Result<Self, DomainError> {
+        let selector = self.repository;
+        let mut validated = Self::new(
+            self.query,
+            CodeRepositorySelector::new(
+                selector.repository,
+                selector.ref_selector,
+                selector.path_filters,
+                selector.language_filters,
+            )?,
+            self.code_query_kind,
+            self.limit,
+            self.freshness_policy,
+        )?;
+        validated.exclude_generated = self.exclude_generated;
+        for (field, mut supplied, parsed, lowercase) in [
+            (
+                "query_kind_filters",
+                self.query_kind_filters,
+                &mut validated.query_kind_filters,
+                true,
+            ),
+            (
+                "language_filter",
+                self.query_language_filters,
+                &mut validated.query_language_filters,
+                true,
+            ),
+            (
+                "query_path_substrings",
+                self.query_path_substrings,
+                &mut validated.query_path_substrings,
+                false,
+            ),
+            (
+                "query_name_substrings",
+                self.query_name_substrings,
+                &mut validated.query_name_substrings,
+                false,
+            ),
+        ] {
+            if supplied.is_empty() {
+                continue;
+            }
+            check_qualifier_budget(field, &supplied)?;
+            if lowercase {
+                for value in &mut supplied {
+                    value.make_ascii_lowercase();
+                }
+            }
+            let supplied = normalize_filter_list(field, supplied)?;
+            // Combining different lists with OR could widen the search.
+            // Keep the inline order when both sets have the same values.
+            if parsed.is_empty() {
+                *parsed = supplied;
+            } else if parsed.len() != supplied.len()
+                || !parsed.iter().all(|value| supplied.contains(value))
+            {
+                return Err(DomainError::invalid(
+                    field,
+                    "conflicts with inline query filters",
+                ));
+            }
+        }
+        Ok(validated)
+    }
+
     /// Validates query text and result limits before storage is consulted.
     pub fn new(
         query: impl Into<String>,
@@ -133,7 +215,7 @@ impl CodeRetrievalRequest {
             _ => return Err(DomainError::invalid("limit", "must be 50 or less")),
         };
 
-        let qualifiers = parse_field_qualifiers(&required_text("query", query)?);
+        let qualifiers = parse_field_qualifiers(&required_text("query", query)?)?;
 
         Ok(Self {
             query: qualifiers.search_text,

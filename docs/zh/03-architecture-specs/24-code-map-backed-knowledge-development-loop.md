@@ -52,7 +52,7 @@ Repository Map v4 在两个可见根文件中保留强类型 `directories`。`co
 
 空间维护不需要制造新的 map version。`map source update` 在字段校验及文本归一化后，如果 source、保留 route 和 schema 均不需要变化，则保持 source version、recent history、分片和根文件不变；legacy 迁移或保留 route 修复仍必须发布。`map init` 也执行已有分片回收，即使没有后续内容写入，也可清理超过 60 秒退役宽限期的未引用分片。每次最多处理 1,024 个未引用普通分片，保留 current、previous 和其他 recovery manifest 的引用，未知文件和链接不删除；CodeSpec 不为维护创建空 topics 目录。长期恢复依赖 Git/backup。
 
-`tools/self_iteration` fast 的 `map_storage_regression_cases` 固定验证 32 次相同更新新增 0 文件、0 字节并保持 mtime，空闲后 init 回收、年轻退役标记保护、恢复根保留、分批续跑及相同内容仍触发必要迁移。字节结果来自确定性 fixture，不代表全仓 SQLite 压缩率。
+`tools/self_iteration` fast 的 `map_storage_regression_cases` 固定验证 32 次相同更新新增 0 文件、0 字节并保持 mtime，空闲后 init 回收、年轻退役标记保护、恢复根保留、分批续跑及相同内容仍触发必要迁移。分片退役单测把旧分片的修改时间设为早于读者保护期的时间，使用新生成的退役标记验证文件仍可读取，再将保护期设为零验证可回收。字节结果来自确定性 fixture，不代表全仓 SQLite 压缩率。
 
 staging-lock 清理测试显式 unlock 后再验证回收，与生产 guard 的释放协议一致；并行测试启动子进程时，不能把文件描述符 drop 等同于锁立即释放。
 
@@ -123,6 +123,10 @@ Agent 在编码前必须把 spec requirement 映射到代码 symbol、调用/依
 Agent 在验收时必须给出“requirement → authoritative evidence → test/gate”的矩阵。窄 UT 只能证明其覆盖的局部行为；全仓质量、skill package 和 release surface 分别需要对应 gate。
 
 ## 7. 新鲜度、失败与降级语义
+
+评审开始时固定目标 Git 完整提交号。对实际证据文件运行 `repo status <alias> --expect-commit <sha> --require-path <file> --format json`，确认 `readiness.ready` 后再将这次发布视为完整。目标变化后重新检查，并核对每个查询自己的提交和作用域。即使文件存在，遇到部分解析、图谱截断或符号归属歧义，仍要缩小范围继续验证。路径分类见[命令参考](../01-user-guide/03-cli-command-reference.md)。
+
+Git 快照发布与源映射校验分别判定。保留 `map validate` 作为独立检查。历史超限诊断给出实际数量和保留的最后版本，方便维护者从权威变更记录恢复有界且连续的历史，避免猜测或静默丢弃更新。
 
 | 状态 | 允许行为 | 禁止声明 |
 | --- | --- | --- |

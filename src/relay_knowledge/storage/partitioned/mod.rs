@@ -19,6 +19,7 @@ use crate::{
         CodeRepositoryRegistration, CodeRepositoryRemovalSummary, CodeRepositoryReport,
         CodeRepositoryStatus, CodeRepositoryTotals, CodeRetrievalHit, CodeRetrievalRequest,
         CodeSymbolGenerationCounts, SoftwareGlobalProjection, SoftwareGlobalRequest,
+        SoftwareGlobalStatus,
     },
     paths::RuntimePaths,
     storage::{
@@ -288,6 +289,23 @@ impl CodeScopeRetentionStore for PartitionedSqliteKnowledgeStore {
 }
 
 impl CodeIndexSourceStore for PartitionedSqliteKnowledgeStore {
+    fn indexed_code_paths_for_scope(
+        &self,
+        source_scope: String,
+        paths: Vec<String>,
+    ) -> StorageFuture<'_, Vec<String>> {
+        Box::pin(async move {
+            if let Some(shard) = source_scope_store(&self.catalog, source_scope.clone()).await? {
+                return shard
+                    .indexed_code_paths_for_scope(source_scope, paths)
+                    .await;
+            }
+            self.control
+                .indexed_code_paths_for_scope(source_scope, paths)
+                .await
+        })
+    }
+
     fn code_file_fingerprints(
         &self,
         repository_id: String,
@@ -338,6 +356,23 @@ impl CodeIndexSourceStore for PartitionedSqliteKnowledgeStore {
             exclude_generated,
             limit,
         )
+    }
+
+    fn repository_graph_input_for_scope(
+        &self,
+        source_scope: String,
+        bundle_root: String,
+    ) -> StorageFuture<'_, crate::domain::IndexedRepositoryGraphInput> {
+        Box::pin(async move {
+            if let Some(shard) = source_scope_store(&self.catalog, source_scope.clone()).await? {
+                return shard
+                    .repository_graph_input_for_scope(source_scope, bundle_root)
+                    .await;
+            }
+            self.control
+                .repository_graph_input_for_scope(source_scope, bundle_root)
+                .await
+        })
     }
 
     fn repository_documents_for_scope(
@@ -509,6 +544,49 @@ impl CodeQueryReadStore for PartitionedSqliteKnowledgeStore {
     }
 }
 
+impl PartitionedSqliteKnowledgeStore {
+    /// Both result shapes cross the same shard and catalog publication barriers.
+    fn publish_fenced_software<T: Send + 'static>(
+        &self,
+        source_scope: String,
+        fence: CodeIndexPublicationFence,
+        refresh: fn(&SqliteGraphStore, String, CodeIndexPublicationFence) -> StorageFuture<'_, T>,
+    ) -> StorageFuture<'_, T> {
+        let this = self.clone();
+        Box::pin(async move {
+            let shard = this
+                .catalog
+                .checkpoint_repository_store(fence.repository_id.clone())
+                .await?
+                .ok_or_else(|| {
+                    StorageError::InvalidInput(format!(
+                        "repository shard for fenced software projection '{}' is missing",
+                        fence.repository_id
+                    ))
+                })?;
+            let result = refresh(shard.as_ref(), source_scope.clone(), fence.clone()).await?;
+            let status = shard
+                .code_repository_status(fence.repository_id.clone())
+                .await?
+                .ok_or_else(|| {
+                    StorageError::InvalidInput(
+                        "sharded code repository status is missing after software publication"
+                            .to_owned(),
+                    )
+                })?;
+            this.catalog
+                .publish_scope_status_with_fence(
+                    fence.repository_id.clone(),
+                    source_scope,
+                    status,
+                    fence,
+                )
+                .await?;
+            Ok(result)
+        })
+    }
+}
+
 impl SoftwareProjectionStore for PartitionedSqliteKnowledgeStore {
     fn refresh_software_global_projection(
         &self,
@@ -530,40 +608,23 @@ impl SoftwareProjectionStore for PartitionedSqliteKnowledgeStore {
         source_scope: String,
         fence: CodeIndexPublicationFence,
     ) -> StorageFuture<'_, SoftwareGlobalProjection> {
-        let this = self.clone();
-        Box::pin(async move {
-            let shard = this
-                .catalog
-                .checkpoint_repository_store(fence.repository_id.clone())
-                .await?
-                .ok_or_else(|| {
-                    StorageError::InvalidInput(format!(
-                        "repository shard for fenced software projection '{}' is missing",
-                        fence.repository_id
-                    ))
-                })?;
-            let projection = shard
-                .refresh_software_global_projection_with_fence(source_scope.clone(), fence.clone())
-                .await?;
-            let status = shard
-                .code_repository_status(projection.status.repository_id.clone())
-                .await?
-                .ok_or_else(|| {
-                    StorageError::InvalidInput(
-                        "sharded code repository status is missing after software publication"
-                            .to_owned(),
-                    )
-                })?;
-            this.catalog
-                .publish_scope_status_with_fence(
-                    projection.status.repository_id.clone(),
-                    source_scope,
-                    status,
-                    fence,
-                )
-                .await?;
-            Ok(projection)
-        })
+        self.publish_fenced_software(
+            source_scope,
+            fence,
+            SqliteGraphStore::refresh_software_global_projection_with_fence,
+        )
+    }
+
+    fn refresh_software_global_status_with_fence(
+        &self,
+        source_scope: String,
+        fence: CodeIndexPublicationFence,
+    ) -> StorageFuture<'_, SoftwareGlobalStatus> {
+        self.publish_fenced_software(
+            source_scope,
+            fence,
+            SqliteGraphStore::refresh_software_global_status_with_fence,
+        )
     }
 
     fn software_global_projection(

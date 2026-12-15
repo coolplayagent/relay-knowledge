@@ -124,7 +124,7 @@ relay-knowledge repo software <alias> [--ref <ref>] [--kind dependencies|sdks|fi
 relay-knowledge repo software export <alias> --profile spdx-3|cyclonedx-1.7|prov-o [--ref <ref>] [--freshness allow-stale|wait-until-fresh|graph-only] [--limit <n>]
 relay-knowledge repo business <alias> [--ref <ref>] [--domain <id>] [--query <text>] [--kind terms|mappings|all] [--freshness allow-stale|wait-until-fresh|graph-only] [--limit <n>]
 relay-knowledge repo view <alias> [--kind architecture-layers|business-domains|dependency-tour|process-flow|affected-scope] [--ref <ref>] [--path <filter>] [--language <id>] [--freshness allow-stale|wait-until-fresh|graph-only] [--limit <n>] [--changed-path <path>]
-relay-knowledge repo status <alias>
+relay-knowledge repo status <alias> [--expect-commit <sha> [--require-path <file>]...]
 relay-knowledge graph inspect
 relay-knowledge index refresh [--kind bm25|semantic|vector]
 relay-knowledge worker status|run-once [--kind embedding|ocr|vision|extractor]
@@ -198,9 +198,33 @@ dotenv（.env）赋值均索引为环境变量定义，包括布尔、字符串�
 
 `repo query` 的 `definition`、`references` 和 `hybrid` 查询先走已索引 tree-sitter 图和 SQLite FTS 读模型。`--freshness allow-stale` 在目标 ref 正在 full indexing 且尚未 finalize 时，会继续读取上一个已完成 committed scope，并在响应中标记 stale/degraded reason；`wait-until-fresh` 仍会要求目标 scope 新鲜。JSON 响应包含 `freshness.state`、`freshness.index_lag`、`freshness.pending`、`freshness.cursor`、`freshness.direct_source_read_required` 和 `freshness.agent_instructions`，让 agent 能看到 checkpoint 进度，并知道哪些返回路径在编辑或引用前必须直接读取源码。只有这些结构化层存在明确召回缺口时，查询才会在同一 indexed commit 上启动有界内部 exact-text source fallback；命中会在 JSON 中标记 `retrieval_layers=["lexical","text_fallback"]`，definition 兜底还会带 `definition`。候选路径查询、候选文件数、物化字节或单行长度预算耗尽只会降级兜底层，并通过 `degraded_reason` 暴露，不会让结构化代码图结果失效。
 
-`repo context` 是面向 coding agent 的 one-call context pack，复用同一个已提交 read model。它先解析 authored 业务术语和 alias，把 resolved mapping id 或 unresolved `target_hint` 作为有界技术检索 seed，再展开 hybrid、definition、symbol、references、callers、callees 和 imports。JSON 额外暴露 `business_context`；业务与技术候选绑定同一 resolved commit/source scope，并共同受结果数、字节、截断和 provenance 预算约束。该命令不会在查询时读取 glossary YAML，也不会启动 repository indexing。
+`repo status <alias>` 描述最近一次发布。`--expect-commit` 接受完整的 40 或 64 位十六进制 Git 提交号。可重复传入最多 64 个 `--require-path`，每个参数是最多 4,096 字节的仓库相对文件路径。调用方先解析符号引用。条件不满足时命令仍可执行成功并返回 `ready=false`，自动化必须明确要求 `.readiness.ready == true`。不带预期提交号的普通状态响应保持原样，不包含 `readiness`。
+
+通过检查要求发布状态新鲜、无降级、提交号匹配，作用域与仓库、树及过滤条件一致，且该作用域的内容完整。`readiness.reasons` 列出未满足的条件。`indexed_paths` 包括已解析、部分解析和纯文本文件，`missing_paths` 表示在检查的作用域内找不到合格记录，`outside_scope_paths` 表示超出注册路径范围，`unverified_paths` 表示没有有效作用域可供核验。文件命中不能证明符号已解析、目录中所有文件已覆盖或未提交的改动已包含。用 `repo diagnostics` 核对解析限制。
+
+`GET /api/v1/code/repositories/{alias}/status` 接受 `expect_commit` 和经 URL 编码的 JSON 数组 `required_paths`。`code.repo.status` 操作接受同名字段，直接传数组。请求核验时，远程 CLI 会根据返回状态核对仓库 ID 或别名、预期提交、路径分类和就绪结果，缺失或不一致时会报错。注意 HTTP 服务的 URI 长度上限。
+
+`repo graph` 在包含焦点文件的最具体目录根中查询，返回 `projection_source` 和 `documents_examined`。`details.hop_distance` 给出节点到焦点的距离，每个非焦点节点至少保留一条连接边。遍历允许双向查找，输出保留原始关系方向。节点数最多为 `min(node_limit, edge_limit + 1)`。若 `truncated` 为真，不能据此断言关系不存在。输入超出预算时请缩小到内容完整的目录，见[仓库图谱限制](../02-capabilities/08-code-repository-basics.md)。
+
+`repo query --kind callees` 保留首条。若上限至少为 2，且前几条全是同一多行调用者范围内未绑定的调用，末项可以显示一个置信度更高的已解析目标。放宽上限后请按路径和字节范围核对同一调用，位置序号可能变化。
+
+`repo context` 以第一次混合检索的提交、作用域和过滤条件为准，合并定义、符号和已编写的业务映射。从前至多三个候选中提取不同的检索名，按引用、调用者、被调用者和导入关系展开，每个名称和每种关系最多取四条候选，每个上下文包同时最多查询两路。字节预算只影响证据包裁剪。需要更多候选时，单独运行 `repo query` 并指定关系、路径与 `--limit`。内联 `kind:` 和 `name:` 只筛选入口。后续查询按关系和符号名展开，沿用语言、路径、内联路径子串和生成文件限制。遇到同名符号先核对所属类型与路径。`impact_hints` 只能作为排查线索。业务上下文、入口、引用、图路径、提示和代码片段按紧凑 JSON 共用字节预算，外层元数据和诊断单列。`--no-code` 清空每条命中的代码片段及 `code_excerpts` 列表。`edge_target_hint` 可能含有接收者表达式及其参数。对外分享前，请检查这些提示、路径、符号名和业务定义中的敏感信息。裁剪尽量保留不同类型的证据，并随图路径删除对应提示。图路径优先覆盖各个方向，因此顺序可能与分数不同。首条出向边没有目标绑定时，若同一次查询、同一文件与多行调用者范围内存在置信度更高且具备符号标识的已解析调用，可优先展示该调用。此选择保留原始分数和解析状态。扩大检索范围前先检查 `budget`、`truncated` 和 `diagnostics`。查询仅读取已提交事实，不读取工作区词汇表，也不启动索引。
+
+查询单个未限定的函数名时，`callers` 用被调用端的名称匹配，`callees` 用调用端的名称匹配。若当前过滤范围内有直接命中，签名参数或复合名称中的同名片段只能获得词法匹配分数。低位仍可能出现这些补充结果。请核对边的实际方向和目标，特别是在查询短名称时。
+
+Java 工厂方法返回接口时，`repo query --kind callees` 可能同时给出原始未解析调用和标有 `inferred` 的实现候选。候选的字节与行范围指向方法定义。核对接口、类声明和实际调用后再判断分派。
+
+预算紧张时，若 `related_symbols` 中唯一的引用与已解析调用者对应同一次调用，`repo context` 可以把精确调用行放入该调用者的 `impact_hints[].call_site_line_range`，为出向调用留出空间。`line_range` 仍是外围调用者的范围，`graph_paths[].byte_range` 仍指向调用位置。这个可选字段缺失时，先查独立引用，必要时用 `repo query --kind references` 核对。
+
+当首轮混合检索命中数达到请求上限，同时前三条中有同一检索名对应不同的规范符号标识时，后续查询按顺序执行，避免多个宽范围读取同时占用资源。`diagnostics` 会报告这一决定。其他请求最多并发两路。两种方式使用相同的投影种类、顺序和数量上限。
+
+筛选入口时，同一符号的文本命中可能因得分较高而排在声明之前。若有相同符号快照标识和规范标识的直接结构化声明，先给出该声明。只在同一文件、同一提交、同一新鲜度且均无降级的记录间调整位置。检索分数保留原值。仅凭短名称相同不会触发调整。
+
+证据包超出字节预算时，先删减 `code_excerpts`。如果仍超限，`related_symbols` 中仅含文本回退和可选词法匹配的窗口，在行号和字节范围都覆盖同一快照、同一文件的结构化引用时优先让出空间。该规则要求两条记录的新鲜度一致且均无降级。预算充足时保留这些窗口，其他命中仍受整个证据包的大小限制。
 
 `repo query --query` 支持内联过滤标签，例如 `kind:function`、`lang:rust` 或 `language:rust`、`path:storage`、`name:query`。未知 `prefix:value` 会保留为普通检索文本。查询内 language filter 与显式 `--language` 取交集；`kind` 和 language 收窄 SQL 候选，`path` 和 `name` 在打分后、截断前过滤命中。`name:` 匹配符号 identity 和 SBOM 包 identity，不匹配任意 excerpt 文本。
+
+本地、`--remote` 和 MCP 使用相同的查询条件。每类内联过滤最多 256 个不同值，值的 UTF-8 字节合计最多 16,384 字节。超过上限会拒绝请求。远程查询时，核对返回的 `request.query_language_filters`、`query_kind_filters`、`query_path_substrings` 与 `query_name_substrings`。未指定的空列表可以省略。
 
 `repo feature-flags` 读取索引阶段写入的配置驱动特性开关图事实，默认列出所选 repository scope 内的开关、配置来源和代码使用关系；`--query` 只做名称、配置 key、路径或 excerpt 过滤。JSON 响应包含与 `repo query` 相同的 `freshness` 对象，包括 pending task、checkpoint cursor、index lag、stale/degraded reason，以及返回 feature-flag usage 文件的 direct-source-read paths。抽取器识别环境变量、config/settings key、布尔配置声明，以及 OpenFeature、LaunchDarkly、Unleash 等常见 SDK evaluation 调用。它不会同步 provider 控制面的状态、策略、segment 或 rollout variant。该命令不会在查询时扫描全仓库源码；新增或修正开关抽取逻辑后，需要重新 `repo index` 或 `repo update` 才能看到新事实。
 

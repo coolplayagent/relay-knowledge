@@ -6,7 +6,3 @@ pub(in crate::code::parser) fn definition_kind(node_kind: &str) -> Option<&'stat
         _ => None,
     }
 }
-
-pub(in crate::code::parser) fn is_call_node(node_kind: &str) -> bool {
-    node_kind == "call"
-}

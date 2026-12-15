@@ -143,6 +143,76 @@
       ]
     },
     {
+      "id": "agent_context_no_code_direction_and_snapshot",
+      "repository": "agent_workflow_fixture",
+      "objective": "competitive_capability",
+      "guardrail": true,
+      "max_tool_calls": 1,
+      "max_source_reads": 2,
+      "max_output_chars": 16000,
+      "max_context_chars": 1600,
+      "min_evidence_hits": 2,
+      "max_text_fallback_ratio": 0.0,
+      "max_total_duration_ms": 3000,
+      "steps": [
+        {
+          "id": "bounded_call_directions",
+          "command": "context",
+          "query": "build_context_packet",
+          "freshness": "wait-until-fresh",
+          "language_filters": ["rust"],
+          "path_filters": ["src"],
+          "limit": 8,
+          "max_context_bytes": 4800,
+          "include_code": false,
+          "required_relationships": ["caller", "callee"],
+          "context_hit_limit": 8,
+          "max_rank": 5,
+          "expected": [
+            {"path": "src/context.rs", "edge_kind": "call", "edge_resolution_state": "unresolved"},
+            {"path": "src/orchestrator.rs", "edge_kind": "call", "edge_resolution_state": "unresolved"}
+          ]
+        }
+      ]
+    },
+    {
+      "id": "agent_context_exact_call_site_under_pressure",
+      "repository": "agent_workflow_fixture",
+      "objective": "competitive_capability",
+      "guardrail": true,
+      "max_tool_calls": 1,
+      "max_source_reads": 1,
+      "max_output_chars": 16000,
+      "max_context_chars": 1600,
+      "min_evidence_hits": 2,
+      "max_text_fallback_ratio": 0.0,
+      "max_total_duration_ms": 3000,
+      "steps": [
+        {
+          "id": "precise_call_site_and_both_directions",
+          "command": "context",
+          "query": "mean_evidence_score",
+          "freshness": "wait-until-fresh",
+          "language_filters": ["rust"],
+          "path_filters": ["src"],
+          "limit": 8,
+          "max_context_bytes": 3584,
+          "required_relationships": ["caller", "callee"],
+          "required_call_site": {
+            "path": "src/lib.rs",
+            "target": "mean_evidence_score",
+            "line_range": {"start": 5, "end": 5}
+          },
+          "context_hit_limit": 8,
+          "max_rank": 3,
+          "expected": [
+            {"path": "src/lib.rs", "edge_kind": "call", "edge_resolution_state": "resolved", "edge_target_hint": "mean_evidence_score"},
+            {"path": "src/lib.rs", "edge_kind": "call", "edge_resolution_state": "resolved", "edge_target_hint": "evidence_total"}
+          ]
+        }
+      ]
+    },
+    {
       "id": "agent_config_freshness_trace",
       "repository": "agent_workflow_fixture",
       "objective": "competitive_capability",

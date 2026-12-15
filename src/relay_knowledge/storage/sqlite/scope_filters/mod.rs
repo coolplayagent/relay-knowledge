@@ -83,22 +83,7 @@ fn cxx_header_filter_allows(path: &str, language_id: &str, filter: &str) -> bool
     filter == "cpp" && language_id == "c" && path.to_ascii_lowercase().ends_with(".h")
 }
 
-pub(super) fn path_matches_filter(path: &str, filter: &str) -> bool {
-    let filter = normalize_path_filter(filter);
-    if filter == "." {
-        return true;
-    }
-    !filter.is_empty() && (path == filter || path.starts_with(&format!("{filter}/")))
-}
-
-pub(super) fn normalize_path_filter(filter: &str) -> &str {
-    let mut filter = filter.trim_end_matches(['/', '\\']);
-    while let Some(stripped) = filter.strip_prefix("./") {
-        filter = stripped;
-    }
-
-    filter
-}
+pub(super) use crate::domain::{normalize_path_filter, path_matches_filter};
 
 #[cfg(test)]
 mod mod_tests;

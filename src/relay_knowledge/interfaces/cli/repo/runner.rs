@@ -409,12 +409,9 @@ pub async fn run_repo(
                 format,
             )
         }
-        RepoCommand::Status { alias } => {
+        RepoCommand::Status(request) => {
             let response = service
-                .code_repository_status(
-                    selector(alias, "HEAD", Vec::new(), Vec::new(), format)?,
-                    context,
-                )
+                .code_repository_status(request, context)
                 .await
                 .map_err(|error| CliError::api_failed(error, format))?;
 

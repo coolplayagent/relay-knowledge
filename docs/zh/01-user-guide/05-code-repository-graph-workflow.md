@@ -106,6 +106,8 @@ relay-knowledge repo status repo --format json
 
 ## 5.4 符号与关系查询
 
+同一行可有多次调用，例如 `step(x) + step(y)`。用 `repo query --kind references` 找调用位置，用 `callers` 或 `callees` 复核方向、目标和解析状态。在同一快照、同一路径中，按 `byte_range` 区分两处选择器。偏移从 0 开始，按 UTF-8 字节计，结束位置不包含在内。请直接读取该提交的文件内容，保留原始换行。`line_range` 可能覆盖整个调用函数。定向查询优先保留不同摘录窗口，再用剩余额度补充窗口内的其他位置，返回数量不能当作调用总数。
+
 短类型名调用查询使用已索引的结构化类和直接成员归属：`--query B --kind callers` 汇总指向 B 自身、构造函数和直接成员方法的调用边，`--kind callees` 汇总这些成员发出的调用边。结果保留具体调用方/被调用方法及调用位置。例如 `A.main` 调用 `B.process()` 后，查 B 的 callers 返回 `main calls process`；查 A 的 callers 不会因为 A 出现在调用文本中而误返回这条出边。已匹配的类没有对应方向的边时返回空，不通过全文搜索扩大结果。
 
 该聚合入口适用于下方能力矩阵中具有类型归属结构的语言，限短类型名和 `callers`/`callees`，名称区分大小写。持久化归属区分语言与模块身份，嵌套类型和成员内局部函数不归入外层类型。继承方法和动态分派不作猜测。未解析的出向调用保留原状态。路径过滤约束调用位置，因此调用者可以位于类型定义文件之外；限定名称查询保持原有行为。
@@ -137,6 +139,8 @@ relay-knowledge repo query repo --query retry_policy --kind callees --format jso
 relay-knowledge repo query repo --query crate::retry_policy --kind imports --format json
 relay-knowledge repo query repo --query serde --kind sbom --format json
 ```
+
+对于包含空格的完整名称，例如 Markdown 标题，可以运行 `repo query repo --kind symbol --query "Build and test" --format json`。没有限定名语法时，查询先在当前作用域按完整名称查找。名称没有命中、过滤后无结果或窗口不足时，仍会用全文检索补充候选。需要按概念或主题搜索时使用 `hybrid`。
 
 Agent 也可以把结构化过滤标签直接写进 `--query`，例如
 `--query "kind:function,method lang:rust path:storage name:query search_code"`。
@@ -252,7 +256,7 @@ relay-knowledge repo index repo --ref main --format json
 relay-knowledge repo update repo --base main --head HEAD --format json
 ```
 
-增量路径读取 `git diff --name-status --find-renames -z`，只重建新增、修改、复制、重命名或类型变化的文件。删除和重命名源路径会从 cloned base index 移除，rename lineage 会保留为 tombstone。
+增量路径读取 `git diff --no-ext-diff --raw --no-abbrev --find-renames -z`，只重建新增、修改、复制、重命名或类型变化的文件。删除和重命名源路径会从 cloned base index 移除，rename lineage 会保留为 tombstone。
 
 成功发布后，retention 会保留 active scope 与最近两个成功发布时间窗口的并集（窗口通常已包含 active）、最近一次成功增量的 predecessor、active worktree overlay 的 clean base，再加每个未完成 task 的 target/base 与 repository-set member pin。一个旧 scope 会先原子标成 `retiring` 并退出查询，再由 durable GC job 分阶段删除代码图事实、FTS/search document、software projection、checkpoint、workspace state 和 scope metadata；每个 maintenance transaction 只推进一个 scope-GC phase，该 phase 在受影响的应用表之间合计最多删除 512 个物理行。同 tree commit 复用内容图，并使用每仓 256 条的 commit alias 窗口。完成态 task 历史按每仓库 128 条 succeeded 和 64 条 failed/dead-letter/cancelled 限制，同时保留每个 retained scope 的最新 success。`repo status` 报告 GC phase/progress/error；被淘汰的历史 ref 必须用 full `repo index` 重建。
 
@@ -427,7 +431,17 @@ Shell 内置命令名先静态解码，引号、拼接和转义形式使用相�
 
 跨文件绑定限于同一授权仓库快照，并要求显式导入、类型或语言原生模块证据。环境变量和属性键保持独立命名空间，不能仅凭相同拼写连接不同代码语言的符号。动态键、外部提供方、重赋值、遮蔽、不支持的封装和解析深度耗尽必须作为未解析或不完整证据处理。`analysis_complete=false` 阻止不存在性结论。默认值描述已观察到的静态证据，不预测运行时值。例如，字符串 `"false"` 经 Python `bool` 或 JavaScript `Boolean` 转换为 `true`，经 C# `bool.Parse` 解析为 `false`。
 
-代码事实版本 `config-registry-v56-portable-evidence-source-io-isolation-v1` 要求通过持久化仓库索引任务重建旧索引。延迟查询索引计划升级为版本 5，保留 v4 的类型归属和语言/文件索引，追加配置身份、配置来源键及 caller/callee 身份索引（序号 19–22）；已有 v1–v4 检查点恢复时继续验证原有前缀。CLI、HTTP 和 MCP 继续复用同一服务合同和配置查询预算。
+代码事实版本 `config-registry-v56-portable-evidence-source-io-isolation-v1-rust-qualified-calls-v1-okf-v1-call-sites-v6` 要求通过持久化仓库索引任务重建旧索引。v5 也需要重建，以便准确记录长函数片段的实际范围，并在文件预算内补充调用位置所在的源码窗口。即使 Git 提交未变，也应运行 `repo status repo --expect-commit <完整提交号> --format json` 复核。发布状态可能为 `fresh`，同时 `readiness.reasons` 包含 `invalid_scope`。确认注册范围及现有任务后，用 `repo index repo --ref <完整提交号>` 在授权范围内重建，再次检查。
+
+Rust 的 `emit!()` 与 `emit()` 可以同时存在。读 `edge_target_hint` 区分 `emit!`、`pkg::emit!` 和 `emit`。字节范围只标出宏名本身，路径和感叹号保留在提示中。同一文件里较早出现且在作用域内的无条件 `macro_rules!` 定义可以提供目标。带路径的宏或来自其他文件的宏调用保留未解析状态，不能据此推断同名函数被调用。
+
+Python 的 `client.fetch()` 只有一个调用位置，字节范围只覆盖 `fetch`。查看 `edge_target_hint` 识别接收者。对 `callbacks[choose()]()` 可报告内部调用 `choose()`，外层实际执行哪个回调需要另行确认。
+
+同名函数先用 `repo query --kind definition` 核对所属类和声明范围，再用相同的 `--ref` 和 `--path` 查看 `--kind callees`。同一个文件也可能有多个类的同名方法。若结果只有 `text_fallback` 等文本证据并且没有符号 ID，先在该提交读取完整声明。若调用范围不属于目标方法，继续检查其他候选。若已知所属类，两个查询都可使用带类名的检索词，例如 `--query 'lang:python Pump.run'`。先核对 `canonical_symbol_id` 的完整末级名称，再按声明范围确认调用。
+
+Rust 调用点在 `target_hint` 中保留接收者。搜索 `new` 可能找到 `Vec::new()`，不能据此把调用归到本地同名构造函数。应核对所属类型、文件和声明范围。详见[调用提取规则](../03-architecture-specs/12-tree-sitter-extraction-and-incremental-indexing.md)。
+
+延迟查询索引计划升级为版本 5，保留 v4 的类型归属和语言/文件索引，追加配置身份、配置来源键及 caller/callee 身份索引（序号 19–22）。已有 v1–v4 检查点恢复时继续验证原有前缀。CLI、HTTP 和 MCP 继续复用同一服务合同和配置查询预算。
 
 ### 跨文件证据与限制
 

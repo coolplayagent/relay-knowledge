@@ -2,14 +2,91 @@ use std::collections::BTreeMap;
 
 use rusqlite::{Connection, params_from_iter, types::Value};
 
-use crate::{domain::IndexedRepositoryDocument, storage::StorageError};
+use crate::{
+    domain::{IndexedRepositoryDocument, IndexedRepositoryGraphInput, MAX_OKF_PROJECTION_BYTES},
+    storage::StorageError,
+};
 
 use super::code_query_scope::{normalize_path_filter, path_matches_filter};
 
-const MAX_DOCUMENT_FILES: usize = 2_048;
-const MAX_DOCUMENT_BYTES: usize = 8 * 1_024 * 1_024;
-const MAX_DOCUMENT_PATH_FILTERS: usize = 256;
+const MAX_DOCUMENT_FILES: usize = IndexedRepositoryGraphInput::MAX_DOCUMENT_FILES;
+const MAX_DOCUMENT_BYTES: usize = IndexedRepositoryGraphInput::MAX_DOCUMENT_BYTES;
+const MAX_PROJECTION_FILES: usize = 16_384;
+const MAX_PROJECTION_BYTES: usize = 16 * 1_024 * 1_024;
+const MAX_DOCUMENT_PATH_FILTERS: usize = IndexedRepositoryGraphInput::MAX_PATH_FILTERS;
 const DOCUMENT_BYTE_BUDGET_EXHAUSTED: &str = "repository document byte budget exhausted";
+
+/// Keep the reverse-link search complete within the selected bundle. A
+/// partial prefix would make a missing backlink indistinguishable from none.
+pub(super) fn read_graph_input_in_snapshot(
+    connection: &Connection,
+    source_scope: &str,
+    bundle_root: &str,
+) -> Result<IndexedRepositoryGraphInput, StorageError> {
+    let roots = [bundle_root.to_owned()];
+    let predicate = SqlPathPredicate::new(&roots)?;
+    if let Some(rows) = read_projected_rows(connection, source_scope, &predicate)? {
+        return Ok(IndexedRepositoryGraphInput::Projections(rows));
+    }
+
+    // A mixed or pre-upgrade scope must use the same read transaction.
+    read_indexed_markdown_in_snapshot(
+        connection,
+        source_scope,
+        &roots,
+        MAX_DOCUMENT_FILES,
+        MAX_DOCUMENT_BYTES,
+    )
+    .map(IndexedRepositoryGraphInput::Documents)
+}
+
+fn read_projected_rows(
+    connection: &Connection,
+    source_scope: &str,
+    predicate: &SqlPathPredicate,
+) -> Result<Option<Vec<(String, String)>>, StorageError> {
+    let mut sql = String::from(
+        "SELECT file.path, file.okf_projection_v1
+         FROM code_repository_files file
+         WHERE file.source_scope = ? AND file.language_id = 'markdown'
+           AND EXISTS (SELECT 1 FROM code_repository_chunks chunk
+                       WHERE chunk.source_scope = file.source_scope AND chunk.path = file.path)",
+    );
+    let mut values = vec![Value::Text(source_scope.to_owned())];
+    predicate.append_sql(&mut sql, &mut values, "file.path");
+    sql.push_str(" ORDER BY file.path ASC LIMIT ?");
+    values.push(Value::Integer((MAX_PROJECTION_FILES + 1) as i64));
+    let mut statement = connection.prepare(&sql)?;
+    let mut rows = statement.query(params_from_iter(&values))?;
+    let mut projections = Vec::new();
+    let mut remaining = MAX_PROJECTION_BYTES;
+    while let Some(row) = rows.next()? {
+        if projections.len() >= MAX_PROJECTION_FILES {
+            return Err(StorageError::InvalidInput(
+                "repository graph projection file budget exhausted, narrow the bundle path".into(),
+            ));
+        }
+        let encoded = row.get_ref(1)?;
+        if encoded == rusqlite::types::ValueRef::Null {
+            return Ok(None);
+        }
+        let text = |value: rusqlite::types::ValueRef<'_>| {
+            value.as_str().map(str::len).map_err(|_| {
+                StorageError::InvalidInput("invalid repository graph projection text".into())
+            })
+        };
+        let size = text(encoded)?;
+        let path_bytes = text(row.get_ref(0)?)?;
+        if size > MAX_OKF_PROJECTION_BYTES || size.saturating_add(path_bytes) > remaining {
+            return Err(StorageError::InvalidInput(
+                "repository graph projection byte budget exhausted, narrow the bundle path".into(),
+            ));
+        }
+        remaining -= size + path_bytes;
+        projections.push((row.get(0)?, row.get(1)?));
+    }
+    Ok(Some(projections))
+}
 
 #[cfg(test)]
 pub(super) fn read_indexed_markdown(

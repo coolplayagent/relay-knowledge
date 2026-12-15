@@ -51,6 +51,7 @@ pub(in crate::code) fn parse_indexed_file(
         parse_status::record_file_status(
             build,
             parse_status::FileStatusInput {
+                document: None,
                 path,
                 file_id: &file_id,
                 language_id: language.map_or("unknown", |spec| spec.id),
@@ -72,6 +73,7 @@ pub(in crate::code) fn parse_indexed_file(
         parse_status::record_file_status(
             build,
             parse_status::FileStatusInput {
+                document: None,
                 path,
                 file_id: &file_id,
                 language_id: language.map_or("unknown", |spec| spec.id),
@@ -89,6 +91,7 @@ pub(in crate::code) fn parse_indexed_file(
         parse_status::record_file_status(
             build,
             parse_status::FileStatusInput {
+                document: None,
                 path,
                 file_id: &file_id,
                 language_id: "unknown",
@@ -115,6 +118,16 @@ pub(in crate::code) fn parse_indexed_file(
         parse_status::record_file_status(
             build,
             parse_status::FileStatusInput {
+                // The lexical window may omit backlinks or end mid-link.
+                // Reuse only the admitted, complete UTF-8 blob for OKF. A
+                // missing projection invokes the lossless legacy read guard.
+                document: if language.id == "markdown"
+                    && bytes.len() <= crate::domain::IndexedRepositoryGraphInput::MAX_DOCUMENT_BYTES
+                {
+                    std::str::from_utf8(bytes).ok().map(|source| (source, None))
+                } else {
+                    None
+                },
                 path,
                 file_id: &file_id,
                 language_id: language.id,
@@ -214,6 +227,7 @@ pub(in crate::code::parser) fn parse_syntax_file(
     super::records::bind_call_receivers(
         root,
         input.content,
+        input.language.id,
         &output.symbols,
         &mut output.references,
     )?;
@@ -253,6 +267,7 @@ pub(in crate::code::parser) fn parse_syntax_file(
     parse_status::record_file_status(
         build,
         parse_status::FileStatusInput {
+            document: Some((input.content, Some(&parsed))),
             path: input.path,
             file_id: input.file_id,
             language_id: input.language.id,
@@ -335,6 +350,7 @@ fn collect_vue_script_facts(
     super::records::bind_call_receivers(
         root,
         input.content,
+        embedded_language.id,
         &output.symbols,
         &mut output.references,
     )?;

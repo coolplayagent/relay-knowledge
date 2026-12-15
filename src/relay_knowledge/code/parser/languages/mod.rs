@@ -59,13 +59,10 @@ pub(super) fn is_call_node(language_id: &str, node_kind: &str) -> bool {
         "javascript" | "jsx" => javascript::is_call_node(node_kind),
         "ini" | "json" | "markdown" | "properties" | "toml" | "yaml" => false,
         "kotlin" => kotlin::is_call_node(node_kind),
-        "php" => php::is_call_node(node_kind),
         "python" | "starlark" => python::is_call_node(node_kind),
-        "ruby" => ruby::is_call_node(node_kind),
         "rust" => rust::is_call_node(node_kind),
         "scala" => scala::is_call_node(node_kind),
         "sql" => sql::is_call_node(node_kind),
-        "swift" => swift::is_call_node(node_kind),
         "typescript" | "tsx" => typescript::is_call_node(node_kind),
         _ => false,
     }
@@ -178,7 +175,10 @@ pub(super) fn language_manual_call(
     node: Node<'_>,
 ) -> Option<(String, SyntaxRange)> {
     match language_id {
+        "php" => php::manual_call(content, node),
+        "python" if node.kind() == "type_alias_statement" => python::assignment_call(content, node),
         "sql" => sql::manual_call(content, node),
+        "swift" => swift::manual_call(content, node),
         _ => None,
     }
 }

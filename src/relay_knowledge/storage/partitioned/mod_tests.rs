@@ -781,6 +781,7 @@ fn task_seed(source_scope: &str) -> crate::storage::CodeIndexTaskSeed {
 
 fn snapshot(source_scope: &str) -> CodeIndexSnapshot {
     let file = RepositoryCodeFileRecord {
+        okf_projection_v1: None,
         repository_id: "repo".to_owned(),
         source_scope: source_scope.to_owned(),
         file_id: "file".to_owned(),

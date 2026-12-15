@@ -85,9 +85,13 @@ Agent kind 选择复用现有产品 kind，而不是新增一套 MCP taxonomy。
 
 `relay_retrieve_context` 返回带 `indexes`、`index_cursors`、`index_refresh` 和 `context_pack.provenance_trace` 诊断的 GraphRAG context，便于 agent 在信任派生 context 前检查 BM25、semantic、vector、scoped cursor lag、cited evidence、visited-but-uncited context、ranking contributions、stale/degraded 状态和授权裁剪。
 
-`relay_repository_graph` 在执行前分别用 MCP access policy 校验 node limit 与 edge limit。任一 limit 省略时，有效默认值取产品默认值（`100` 个 node、`200` 条 edge）与 `RELAY_KNOWLEDGE_MCP_MAX_LIMIT` 中的较小者。对该工具而言，`RELAY_KNOWLEDGE_MCP_MAX_CONTEXT_BYTES` 限制完整紧凑 JSON `structuredContent` 的 UTF-8 字节数，计入 metadata、scope、回显 request、nodes、edges 与 truncation 状态；外层 MCP 文本摘要、`isError` 与 JSON-RPC envelope 不计入。其有界裁剪先保留 focus node，移除可选 details 与大体积回显 filter，再保留 node 前缀以及两端 node 都仍存在的 edge。如果连包含 focus 的最小 structured content 都无法容纳，工具返回通用 `limit_exceeded`，不会把所有超限都归因于 focus node。
+`relay_repository_graph` 在执行前用 MCP 访问策略分别校验节点和边的上限。未指定时，使用产品默认值（100 个节点、200 条边）与 `RELAY_KNOWLEDGE_MCP_MAX_LIMIT` 中的较小者。
 
-Repository-graph 投影与输出序列化/裁剪分别运行在四 permit 的 blocking-worker 边界后，准入等待有界。Tool timeout 或 cancellation 只会停止等待响应，不能强制取消已经启动的 blocking worker；该 worker 可以在后台完成并在返回前继续持有 permit，因此 timeout 后活跃 blocking 并发不会无界扩张。
+`RELAY_KNOWLEDGE_MCP_MAX_CONTEXT_BYTES` 按完整 `structuredContent` 的紧凑 JSON 计算 UTF-8 字节数，包括元数据、作用域、回显请求、节点、边和截断标记。外层 MCP 文本摘要、`isError` 和 JSON-RPC 信封不计入。裁剪先移除可选详情和较大的回显过滤条件，保留焦点、`hop_distance` 和 `resolution_state`。每个新增节点必须与一条最短连接边共同放入预算。只有两个端点均已保留且字节充足，才会加入其他边。最小结构化响应仍超限时返回 `limit_exceeded`。
+
+若 `truncated` 为真，缺少来源标识、目标提示或提取标记可能是响应裁剪所致。可在原提交和原目录根下减小深度或节点数，用 CLI 对照后再作判断。详见[图谱输入和遍历限制](../02-capabilities/08-code-repository-basics.md)。
+
+图谱投影和响应序列化各使用独立的 4 个阻塞工作名额，均限制准入等待时间。请求超时或取消会停止等待响应。已经启动的工作线程在执行完毕前继续占用名额，以保持并发上限。
 
 `relay_code_query`、`relay_code_feature_flags` 和 `relay_codebase_view` 返回与 CLI 和 Web 相同的代码图谱 freshness 对象，包括 `freshness.state`、`freshness.index_lag`、`freshness.pending`、`freshness.cursor` 和 `freshness.direct_source_read_required`。当响应要求直接读取源码时，agent 必须遵循 `freshness.agent_instructions`，并在使用 stale 图谱证据处理变化文件前验证 `freshness.direct_source_read_paths`。代码库理解视图返回 `nodes`、`edges`、`sections`、`evidence` 和预算截断元数据；section narrative 只是由 evidence id 支撑的派生说明，不会写回图谱事实。
 

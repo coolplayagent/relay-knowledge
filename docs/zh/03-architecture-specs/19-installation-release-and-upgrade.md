@@ -32,7 +32,7 @@
 - Release archive attestation 使用生成的 `checksums.txt` 作为 subject manifest，使 GitHub artifact attestation 覆盖用户本地校验的同一批 archive digest。
 - CLI 新版本发现使用可配置双源：GitHub Releases 和 crates.io。检测必须走 `env`、`paths`、`net::http` 边界，继承代理、TLS、timeout 和 runtime cache 策略；普通命令只能提示稳定新版，不能静默替换二进制。
 - GitHub Releases 包含从 `skills/relay-knowledge-cli` 构建的 `relay-knowledge-cli-skill-<tag>.tar.gz` skill 产物；其版本跟随 `Cargo.toml`，并会以数字 semver 写入生成后的 `SKILL.md` metadata。GitHub Release 产物包含根目录 `README.md`，并在 `assets/` 下内置 Linux x64 和 Windows x64 二进制，要求 agent 在匹配平台的内置二进制通过 `version --format json` 校验时优先使用它。只有内置二进制不可用、宿主 Linux glibc 低于内置 asset baseline，或用户明确要求系统安装版本时，agent 才回退到 `PATH`。配置 `CLAWHUB_TOKEN` 时，workflow 会向 ClawHub 发布相同版本的指令与 references，但不嵌入二进制，因为 ClawHub 要求单文件小于 10 MB；缺少 asset 时会按既有路径解析已校验的 GitHub Release 或 crates.io 安装。该 skill-over-CLI 产物与 MCP 协议打包分离。
-- Skill 产物包含 workflow reference，以及 Draft 2020-12 的 `knowledge-map.schema.json`、`codespec-map.schema.json`、`business-glossary.schema.json`。Metadata gate 解析全部三个 schema，保护 Knowledge Map v4 的 map/shard/redirect branch 与 recent-history bounds、CodeSpec 强类型目录根、Business Glossary v1 bounds、代表性正反例和未知字段兼容策略。GitHub Release archive 必须显式包含全部 schema；基于目录的 ClawHub 发布自动包含相同 reference。Schema 接受不能替代 `map validate`，也不授权直接编辑生成 artifact。
+- 发布流程检查 Skill 源码中的快照与图谱指南 `references/evidence-workflows.md` 非空，并确认归档中含有该文件。Skill 产物还包含 Draft 2020-12 的 `knowledge-map.schema.json`、`codespec-map.schema.json`、`business-glossary.schema.json`。Metadata gate 解析全部三个 schema，保护 Knowledge Map v4 的 map/shard/redirect branch 与 recent-history bounds、CodeSpec 强类型目录根、Business Glossary v1 bounds、代表性正反例和未知字段兼容策略。GitHub Release archive 必须显式包含全部 schema。基于目录的 ClawHub 发布自动包含相同 reference。Schema 接受不能替代 `map validate`，也不授权直接编辑生成 artifact。
 
 Knowledge Map schema rollout 受 release gate 约束。PR CI 同时使用当前源码 binary 与 crates.io 最新 stable binary 校验仓库 map，并把完整结果发布为 artifact。低于 `1.1.17` 的 stable reader 无法读取可见的 v4 CodeSpec 与 Knowledge map 且源码版本更高时记录为 `staged_pending_reader_release`；源码与 stable 同版本不兼容时以 `incompatible_same_version` 硬失败。stable 达到 `1.1.17` 后，任何不兼容都必须使门禁失败。后续 writer schema 只有在上一 stable reader 已能接受时才可成为默认格式。该门禁只诊断，不会重写仓库 map，也不会静默升级已安装 binary。
 
@@ -264,6 +264,16 @@ Partitioned upgrade recovery 不能把 receipt 存在本身当成 eligibility �
 
 ## 5. 升级与回滚
 
+使用 `--remote` 时建议先升级服务端。旧客户端可能把 `lang:`、`kind:`、`path:` 与 `name:` 条件拆到独立字段，旧服务端重新解析剩余文本时会丢失条件。新版服务端兼容两种表示，新客户端也保留原始查询。升级后对同一提交比较本地和远程的过滤字段、符号 ID 和字节范围。仅修复过滤条件传递无需重建索引，调用事实格式升级仍需按下文检查。
+
+SQLite 打开数据库时检查 `code_repository_files.okf_projection_v1`，在旧库及代码分片中幂等添加这个可空文本列。升级前按正常服务流程备份。已有行保留 SQL NULL，打开数据库时不重新解析 Markdown，也不发起后台扫描。新的解析批次写入该字段，增量克隆复制该字段。JSON `null` 表示已检查且不是概念，SQL NULL 表示该目录需走有界的旧版源文读取路径，混合快照同样处理。[图谱输入预算](../02-capabilities/08-code-repository-basics.md) 与输出大小分别生效。
+
+升级前保留原二进制和一致的数据备份。升级后即使 Git 提交未变，旧索引仍可能显示 `fresh`。先用 `repo status <alias> --expect-commit <完整提交号> --require-path <目标文件> --format json` 检查。新版本保留 Rust 调用的限定路径，并用预算内的完整 Markdown 生成 OKF 投影。旧索引的事实版本不匹配时会返回 `invalid_scope` 和 `readiness.ready=false`。确认注册范围和目标提交，等已有任务结束后再用 `repo index <alias> --ref <完整提交号>` 重建已授权范围。等待持久化任务完成并复查就绪结果，再用 `repo graph` 检查 `projection_source`。只有当前事实版本的已完成作用域才可能直接复用。
+
+如需为大型历史目录填充新数据，可在独立配置的数据目录内为已授权来源建立全量索引，验证后通过正常服务管理流程切换，保留旧目录以便回滚。禁止编辑检查点或并发重建。必要时恢复旧版本与升级前的备份。安装程序、服务路径、默认网络访问和卸载行为保持不变。
+
+请求就绪检查时，CLI 和服务端都需要支持该功能。普通状态查询和旧 JSON 仍可读取。手工构造 Rust 结构体时，需补齐可选文件投影、状态就绪字段、图谱输入诊断字段和 `CodeGraphImpactHint.call_site_line_range`。旧 JSON 缺少该行范围时按 `None` 读取。升级不会自动恢复已进入死信状态的任务。先查明并解决故障原因，再发起新的已授权索引请求。
+
 源路径 I/O 隔离升级为文件诊断增加可空 `io_json`，为 checkpoint 增加默认零的 `processed_path_count`，为 scope GC 任务增加可空归属列 `source_replan_task_id`。旧诊断保持可读，旧 checkpoint 保留按文件计数的解释。未发布 filesystem session 的清理中断后，在所属任务的当前租约下续跑，完成后才切换快照身份。备份须将清理状态与任务、checkpoint 一致保存；分片模式还须包含 catalog 与 shard 数据库。`source-io-isolation-v1` 事实身份阻止不兼容旧 scope/checkpoint 被当作当前索引复用，应使用正常索引命令重建。二进制/数据库回滚使用升级前运行目录备份。本次变更不重置死信，也不改变安装目录。
 
 数据库快速打开检查会校验这三个新列，即使现有 schema marker 已是当前版本。缺列时先执行兼容迁移，再开放查询或索引；升级后的重开保留原有诊断、checkpoint 与 GC 行，并使用兼容默认值。
@@ -431,7 +441,19 @@ schema marker 9 同时增加类型归属检查点游标。打开旧数据库时�
 
 v56 portable-evidence 升级持久化可选的调用字节范围；旧 JSON 和 ATTACH 导入的旧 SQLite 快照默认保持未知。查询索引计划 v5 保留 v4 的前 19 个单元，在序号 19–22 追加配置身份/键及 caller/callee 身份索引。配置绑定身份采用事务内倒排表：插入、替换、更新、增量复制和附加数据库导入从有界元数据生成绑定，删除同步移除绑定。查询按索引身份定位，避免逐条扫描全部元数据 JSON；2 秒及 2,000,000 SQLite 步数预算保持不变。
 
-合并后的事实身份为 `config-registry-v56-portable-evidence-source-io-isolation-v1`。仅具有此前 portable evidence 或路径 I/O 隔离能力的作用域都必须重建。检查点同时保留类型归属游标和已处理路径计数；旧快照导入时缺失的调用字节范围与 I/O 诊断保持未知。启动检查直接调用共享 SQLite schema 检视函数确认 marker 表是否存在，保持 marker 模块既有的行数预算。
+`call-sites-v3` 修复了将匿名闭包内的末尾名称当作外层调用目标的问题。从 `call-sites-v2` 升级时也需要按下述方式重建索引。定向查询保留一个高置信度目标的规则只影响读取。
+
+`call-sites-v4` 区分 Rust 宏和普通调用。升级自 v3 的索引也要重建。核对同一提交时，带路径的宏可能新增调用边，旧版指向同名函数的宏可能变为未解析。用调用位置、带 `!` 的目标提示和定义种类核对变化。
+
+`call-sites-v5` 统一 Python 方法调用的位置，修正计算结果的错误目标，并恢复赋值接收者中的调用。升级自 v4 时也需重建。核对同一源码时，方法名范围和接收者提示应同时保留，重复边数量应下降。
+
+`call-sites-v6` 将长函数的检索片段范围限定在实际保留的源码内。符号仍覆盖完整声明。在每文件的预算内，索引还会为未覆盖的函数后段保留源码窗口，供定向调用查询定位。v5 的旧片段可能把缺失的函数后段算在正文范围里。升级后先用 `repo status <alias> --expect-commit <sha> --format json` 检查 `readiness`。遇到 `invalid_scope` 时，用 `repo index <alias> --ref <sha>` 在授权范围内完成一次持久化重建。检查原提交、必要路径和诊断，确认任务完成后再复用。片段和全文记录数可能增加，BM25 数值可能变化。本次调整不涉及数据库结构迁移。回滚时可使用与旧程序匹配的备份，或在独立目录用旧程序重建。
+
+索引进度 JSON 新增可选的 `phase_timings_ms`。旧响应可以省略，回滚时读者应忽略未知字段。Rust 调用方用结构体字面量构造 `CodeIndexProgressSummary` 时需给 `phase_timings_ms` 赋值 `None` 或沿用默认值。计时本身无需数据库迁移或重建，下面的重建条件来自事实版本。
+
+合并后的事实身份为 `config-registry-v56-portable-evidence-source-io-isolation-v1-rust-qualified-calls-v1-okf-v1-call-sites-v6`。此前所有事实版本的作用域均需重建，包括同时支持 portable evidence 和路径 I/O 隔离的索引。检查点同时保留类型归属游标和已处理路径计数。旧快照导入时缺失的调用字节范围与 I/O 诊断保持未知。启动检查直接调用共享 SQLite schema 检视函数确认 marker 表是否存在，保持 marker 模块既有的行数预算。
+
+从更早的调用抽取版本升级时，调用数量也可能变化。升级后，Rust 实例方法的名称和完整接收者表达式使用同一处选择器，去除重复记录。PHP、Ruby、Swift 同时修正调用抽取。比较升级前后时应核对快照、文件完整性、选择器和目标，单看引用总数可能误判为丢失源码。
 
 schema marker 10 和一次性 portable evidence 迁移将旧事实标记 stale，通过持久化任务重建。迁移后若绑定表、触发器或清理索引缺失或不兼容，启动明确报错，不会在已发布事实之上静默创建空投影，也不会修改 writer 的租约和检查点。应恢复匹配的运行时备份，或在新运行时目录重新索引获准仓库后切换服务配置。二进制回滚使用相应升级前备份，或由所选版本在干净目录重建索引。
 

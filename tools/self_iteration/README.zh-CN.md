@@ -76,6 +76,12 @@ fast 的 `map_storage_regression_cases` 门禁要求 32 次相同 source 更新�
 software 阶段继续执行，要求完成 checkpoint 前报告 12,000 条 SDK 关系，
 同时兼容关系表保持 0 行。
 
+同一用例会重放已完成的带租约发布。SQL 跟踪要求最终读快照只查询一次 `software_global_status`。随后显式请求完整投影，核对状态、SDK 用法、实体和语句数量，防止发布阶段漏写数据或为获取状态再次加载全部明细。
+
+性能 CI 对三个生成仓库中实际构建的五份摘要检查 `progress.phase_timings_ms`。要求所有耗时是非负整数，分项和不超过本次 `workflow` 总耗时。高密度调用样本的冷建和增量均须测到引用分组、调用边和全文检索的耗时，标题样本须测到软件图谱发布时间。独立测试验证多页耗时先累计再取整。完整 CLI 计时仍用于预算门禁。
+
+额外的边界用例为两条全文文档分别预留一个和两个连续行号，检查前者在任何写入前失败，后者生成两个精确归属。软件图谱校验用例为 1,024 个实体复用输入标识与首个作用域，只有跨作用域的标识需要保存另一个作用域。
+
 ### 运行可观测性
 
 harness 会把实时进度写到 stderr，统一使用 `[self-iterate]` 前缀。每个子进程都会输出 `command start`、每 15 秒一次的 `command running` 心跳，以及带退出码和耗时的 `command done` 或 `command timeout`。评估阶段还会输出 profile、evaluation home、并发度、质量门禁 stage、仓库 workload 规模、repository-set workload 规模和最终 gate/case/command 计数。产品命令 stdout/stderr 仍捕获进 JSON 报告，长时间运行的 `fast` profile 不会处于无输出状态。
@@ -215,7 +221,7 @@ prompt 只注入有界摘要，长期迭代不会随历史长度线性填满 LLM
 | --- | --- |
 | 基础质量门禁 | 产品与 harness 的 `fmt --check`、Linux GNU glibc 2.28 baseline 策略门禁、`cargo build --release --bin relay-knowledge`、harness `cargo check`。 |
 | 产品 gate | `skill_metadata_policy_cases`、`business_knowledge_regression_cases`、`code_index_recovery_cases`、`code_index_health_isolation_cases`、`code_index_sqlite_lock_cases`，以及覆盖 index-worker 和强类型 CodeSpec/Knowledge map 的 CLI contract case。 |
-| 默认仓库 | `index_performance_many_files`、`index_performance_c_fragment`、`c_syntax_fixture`、`cpp_syntax_fixture`、`cross_language_syntax_fixture`、`typescript_syntax_fixture`、`nonstandard_layout_fixture`、`software_global_fixture`、`repository_map_graph_fixture`、`project_alias_fixture`、`relay_teams`、`leveldb_cpp`、`temporal_samples_go`、`temporal_sdk_go`。 |
+| 默认仓库 | `index_performance_many_files`、`index_performance_many_calls`、`index_performance_many_topics`、`index_performance_c_fragment`、`c_syntax_fixture`、`cpp_syntax_fixture`、`cross_language_syntax_fixture`、`typescript_syntax_fixture`、`nonstandard_layout_fixture`、`software_global_fixture`、`repository_map_graph_fixture`、`project_alias_fixture`、`relay_teams`、`leveldb_cpp`、`temporal_samples_go`、`temporal_sdk_go`。 |
 | 默认取样 | 普通仓库默认取前 8 条 query case，并始终保留显式 `guardrail=true` case。 |
 | repository-set | 默认保留 `temporal_go_workspace` 的 2 条跨仓门槛 case。 |
 | semantic/vector | 默认运行 1 条 guardrail query。 |
@@ -234,9 +240,10 @@ prompt 只注入有界摘要，长期迭代不会随历史长度线性填满 LLM
 | `skill_metadata_policy_cases` | 拒绝把 Windows 命令或资产示例放进 bash/POSIX code fence，保证 agent-facing 指令保持 shell-specific。 |
 | CLI contract case | 验证 agent 可见 help 暴露 `repo index-worker`，验证 idle worker 与 streaming worker 输出可解析 JSON，并保护强类型 CodeSpec/Knowledge map 的 help、校验、目录过滤、保留路由、有序 v4 shard 路由和 recent-only 历史边界。 |
 | `code_index_recovery_cases` | 同时验证不可分割的 delta 单文件在首轮进入 dead letter，且失败前或失败后提交的修复任务均在同一固定预算下发布，保留此前发布状态与失败审计。覆盖过期 task lease 恢复、旧 worker 完成拒绝、attempt-budget dead-letter、checkpoint batch 续租、每个 durable finalization step 的执行前后续租边界、有界 finalization-step 推导、query-index subphase 从下一 unit 恢复，以及 writer lock 获取后拒绝 caller 传入的陈旧续租观测时间。其 `code_index_task_` case 还要求超限 worktree overlay 先克隆不可变基线、把 dirty delta 划分为确定性的有界批次、在批次间 lease takeover 后精确续跑，并持久化准确的多批收据。同一 gate 继续冻结 v3 17-slot plan 与 grouped reference-search v2：cleanup/discover/build page count、occurrence-to-group 聚合、exact manifest、rollback/reopen replay、公平完整 occurrence expansion，以及带 v2 budget clamp 的 leased v1 restart。Retired query-index unit 1 不得重新创建或自动删除、既有同名 shape 继续严格校验、v1/v2 cursor 不得跳过物理 unit 1 且 token version 必须跨 writer quantum 保留，并且每个 fresh Restart 即使只有单 path，也只能在 empty owner 上预建 chunk unit 13/14、同时继续延后全部其他 heavy index。该 gate 在所有 non-smoke profile 中运行，包括 fast 与 performance-focused evaluation。 |
-| `code_index_persistence_performance_suite` | 作为隔离的 `fast` stage 运行，timeout 为 120 秒，key budget 为 30,000 ms。直属 owner 与 SQLite trace 要求 1,025 条 reference、symbol、chunk 在默认 1,024-row 上限下各只使用两条受界 base statement；runtime variable-limit 边界测试强制各 owner 的精确单行下限；rollback/replay 测试保留 checkpoint、staging、FTS 与 fence ownership。Search-document trace/EQP 会在高位 raw orphan 之后跨越 runtime-clamped 1,024-document flush 边界，要求恰好两次主 FTS insert、每个 flush 一次带 equality constraint 的 `INT64_MAX` 点查，固定 12/6/5-variable 对应两行/单行/拒绝边界，拒绝 constructor 或 flush 执行任何 `max(rowid)` aggregate，并保持 post-insert FTS/metadata interval 精确。Grouped reference-search 测试禁止 nullable-range SQL，要求首条页/续页均使用 indexed keyset，证明 length-only lazy scan 会在 payload fetch 前拒绝超大 cursor，要求每个已接纳页面只点查最后一个 durable cursor，并以 SQLite VM-step measurement 证明 returning UPSERT 在不改变 page cap 的前提下移除了重复的 discovery-page grouped scan。其 build-page trace 还要求 1,025 个已接纳 group 只使用一条有序主 FTS `INSERT ... SELECT` 与一条 metadata insert，同时继续保护规范空字段内容和写入前 `INT64_MAX` 拒绝。普通 `finalizing:resolve_references:v1` 测试覆盖 multi-row keyset page、两条 control row 与完整记录 byte accounting、带每页 name/path cache 的 length-only owner probe、精确 budget 边界、rollback/reopen/fence replay，以及不随 hot symbol 尾部增长的 VM work。1,025 行 call-only 页面必须执行零 payload 点查和零 owner update、推进 exact count/cursor，且只点查末游标；专属 call-target 测试继续保护 stale-binding 校验。 |
+| `code_index_persistence_performance_suite` | 作为隔离的 `fast` stage 运行，timeout 为 120 秒，key budget 为 30,000 ms。直属 owner 与 SQLite trace 要求 1,025 条 reference、symbol、chunk 在默认 1,024-row 上限下各只使用两条受界 base statement；runtime variable-limit 边界测试强制各 owner 的精确单行下限；rollback/replay 测试保留 checkpoint、staging、FTS 与 fence ownership。Search-document trace/EQP 会在高位 raw orphan 之后跨越 runtime-clamped 1,024-document flush 边界，要求恰好两次主 FTS insert、每个 flush 一次按待写入数量计算的 `rowid > INT64_MAX - N` 范围检查，固定 12/6/5-variable 对应两行/单行/拒绝边界，拒绝 constructor 或 flush 执行任何 `max(rowid)` aggregate，并保持 post-insert FTS/metadata interval 精确。Grouped reference-search 测试禁止 nullable-range SQL，要求首条页/续页均使用 indexed keyset，证明 length-only lazy scan 会在 payload fetch 前拒绝超大 cursor，要求每个已接纳页面只点查最后一个 durable cursor，并以 SQLite VM-step measurement 证明 returning UPSERT 在不改变 page cap 的前提下移除了重复的 discovery-page grouped scan。其 build-page trace 还要求 1,025 个已接纳 group 只使用一条有序主 FTS `INSERT ... SELECT` 与一条 metadata insert，同时继续保护规范空字段内容和写入前的整批连续行号容量检查。普通 `finalizing:resolve_references:v1` 测试覆盖 multi-row keyset page、两条 control row 与完整记录 byte accounting、带每页 name/path cache 的 length-only owner probe、精确 budget 边界、rollback/reopen/fence replay，以及不随 hot symbol 尾部增长的 VM work。1,025 行 call-only 页面必须执行零 payload 点查和零 owner update、推进 exact count/cursor，且只点查末游标；专属 call-target 测试继续保护 stale-binding 校验。 |
 | `code_index_health_isolation_cases` | 验证 no-language-filter 仓库更新时 health 查询有界，`repo query --freshness allow-stale` 能读取最新已提交 scope。 |
 | `code_index_sqlite_lock_cases` | 保护重复进程 SQLite lock 避免、active-task 复用和不同 task fingerprint 的并发 claim。 |
+| `configuration_scan_work_suite` | 在 `fast` 的库准备步骤后执行，超时 120 秒，诊断预算 30 秒。长行没有目标 API 时，引号检测次数应为零。行首和行号需覆盖 CR、LF、CRLF 及 UTF-8 边界。用 128 KiB 长行和另一行交替查询 8,192 次，已缓存的注释及无注释结果都不得重复解析。再访问第三行验证淘汰次序。 |
 | `bm25_hierarchy_build` | 在独立 stage 中用 `cargo test --no-run` 编译并链接精确的 `--lib --all-features` test target。1,200 秒硬超时与现有 root Rust gate 上界一致，可覆盖干净环境的冷构建，不依赖预热，也不允许无限等待；该 preparation gate 没有 latency budget，不产生 BM25 性能结论。 |
 | `bm25_hierarchy_suite` | 在 Cargo build lock 已释放后的下一独立 stage 运行，保留原有 120 秒执行超时和 30 秒 non-key whole-suite 诊断预算；因此该指标只包含 Cargo freshness 检查与 50 条确定性产品测试，不包含冷编译/链接，超过 30 秒只影响诊断/评分，并不单独形成硬 gate 失败。测试保护 `simhash10-topical4-indexed-scope64-partition-ascii-subset128b-256t-a1-docidlen1-v4` 合同：一个 synthetic 4,096-document production-write/query-path fixture 保证 Recall@10 至少 0.9，并把 planned-MATCH result domain 从 768 行减到 448 行；同 v4 routed/flat score parity、selected-document/coarse-score bound、在 SQL scope 保持权威的同时用一个 `graph_bm25 MATCH` 对 business term、zero-weight scope64 token 与 scope-qualified group token 求交、hidden rank 与 rowid-sidecar hydrate、有界 persisted-DF probe、version-leading unscoped historical index、可观察 oversized-label degradation 与 fuzzy-posting bound，以及带 durable owner/expiry、phase/cursor、semantic/vector plan、128-document/4-MiB/8,192-label/8,192-link transaction budget、oversize-document isolation warning、companion-read pause、fence/swap/rollback 的可续跑 shadow rebuild。移除任一 invariant 都会在不依赖 wall-clock timing 的情况下失败。448/768 result-domain invariant 不是 posting scan、VM step 或 query-latency measurement；该 gate 不证明自然语料 recall/performance、equal-score cutoff 的确定 membership 或整个 hybrid pipeline 的 end-to-end bound。 |
 | syntax 与 layout fixture | 保护 external import unresolved metadata、C/C++ 可恢复 parser error、非顶层 `src/` 布局、project alias 复用同一 indexed scope 和 source/text fallback 底线。 |
@@ -252,13 +259,43 @@ software lifecycle projection 先在 SQLite 中用当前支持的 manifest、CI/
 若要调整默认子集，可设置：
 
 ```bash
-RELAY_KNOWLEDGE_SELF_ITERATION_FAST_REPOS=index_performance_many_files,index_performance_c_fragment,c_syntax_fixture,cpp_syntax_fixture,cross_language_syntax_fixture,typescript_syntax_fixture,nonstandard_layout_fixture,software_global_fixture,project_alias_fixture,relay_teams,leveldb_cpp,temporal_samples_go,temporal_sdk_go
+RELAY_KNOWLEDGE_SELF_ITERATION_FAST_REPOS=index_performance_many_files,index_performance_many_calls,index_performance_many_topics,index_performance_c_fragment,c_syntax_fixture,cpp_syntax_fixture,cross_language_syntax_fixture,typescript_syntax_fixture,nonstandard_layout_fixture,software_global_fixture,project_alias_fixture,relay_teams,leveldb_cpp,temporal_samples_go,temporal_sdk_go
 RELAY_KNOWLEDGE_SELF_ITERATION_FAST_CASE_LIMIT=12
 RELAY_KNOWLEDGE_SELF_ITERATION_FAST_REPO_SETS=temporal_go_workspace
 RELAY_KNOWLEDGE_SELF_ITERATION_FAST_REPO_SET_CASE_LIMIT=2
 ```
 
+默认 `fast` 和性能 CI 包含 `index_performance_many_calls`。它在独立目录生成 128 个 Rust 文件，每个文件重复调用 16 个目标共 320 次，最后一个函数尾部再调用一次独立目标。冷索引限时 10,000 ms，注册加索引限时 11,000 ms。可选的 `cold_index_min_reference_count` 要求 summary、checkpoint 与 status 的引用计数完全一致，本样本下限为 40,961。CI 还要求发布 128 个文件且无降级。更新后的三个查询核对变更文件与未变文件尾部的调用目标、解析状态、源码摘录以及重复引用的检索结果。
+
+配套的 `generated_incremental_fixture` 取值为 `index_performance_many_calls_delta_v1`，替换前 64 个文件的第一个目标函数体。它只适用于 `index_performance_many_calls_v1`，且不得同时配置 `incremental_changes`。历史复用限时 12,000 ms，CI 要求准确读取 64 个 blob 并解析 64 个文件。`incremental_min_reference_count` 要求摘要、检查点、发布状态中的引用计数相同且至少为 40,961。`incremental_min_batches` 要求变更集至少分两批提交，进度与同一任务的增量回执必须一致。外层检查点还包括基线克隆批次。该样本用于暴露逐页重复复制、计算摘要或重新分批的开销。
+
+同组的持久化性能测试还会核对原始差异跨缓冲区时的路径上限、多工作线程解析与串行解析的结果和顺序。`code_index_persistence_performance_suite_pipe_events_wake_before_backoff` 直接验证已就绪的管道通知、断开连接、绝对截止时间和子进程退出检查的退避上限，无需依赖调度器的唤醒精度。
+
+默认 `fast` 和性能 CI 的 `index_performance_many_topics` 生成 256 份 Markdown，每份 256 个标题。冷建预算为 15,000 ms，含注册为 16,000 ms。`cold_index_min_symbol_count` 要求摘要、检查点和发布状态中的符号计数一致且至少为 65,536。CI 核对准确数量、零降级、首条软件主题和末条标题符号。持久化测试另要求整次主题投影只准备一次写入语句，输入从 1,025 增至 8,193 行时 SQLite 执行的指令数须低于原来的十倍。
+
+仅冷建的报告把计数直接保存在 `index_summary` 中。标题样本要求 `indexed_file_count` 和 `progress.checkpoint_file_count` 都等于 256、`symbol_count` 等于 65,536 且 `degraded_file_count` 为零。有增量步骤的报告分别从 `index_summary.cold.summary` 和 `index_summary.incremental.summary` 读取计数。
+
+`code_index_persistence_performance_suite` 同时检查连续和交错作用域的访问计划、每页全文文档与归属计数、普通引用按行号写回、跨页重复分组、稀疏类型归属、按名称解析导入、按文件缓存调用方以及标识符缓冲区复用。大文件用例以 512 个符号的预算覆盖 4,096 个调用位置，要求调用方列表只执行 8 次。只跑这三组索引样本时，在仓库根目录使用以下命令，其他性能门禁仍然生效。
+
+```bash
+cargo build --manifest-path tools/self_iteration/Cargo.toml --bin relay-knowledge-self-iterate
+cargo build --release --bin relay-knowledge
+RELAY_KNOWLEDGE_SELF_ITERATION_FAST_REPOS=index_performance_many_files,index_performance_many_calls,index_performance_many_topics \
+RELAY_KNOWLEDGE_SELF_ITERATION_FAST_REPO_SETS=__index_performance_ci_only__ \
+tools/self_iteration/target/debug/relay-knowledge-self-iterate evaluate \
+  --workspace . --profile fast --categories performance --use-current-candidate \
+  --jobs 4 --repo-jobs 1 --query-jobs 2 --command-timeout-seconds 300
+```
+
 `full` 和 `exhaustive` 额外运行 `index_performance_wide_mixed_files`，生成 2048 个 Rust 目标文件和跨 shard bridge 查询。其 finalize 后 guardrail 会在 bridge path 上执行真实 `references` 查询 `rk_wide_target_2047`；fixture 为同一 grouped identity 提供两个 occurrence，focused storage test 则要求确定性完整展开。每个仓库索引完成后，harness 都会针对固定 ref 执行只读 `repo scope preview`；preview 的精确 `selected_file_count`、repository/alias、requested/resolved ref、tree hash 及 path/language filter 必须与索引返回的 task、summary、checkpoint、scope 和 fresh status 全部一致；冷 full index 同时强制 `task.state=succeeded`、`checkpoint.state=completed` 及精确 committed/status 计数。harness 还会把固定父 Git tree 的原始条目数记录为独立诊断证据，但不会把它当作 selected count 上界：父 tree 会把 gitlink 记成一个条目，而授权的索引范围可能展开子模块内容。该 Git 观测经过 evaluation 全局命令 limiter，且 timeout 上限为 120 秒；普通 filesystem source 会记录 `source_kind=filesystem` 且不提供 raw Git count，不会因此失败。显式声明的 `expected_file_count` 会保留，若与 preview 的精确 selected count 冲突则硬失败，不会被观测值覆盖。生成式性能仓库随后创建包含修改、新增和删除文件的第二个提交并执行 `repo update`；incremental completion 要求 succeeded task 与精确 summary/scope/status count 和 identity，同时保留 changed-path/blob-read/parse budget。合法的已完成 incremental response 可以不返回 `checkpoint`；fenced durable-clone path 返回 checkpoint 时，它必须 completed、属于精确 target scope，并证明完整 selected target count。Delta 成本不再从 scope-wide checkpoint counter 推断，而由 task-bound `incremental_summary` receipt 精确保存 base identity 与 changed-path/blob-read/parse metrics。checkpoint payload 只暴露 repository 与 scope identity，没有 commit/tree 字段，因此 commit/tree identity 会在 scope、task、summary 和 status 之间强制校验。报告记录 `*_cold_index_ms`、`*_cold_register_index_ms`、`*_incremental_index_ms` 和 query p50/p95/max。
+
+性能门禁还会重开增量克隆任务并接管过期租约。以相反顺序排列引用主键和文件名，检查每个已准入页的写入顺序，然后确认接管后的调用和引用分组只在解析后生成，且目标调用 ID、引用分组、全文检索文档和归属数量完全一致。乱序主键测试还会检查引用正文校验的查询计划与 SQLite 步数。混合文档页必须继续拒绝缺少精确归属的旧调用，即使这些调用最终由新作用域重新计算。
+
+`code_index_persistence_performance_suite_fenced_pages_share_one_immutable_delta` 检查连续 128 个分页请求是否共享同一份只读快照与摘要，核对摘要与旧版逐字节序列化一致，并验证旧存储接口仍收到租约。接管测试还会在同一提交下替换一个文本块，要求拒绝续写且游标和已写行数不变。
+
+`code_index_persistence_performance_suite_clone_next_cursor_fits_without_rescans` 对 2,049 行做一次有序扫描。第 2,048 行连同新游标超出 1 字节时，检查点应停在第 2,047 行。预算多出 1 字节后应完整接受第 2,048 行。两次测试都只允许一次精确游标测量，并核对排除数、引用总数和首尾行号。
+
+`code_index_persistence_performance_suite_delta_pages_reuse_verified_partition_and_seek_paths` 覆盖已排序与乱序变更集、重复路径、前缀相同的路径和多字节文件名。各页应共用已校验的分批边界，任一预算变化都要拒绝复用。对 16,384 条有序记录选取其中两条时，检查路径的次数必须少于 40 次。
 
 所有带 fence 的 clean incremental run 都使用 durable clone，因此即使 base 能装入 direct transaction，生成式性能仓库仍会执行同一恢复路径。Task-bound receipt 必须让 delta metrics 跨 clone 到 `indexing` finalization 及 response loss 保持不变；后续 task 采用相同 content 时则返回既有 neutral no-work summary。Benchmark CI 继续把 `index_performance_many_files` rail 固定在 3,000 ms，并要求精确 3 changed paths、2 blob reads、2 parsed files、succeeded task/completed checkpoint 与 named persistence gate。Full/exhaustive 继续把 `index_performance_wide_mixed_files` 固定在 5,000 ms，并保持同样的 2-read/2-parse 上限。Legacy fact proof 缺失或为零时可以走类型化 full staging，但不能被计作 incremental pass 或 target write。
 
@@ -266,13 +303,39 @@ RELAY_KNOWLEDGE_SELF_ITERATION_FAST_REPO_SET_CASE_LIMIT=2
 
 隔离是单轮内部的测量与磁盘生命周期边界，不替代共享状态覆盖。配置 `isolated_index_home=true` 的仓库会在唯一 run home 下获得一个子 home；harness 收集完 commands、cases、metrics 与内存 report 后删除它，只有显式传入 `--keep-workdirs` 才保留，评估报错时也会清理。创建与递归清理要求 run/isolation/home 每级都是非 symlink 目录，并满足 canonical direct-parent containment。repository-set member 若申请隔离会在配置合并后被拒绝，因为 overlay 必须从本轮公共 home 读取全部成员。小型 LevelDB 与 OpenTelemetry set 仍在同一个全新 run 内共享状态，用于保留顺序与 overlay 覆盖，但不会把状态带到下一轮。
 
-`.github/workflows/benchmark-checks.yml` 会先在计时 workload 外构建 release 产品，避免把 hosted runner 的冷编译器波动误报为索引延迟；随后在 pull request 上运行 1024 文件性能 fixture，断言 JSON 报告选择了 `target/release/relay-knowledge` 且增量 build gate 通过，再从同一报告直接验证冷任务/checkpoint 已完成、三路径增量 delta、两文件 blob/parse 预算、完成性命令和三项延迟预算。
+`.github/workflows/benchmark-checks.yml` 在计时前构建 release 产品。CI 从 JSON 报告中核对所选可执行文件、增量构建门禁、冷建和增量完成性、查询结果、读取解析计数与耗时预算。1,024 文件样本变更 3 个路径并读取 2 个 blob。40,961 次调用样本变更 64 个路径，验证回执覆盖多个变更批次。
 
 ### coding-agent 工作流门禁
 
+六个智能体工作流中包括一个限定路径和语言、预算为 4,800 字节的 `--no-code` 上下文包。结果必须同时保留调用者与被调用者证据，`code_excerpts` 列表和每条命中的 `excerpt` 字段必须为空。所有上下文步骤逐项核对仓库 ID、作用域、提交与树，重算各类证据的紧凑 JSON 字节数，并将影响提示与图路径逐条配对。检查覆盖排名前缀以外的命中，未解析的目标保持为线索。
+
+调度回归检查同时要求首轮结果已满且前三条包含同名的不同规范符号，才将后续并发降至一路。未满的结果集、同一符号的重复命中及窗口外的冲突仍允许两路。
+
+持久化性能套件另设一个高分文本命中排在低分声明之前的反例。只保留一个入口时必须保留真实声明。空间充足时，两条记录都保留，其他符号的位置和扩展名称不变。
+
+另一个用例在 3,584 字节内查询 `mean_evidence_score`，同时检查两条已解析的调用边和 `src/lib.rs` 第 5 行的入向调用。`required_call_site` 指定路径、调用目标和精确行范围。允许调用者提示直接携带该范围，也允许同一字节位置的独立引用提供该范围。只有外围函数范围时检查失败。
+
+这两个用例都指定 `max_text_fallback_ratio: 0`。参与指标统计的命中只要有一次文本回退，用例和关键指标预算就会同时失败。CI 还核对报告中的上限和值都等于零。工作流的最大值允许为零，运行时的耗时预算仍要求正数。`--no-code` 只控制片段输出，其他场景可以保留文本回退证据。
+
+fast 的 `code_index_persistence_performance_suite` 还禁止在读取 2,049 份投影时读取分块正文，要求能找到最后一行的反向链接。该组用例同时检查扩展名称去重、关系方向、拒绝不完整文件前缀，以及在软件投影阶段之间重新打开受栅栏保护的会话。关键指标仍使用原有的 30 秒预算。
+
+快速持久化套件还发布一段包含 98 个 Rust 路径调用的代码，所有调用使用相同的成员名。要求两个调用点解析到同一本地固有实现成员，96 个外部接收者保留完整限定提示且没有目标 ID。另一用例把条数限制为两条，检查调用者与被调用者的顺序。同一次出向查询中，调用者范围相同且置信度更高的已解析目标可作为首条出向证据。该用例核对目标身份、分数、排序及影响提示与路径的对应关系。两项检查使用已有套件预算。
+
+`code_index_persistence_performance_suite_java_factory_candidates_use_scoped_lookups` 在同一类型下放入 16,384 个无关方法，另在范围外放入 160 个同名方法。查询必须在 20,000 个 SQLite 虚拟机执行步骤以内仅返回获准范围内的实现候选。独立用例检查包、归属、接口可见性和生成文件限制。
+
+`code_index_persistence_performance_suite_exact_call_names_outweigh_fts_fragments` 在包含精确端点和 16 个近似名称的两个 Rust 文件上验证出入两个方向。相邻名称、重复调用和签名参数不能挤掉精确端点。范围仅包含近似名称时，全文候选必须继续按原规则参与排序。
+
+`code_index_persistence_performance_suite_same_line_calls_keep_distinct_selector_bytes` 从 PHP、Ruby、Swift 源码生成 96 条调用事实，核对 SQLite 发布后的每个半开字节区间和三个定向查询。每行重复调用同一函数，源码含多字节字符与 CRLF 换行。遗漏任意一次调用或把参数、声明计为调用都会导致失败。
+
+另两个快速用例核对 96 个 Rust 链式及泛型方法选择器，并验证相同调用者的第二次调用不能挤掉其他目标。独立单测还覆盖增大引用查询上限后触发文本补查的情况。
+
+`code_index_persistence_performance_suite_markdown_covers_links_beyond_the_lexical_window` 在 512 KiB 的多字节文本后放置围栏代码示例和正文链接。OKF 投影必须只包含正文链接且不截断。词法分块仍须遵守原有上限，文件须保留 `text_only` 大小诊断。
+
+`code_index_persistence_performance_suite_projection_rechecks_lease_after_wal_conflict` 使用第二个 SQLite 连接，在读取作用域之后、生命周期阶段获取写锁之前提交变更。租约有效时，当前尝试必须完成发布。第二个连接使租约过期时，旧尝试必须停在生命周期阶段的检查点。
+
 `--categories agent_workflows` 会运行 `cases/agent_workflow_targets.json` 中的确定性端到端 coding-agent 场景。fixture 覆盖定义定位、one-call `repo context` 打包、跨语言影响追踪、配置到文档追踪和 freshness policy 检查。每个场景执行有界 `repo query` 或 `repo context` 步骤；当期望证据缺失、context/output 超过预算、需要读取的唯一源码文件过多、text fallback 在证据包中过高、工具调用数过多，或总查询延迟超过阈值时失败。
 
-PR benchmark workflow 会以 `agent-workflow-regression` job 运行该 category，并通过 `RELAY_KNOWLEDGE_SELF_ITERATION_FAST_REPOS=agent_workflow_fixture` 将运行范围限制到生成式 fixture。evaluation 结束后，workflow 要求四个 `(repository, case_id)` observation 精确齐全且不重复，确认该 category 已选择而非跳过，并要求 agent metric 非空；任一 gate、case 或 agent workflow metric budget 失败都会让 CI 失败，因此空 observation 不能真空通过。该 CI 门禁不使用 score-vs-history 的采纳决策。这样能控制 CI 成本，同时覆盖 agent-facing 行为。
+PR benchmark workflow 会以 `agent-workflow-regression` job 运行该 category，并通过 `RELAY_KNOWLEDGE_SELF_ITERATION_FAST_REPOS=agent_workflow_fixture` 将运行范围限制到生成式 fixture。evaluation 结束后，workflow 要求六个 `(repository, case_id)` observation 精确齐全且不重复，确认该 category 已选择而非跳过，并要求 agent metric 非空。任一 gate、case 或 agent workflow metric budget 失败都会让 CI 失败，因此空 observation 不能真空通过。该 CI 门禁不使用 score-vs-history 的采纳决策。这样能控制 CI 成本，同时覆盖 agent-facing 行为。
 
 ### category 聚焦
 
@@ -377,7 +440,7 @@ and (
 | 跨语言语法 fixture | 覆盖 C 调 C++、C++ 调 C、Go cgo 调 C、Rust FFI 调 C，让默认 fast 不依赖额外大仓也能验证多语言调用图。 |
 | 额外多语言 fixture | 覆盖 Python、JavaScript、TypeScript/TSX、Go、Java、Rust、Bash、C#、Kotlin、PHP、Ruby、Scala 和 Swift；矩阵见 `docs/zh/05-benchmarks/07-multilingual-syntax-self-iteration-evaluation.md`。 |
 | repository-set targets | 注册每个成员为 `scope=all` 仓库，创建显式 `repo-set`，刷新跨仓 overlay，再运行 `repo-set query`；case 可要求具体 member、source_scope、路径、行号和 excerpt 证据。 |
-| 冷索引与增量索引性能 targets | `repository_index_performance_targets.json` 配置冷索引 `index_budget_ms`/`register_index_budget_ms`、增量 `incremental_index_budget_ms`、完成性证据和 delta 读/解析上限；默认 fast 包含 1024 文件 fixture，`full`/`exhaustive` 还包含 2048 文件 wide fixture。 |
+| 冷索引与增量索引性能 targets | `repository_index_performance_targets.json` 配置冷索引 `index_budget_ms`/`register_index_budget_ms`、增量 `incremental_index_budget_ms`、完成性证据和 delta 读/解析上限；默认 fast 包含 1,024 文件样本和 40,961 次调用样本，`full`/`exhaustive` 还包含 2048 文件 wide fixture。 |
 | Hierarchical BM25 算法 gate | `fast`、`full`、`exhaustive` 先运行不带指标预算的 `bm25_hierarchy_build` preparation gate，以 1,200 秒有界超时覆盖冷构建；随后独占运行 `bm25_hierarchy_suite`，保留原有 120 秒超时与 30 秒 non-key 诊断预算。固定 SQLite fixture 校验 v4 fingerprint/scope partition、同 schema flat parity、synthetic production-write/query-path Recall@10 >= 0.9 floor、planned-MATCH result-domain reduction、hard SQL authorization、single-FTS hidden-rank/rowid-hydrate shape、persisted-DF 与 65,536-posting admission bound、route-document `fts_rowid`/version/label-state invariant、version-leading global fallback index、可观察 oversized-label degradation 与 8,192-posting exhaustion、durable checkpoint takeover、全部四类 rebuild work budget、oversize-document isolation 与 bounded warning identity、当前 writer fence、companion-read pause、complete-reader activation 与 swap rollback。报告把 build preparation 与 whole-suite duration、捕获的 `BM25_WORK` 分开保留；这些都不是 query latency 或 FTS posting/VM-step work，equal-score cutoff membership、自然语料和整个 pipeline 的结论不属于该 synthetic gate。 |
 | 软件全域 ontology targets | `repository_software_global_targets.json` 运行全部兼容和类型化 `repo software` kind，检查 ontology version 1.0.0、projection schema 8、statement provenance 100% 完整、机器可读 OpenAPI provenance 以及关键禁止误分类。这些 case 位于 fast fixture，`--categories performance` 也会选中它们，使投影吞吐/查询预算与语义分类回归共同受保护，同时禁止在产品代码中加入仓库特判。 |
 | Repository Map 图谱 targets | `repository_map_targets.json` 把 8 个只读 CLI contract 与一个生成式 v4 仓库组合起来；4 个真实索引 case 覆盖内容寻址 root 授权、8 个 map topic/relationship 维度、孤儿隔离、跨维度 typed statement provenance，以及查询热路径不读 live source 的 combined software projection。 |
@@ -462,6 +525,8 @@ fast/performance 的 `code_index_persistence_performance_suite` 还执行 `type_
 fast/performance suite 新增有界接收者提示，以及含 1,100 组无关函数/命令的 Shell 导出索引用例。配置绑定展开使用持久化倒排身份，保留现有 SQLite 工作预算。
 
 同一 fast/performance 测试过滤器覆盖 cgo 目标预选：2,000 条同名 C 定义、10,000 次重复查询，同时检查内部链接、非 C 目标和大写 Go 扩展名。基于导入的 C++ 归属继续使用有界的页内证据缓存。
+
+在五份同名声明上调整输出上限，检查两种符号查询都保持相同顺序。定义查询用例检查同一行的多个声明，确保补查命中只合并到对应的符号。Rust 类型成员用例用 201 个同名方法验证过滤次序、候选上限与快照隔离。Rust 泛型声明用例排除闭包中的同名调用。Python 用例比对 129 处具名调用的引用与调用边。Rust 调用回归同时核对闭包与计算结果、发布后的 160 处宏与函数调用，以及结果上限从 1 到 6 时同一调用者的目标选择。用例名称与判定条件见[持久化性能门禁](../../docs/zh/05-benchmarks/12-elastic-index-budgets.md)。
 
 Java 限定静态调用回归使用精确归属候选及 AST 修饰符证明，拒绝变量/模式/静态导入遮蔽、继承重载猜测、跨语言同名和重复类型的同文件优先选择。Shell 与 cgo 边界测试拆为聚焦的子模块，遵守单文件 1,000 行限制。
 

@@ -7,6 +7,7 @@ use std::{
     io::{Read, Write},
     path::{Path, PathBuf},
     process::{ChildStderr, ChildStdin, ChildStdout, Command, Output, Stdio},
+    sync::mpsc,
     thread,
     time::{Duration, Instant},
 };
@@ -590,6 +591,36 @@ fn cat_file_batch_input(commit: &str, paths: &[String]) -> Vec<u8> {
     input
 }
 
+/// The reader can finish well before one process polling interval. Wait for
+/// its notification until EOF, then back off while the child actually exits.
+/// Closing stdout on its own never authorizes an unbounded wait for exit.
+#[derive(Default)]
+struct PipeWait {
+    exit_delay: Option<Duration>,
+}
+
+impl PipeWait {
+    fn next<T>(
+        &mut self,
+        reader: &mpsc::Receiver<T>,
+        deadline: Instant,
+        interval: Duration,
+    ) -> Result<Option<T>, mpsc::RecvError> {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if let Some(delay) = &mut self.exit_delay {
+            thread::sleep((*delay).min(remaining));
+            *delay = delay.saturating_mul(2).min(interval);
+            return Ok(None);
+        }
+        let event = reader.recv_timeout(remaining.min(interval));
+        if matches!(event, Err(mpsc::RecvTimeoutError::Timeout)) {
+            return Ok(None);
+        }
+        self.exit_delay = Some(Duration::from_micros(250).min(interval));
+        event.map(Some).map_err(|_| mpsc::RecvError)
+    }
+}
+
 fn command_output_with_stdin(
     mut command: Command,
     input: Vec<u8>,
@@ -614,9 +645,15 @@ fn command_output_with_stdin(
         .take()
         .ok_or_else(|| CodeIndexError::InvalidInput("child stderr is unavailable".to_owned()))?;
     let stdin_writer = thread::spawn(move || write_stdin_and_close(stdin, input));
-    let stdout_reader = thread::spawn(move || read_child_output(stdout));
+    let (notify, drained) = mpsc::sync_channel(1);
+    let stdout_reader = thread::spawn(move || {
+        let output = read_child_output(stdout);
+        let _ = notify.send(());
+        output
+    });
     let stderr_reader = thread::spawn(move || read_child_error(stderr));
     let deadline = Instant::now() + timeout;
+    let mut wait = PipeWait::default();
 
     let status = loop {
         if let Some(status) = child.try_wait()? {
@@ -641,7 +678,8 @@ fn command_output_with_stdin(
                 ),
             });
         }
-        thread::sleep(GIT_PROCESS_POLL_INTERVAL);
+        // The join below reports any reader panic or I/O error.
+        let _ = wait.next(&drained, deadline, GIT_PROCESS_POLL_INTERVAL);
     };
 
     let stdin_result = stdin_writer

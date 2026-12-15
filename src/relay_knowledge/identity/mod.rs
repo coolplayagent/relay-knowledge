@@ -28,6 +28,18 @@ impl StableHasher64 {
     }
 }
 
+/// Accepts streamed serialization so callers do not need a second copy of the input.
+impl std::io::Write for StableHasher64 {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        self.update(bytes);
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
 pub(crate) fn stable_hash64(bytes: &[u8]) -> u64 {
     let mut hasher = StableHasher64::new();
     hasher.update(bytes);

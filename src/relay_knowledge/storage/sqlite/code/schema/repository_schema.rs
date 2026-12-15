@@ -83,6 +83,7 @@ pub(super) fn initialize_repository_schema(connection: &Connection) -> Result<()
             parse_status TEXT NOT NULL,
             is_generated INTEGER NOT NULL DEFAULT 0,
             degraded_reason TEXT,
+            okf_projection_v1 TEXT,
             PRIMARY KEY (source_scope, path),
             FOREIGN KEY (repository_id) REFERENCES code_repositories(repository_id) ON DELETE CASCADE
         );

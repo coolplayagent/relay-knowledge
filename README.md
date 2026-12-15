@@ -189,6 +189,45 @@ service recovery path documented in
 [Code Repository Graph Workflow](docs/en/01-user-guide/05-code-repository-graph-workflow.md).
 Do not start unmanaged loops or competing writers.
 
+For an agent that needs a specific Git revision, check the published commit and
+exact files first. This example assumes the repository contains `src/lib.rs` and
+uses `jq` to stop on a missing or negative readiness result. Replace the example
+path with a file you need. Inspect `readiness.reasons` and `repo diagnostics`
+when a check fails. Plain `repo status` still reports the latest publication.
+
+```bash
+set -o pipefail
+commit="$(git -C /path/to/repository rev-parse --verify 'HEAD^{commit}')" || exit 1
+relay-knowledge repo status repository --expect-commit "$commit" \
+  --require-path src/lib.rs --format json | jq -e '.readiness.ready == true' || exit 1
+relay-knowledge repo context repository --query retry_policy \
+  --ref "$commit" --path src --limit 8 --max-context-bytes 8192 --format json
+```
+
+This version changes how the index records Rust calls such as `Cache::new()`
+and extracts OKF links from long Markdown files.
+`call-sites-v6` also corrects excerpt ranges in long functions. Indexes built
+with v5 or earlier can report `fresh` and still fail the check
+with `invalid_scope`. Rebuild the authorized scope with
+`repo index repository --ref "$commit"` and repeat the check. See the
+[upgrade and rollback guide](docs/en/03-architecture-specs/19-installation-release-and-upgrade.md).
+
+To locate a slow build, inspect `summary.progress.phase_timings_ms` in the
+`repo index` JSON output. `workflow` gives the worker total. `parse_and_write`
+counts the overlapping pipeline once. Compare `reference_groups` with
+`calls_and_search` for reference grouping and call edges including full-text
+search. Reuse, queued work and recovered receipts can omit timings. See the
+[build and incremental measurements](docs/en/05-benchmarks/15-code-index-build-performance-2026-12-14.md).
+
+For an inherent Rust method, use `repo query repository --kind definition --query 'lang:rust Cache::new' --ref "$commit" --format json`. Inspect the
+method's file and `type_owner` state independently of any calling edge.
+A resolved owner identifies the type declaration. It cannot establish which
+caller invoked the method. See [Rust member checks](skills/relay-knowledge-cli/references/evidence-workflows.md#distinguish-definitions-with-the-same-name).
+
+For linked Markdown, use `repo graph` with a committed focus file and an explicit
+bundle root. The [snapshot and evidence guide](skills/relay-knowledge-cli/references/evidence-workflows.md)
+explains graph limits, conflicting revisions and when to withhold a conclusion.
+
 Query a resident service without opening unrelated local state:
 
 ```bash

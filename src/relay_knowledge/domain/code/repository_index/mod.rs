@@ -15,19 +15,23 @@ use super::{
 };
 
 mod incremental_clone;
+mod progress;
 mod reference_resolution;
+mod resume;
 mod software_projection;
 mod source_outcomes;
 
 pub(crate) use self::incremental_clone::{
     CodeIncrementalClonePhase, code_incremental_clone, code_incremental_clone_state,
 };
+pub use self::progress::{CodeIndexPhaseTimings, CodeIndexProgressSummary};
 pub(crate) use self::reference_resolution::{
     CodeReferenceResolution, CodeReferenceResolutionQueryIndexRepair, CodeReferenceResolutionStage,
     code_reference_resolution, code_reference_resolution_cursor_digest,
     code_reference_resolution_query_index_repair,
     code_reference_resolution_query_index_repair_state, code_reference_resolution_state,
 };
+pub(crate) use self::resume::CodeIndexResumeStage;
 pub(crate) use self::software_projection::{
     CodeSoftwareProjectionPhase, SOFTWARE_PROJECTION_CHECKPOINT, code_software_projection_phase,
 };
@@ -945,24 +949,6 @@ pub struct CodeScopeRetirementJobStatus {
     pub updated_at_ms: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_error: Option<String>,
-}
-
-/// Coarse phase timing and counts reported by repository indexing.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub struct CodeIndexProgressSummary {
-    #[serde(default)]
-    pub io_skipped_file_count: usize,
-    #[serde(default)]
-    pub io_skipped_directory_count: usize,
-    pub git_file_count: usize,
-    pub blob_read_count: usize,
-    pub parsed_file_count: usize,
-    pub sqlite_write_count: usize,
-    pub skipped_file_count: usize,
-    pub degraded_file_count: usize,
-    pub batch_count: usize,
-    pub checkpoint_file_count: usize,
-    pub resource_budget: CodeIndexResourceBudget,
 }
 
 /// Result of applying a code index snapshot.

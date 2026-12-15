@@ -777,7 +777,11 @@ fn schema_open_does_not_backfill_legacy_edge_languages() {
             INSERT INTO code_repositories
             VALUES ('repo', 'fixture', '/tmp/repo', '[]', '[]', NULL, NULL, NULL, 'fresh',
                     0, 0, 0, 0, 0, NULL);
-            INSERT INTO code_repository_files
+            ALTER TABLE code_repository_files DROP COLUMN okf_projection_v1;
+            INSERT INTO code_repository_files (
+                repository_id, source_scope, file_id, path, language_id, blob_hash,
+                byte_len, line_count, parse_status, is_generated, degraded_reason
+            )
             VALUES ('repo', 'scope', 'import-file', 'src/lib.rs', 'rust', 'hash',
                     20, 1, 'parsed', 0, NULL);
             INSERT INTO code_repository_search (
@@ -790,6 +794,14 @@ fn schema_open_does_not_backfill_legacy_edge_languages() {
 
     initialize_code_schema(&connection).expect("schema should open without edge backfill");
     assert_eq!(edge_search_language(&connection), "");
+    let projection: Option<String> = connection
+        .query_row(
+            "SELECT okf_projection_v1 FROM code_repository_files WHERE source_scope = 'scope'",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(projection, None, "legacy facts must stay unprojected");
     assert!(
         !code_schema_migration_applied(&connection, "edge-search-language-ids-v1")
             .expect("legacy edge marker should remain absent")

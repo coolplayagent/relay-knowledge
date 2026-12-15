@@ -15,33 +15,17 @@ pub(in crate::storage::sqlite::code) fn page(
         ));
     }
     let transaction = connection.transaction()?;
-    let exists: bool = transaction.query_row(
-        "SELECT EXISTS(SELECT 1 FROM code_repository_scopes scope
-         WHERE scope.source_scope = ?1 AND scope.repository_id = ?2
-           AND scope.retiring = 0 AND scope.stale = 0
-           AND (scope.resolved_commit_sha = ?3 OR EXISTS (
-               SELECT 1 FROM code_repository_commit_scopes commits
-               WHERE commits.source_scope = scope.source_scope
-                 AND commits.repository_id = scope.repository_id
-                 AND commits.resolved_commit_sha = ?3)))",
-        params![
-            request.source_scope,
-            request.repository_id,
-            request.resolved_commit_sha
-        ],
-        |row| row.get(0),
-    )?;
-    if !exists {
-        return Err(StorageError::InvalidInput(
-            "diagnostic snapshot is unavailable or no longer published".into(),
-        ));
-    }
-    let mut scope_status = super::status::repository_scope_status_by_source_scope(
+    let scope_status = super::status::repository_scope_status_by_source_scope(
         &transaction,
         &request.source_scope,
+        Some(&request.resolved_commit_sha),
     )?
-    .ok_or_else(|| StorageError::InvalidInput("diagnostic snapshot is unavailable".into()))?;
-    scope_status.last_indexed_commit = Some(request.resolved_commit_sha.clone());
+    .filter(|status| !status.stale && status.repository_id == request.repository_id)
+    .ok_or_else(|| {
+        StorageError::InvalidInput(
+            "diagnostic snapshot is unavailable or no longer published".into(),
+        )
+    })?;
     let filters = serde_json::to_string(&request.path_filters)
         .map_err(|e| StorageError::InvalidInput(e.to_string()))?;
     let predicate = "source_scope = ?1 AND (json_array_length(?2) = 0 OR EXISTS (

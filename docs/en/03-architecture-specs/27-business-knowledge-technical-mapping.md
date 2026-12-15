@@ -6,7 +6,11 @@ This chapter defines how repository-authored business knowledge enters the versi
 
 ## 1. Authority and Data Flow
 
-`knowledge/knowledge-map.yaml` stores only the `business-knowledge` topic, the `repository-business-glossary` file source, and route order. Business definitions live in version-controlled `knowledge/glossary/business-glossary.yaml`, governed by the Knowledge Map `glossary` directory entry:
+The default route uses `knowledge/glossary/business-glossary.yaml`. A visible v4 Knowledge map can instead declare a complete set of custom bundle directories. Each must own its `knowledge/<name>/**` scope and `knowledge/<name>/index.md`. Names must be safe single components and cannot overlap standard baseline names or `topics`. Partial substitutions for the baseline fail validation. This alternative does not apply to CodeSpec.
+
+In a custom layout the reserved source must be a normalized `business-glossary.yaml` under a directory with `update_rule: reviewed`. The route, source and shard digest checks still apply. `map init` verifies the existing custom file within the repository without following symlinks. It reports the actual path and does not create a competing default glossary or synthesize a missing custom file. Committed-index extraction validates ownership using the manifest at the selected revision.
+
+`knowledge/knowledge-map.yaml` stores only the `business-knowledge` topic, the `repository-business-glossary` file source, and route order. In the default layout, the Knowledge Map `glossary` directory entry governs the version-controlled definitions in `knowledge/glossary/business-glossary.yaml`. The following example illustrates the file format.
 
 ```yaml
 schema_version: 1
@@ -30,7 +34,7 @@ terms:
 
 The fixed flow is `map init → glossary authoring → repo index/update → fenced business projection → repo business/context`. Queries must not scan YAML, start a watcher writer, or persist a second derived snapshot in the map.
 
-`map init` idempotently adds the route and a minimal valid glossary. It validates and preserves an existing glossary. A reserved source, route, URI, type, or scope conflict fails instead of overwriting data. Creating only a missing glossary does not increment map version.
+In the default layout `map init` idempotently adds the route and a minimal valid glossary. It validates and preserves an existing glossary. A reserved source, route, URI, type, or scope conflict fails instead of overwriting data. Creating only a missing glossary does not increment map version.
 
 ## 2. Schema, Identity, and Bounds
 

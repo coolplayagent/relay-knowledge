@@ -402,3 +402,277 @@ fn document(path: &str, content: &str) -> IndexedRepositoryDocument {
         content: content.to_owned(),
     }
 }
+
+#[test]
+fn tight_edges_keep_shortest_paths_with_backlinks_cycles_and_shared_citations() {
+    let mut documents = vec![
+        document(
+            "kb/z.md",
+            "---\ntype: Page\nsources: [{resource: https://example.org/x}]\n---\n[A](a.md)",
+        ),
+        document(
+            "kb/a.md",
+            "---\ntype: Page\nsources: [{resource: https://example.org/x}]\n---\n[Z](z.md) [self](a.md) [C](c.md)",
+        ),
+        document("kb/b.md", "---\ntype: Page\n---\n[Z](z.md) [A](a.md)"),
+        document("kb/c.md", "---\ntype: Page\n---\n[B](b.md)"),
+    ];
+    for edge_limit in 1..=9 {
+        let request = RepositoryGraphNeighborhoodRequest::new(
+            selector(vec!["kb".into()]),
+            "kb/z.md",
+            2,
+            100,
+            edge_limit,
+        )
+        .unwrap();
+        let graph = project_okf_neighborhood(&documents, &request).unwrap();
+        documents.reverse();
+        assert_eq!(
+            graph,
+            project_okf_neighborhood(&documents, &request).unwrap()
+        );
+        assert_eq!(graph.nodes.len(), 5.min(edge_limit + 1));
+        assert_eq!(graph.edges.len(), 9.min(edge_limit));
+        assert_eq!(graph.truncated, edge_limit < 9);
+        let distance = graph
+            .nodes
+            .iter()
+            .map(|node| {
+                (
+                    &node.id,
+                    node.details["hop_distance"].parse::<u8>().unwrap(),
+                )
+            })
+            .collect::<BTreeMap<_, _>>();
+        assert_eq!(distance[&graph.nodes[0].id], 0);
+        for node in &graph.nodes[1..] {
+            assert!(
+                graph.edges.iter().any(|edge| {
+                    (edge.source == node.id && distance[&edge.target] + 1 == distance[&node.id])
+                        || (edge.target == node.id
+                            && distance[&edge.source] + 1 == distance[&node.id])
+                }),
+                "orphan {node:?}"
+            );
+        }
+        if edge_limit >= 2 {
+            assert!(
+                graph.edges.iter().any(
+                    |edge| edge.source.ends_with("kb/b.md") && edge.target.ends_with("kb/z.md")
+                )
+            );
+        }
+    }
+}
+
+#[test]
+fn projected_facts_match_lossless_markdown_in_each_requested_bundle() {
+    use super::{IndexedRepositoryGraphInput, index_okf_document};
+    let documents = [
+        document(
+            "kb/a/focus.md",
+            "\u{feff}---\r\ntype: Claim\r\ntitle: 结论\r\nsources: [{resource: /root.md, id: root}, {resource: https://example.org/source}]\r\n---\r\n[Primary](/root.md) [local][ref] [parent](../source.md)\n\n[ref]: detail%20page.md#text\n\n`[code](ignored.md)`\n\n~~~\n[code](ignored.md)\n~~~",
+        ),
+        document("kb/a/detail page.md", "---\ntype: Detail\n---\n"),
+        document("kb/root.md", "---\ntype: Parent\n---\n"),
+        document("kb/a/root.md", "---\ntype: Nested\n---\n"),
+        document("kb/source.md", "---\ntype: Parent\n---\n"),
+        document(
+            "kb/a/inbound.md",
+            "---\ntype: Evidence\n---\n[claim](focus.md)",
+        ),
+        document("kb/a/ignored.md", "---\ntype: Page\n---\n"),
+        document("kb/a/plain.md", "no frontmatter"),
+        document(
+            "kb/a/index.md",
+            "---\ntype: Index\n---\n[reserved](focus.md)",
+        ),
+        document(
+            "kb/a/log.md",
+            "---\ntype: Journal\n---\n[reserved](focus.md)",
+        ),
+        document("kb/a/invalid.md", "---\ntype: [broken\n---\n[x](focus.md)"),
+    ];
+    let facts = documents
+        .iter()
+        .map(|doc| {
+            (
+                doc.path.clone(),
+                index_okf_document(&doc.path, &doc.content, None).unwrap(),
+            )
+        })
+        .collect::<Vec<_>>();
+    for (paths, root) in [
+        (vec!["kb".into()], "kb"),
+        (vec!["kb".into(), "kb/a".into()], "kb/a"),
+    ] {
+        let request =
+            RepositoryGraphNeighborhoodRequest::new(selector(paths), "kb/a/focus.md", 1, 100, 200)
+                .unwrap();
+        let graph = IndexedRepositoryGraphInput::Projections(facts.clone())
+            .project(&request)
+            .unwrap();
+        let source = project_okf_neighborhood(&documents, &request).unwrap();
+        assert_eq!(source, graph);
+        let paths = graph
+            .nodes
+            .iter()
+            .filter_map(|node| node.path.as_deref())
+            .collect::<Vec<_>>();
+        assert!(paths.contains(&format!("{root}/root.md").as_str()));
+        assert!(paths.contains(&"kb/a/inbound.md"));
+        assert!(paths.contains(&"kb/a/detail page.md"));
+        assert_eq!(paths.contains(&"kb/source.md"), root == "kb");
+        assert!(!paths.contains(&"kb/a/ignored.md"));
+        assert!(!paths.contains(&"kb/a/log.md"));
+        assert!(!paths.contains(&"kb/a/index.md"));
+    }
+}
+
+#[test]
+fn malformed_and_oversized_projection_facts_cannot_become_negative_evidence() {
+    use super::{IndexedRepositoryGraphInput, MAX_OKF_PROJECTION_BYTES, index_okf_document};
+    let request = RepositoryGraphNeighborhoodRequest::new(
+        selector(vec!["kb".into()]),
+        "kb/a.md",
+        1,
+        100,
+        200,
+    )
+    .unwrap();
+    let valid = index_okf_document("kb/a.md", "---\ntype: A\n---", None).unwrap();
+    assert_eq!(
+        index_okf_document("kb/b.md", "text", None).as_deref(),
+        Some("null")
+    );
+    for bad in ["{".to_owned(), r#"{"details":{},"sources":[],"links":[],"truncated":false}"#.into(),
+        " ".repeat(MAX_OKF_PROJECTION_BYTES + 1),
+        serde_json::json!({"details":{"type":"Claim"},"sources":[],"links":vec!["a.md"; MAX_CONCEPT_LINKS+1],"truncated":false}).to_string(),
+        serde_json::json!({"details":{"type":"Claim"},"sources":[{"resource":"","title":"bad"}],"links":[],"truncated":false}).to_string()
+    ] {
+        let rows = vec![("kb/a.md".to_owned(),valid.clone()),("kb/b.md".to_owned(),bad)];
+        let error = IndexedRepositoryGraphInput::Projections(rows).project(&request).unwrap_err();
+        assert!(error.to_string().contains("kb/b.md"), "{error}");
+    }
+}
+
+#[test]
+fn reused_blocks_preserve_source_only_link_semantics_including_header_boundaries() {
+    let mut parser = tree_sitter::Parser::new();
+    parser
+        .set_language(&tree_sitter_md::LANGUAGE.into())
+        .unwrap();
+    for header in [
+        "---\ntype: Page\ntitle: '[skip](bad.md)'\n---\n",
+        "\u{feff}---\r\ntype: Page\r\n---\r\n",
+    ] {
+        for body in [
+            "[a](ok.md)",
+            "\n## Heading\n\nSee [more][r].\n\n[r]: detail.md",
+            "~~~\n[a](code.md)\n~~~",
+            "---\n[secondary](meta.md)\n---\n[b](body.md)",
+            "+++\n[a](meta.md)\n+++\n",
+            "| Data |\n| --- |\n| [a](ok.md) |",
+            "No links",
+        ] {
+            let content = format!("{header}{body}");
+            let tree = parser.parse(&content, None).unwrap();
+            let encoded =
+                super::index_okf_document("bundle/claim.md", &content, Some(&tree)).unwrap();
+            let baseline = super::index_okf_document("bundle/claim.md", &content, None).unwrap();
+            assert_eq!(encoded, baseline, "{content}");
+            let facts: serde_json::Value = serde_json::from_str(&encoded).unwrap();
+            assert!(
+                !facts["links"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|item| item == "bad.md")
+            );
+        }
+    }
+}
+
+#[test]
+fn bundle_root_and_resolved_relationship_budgets_apply_to_both_inputs() {
+    use super::{ConceptBundle, IndexedRepositoryGraphInput, MAX_RESOLVED_RELATIONSHIP_BYTES};
+    let request = RepositoryGraphNeighborhoodRequest::new(
+        selector(vec!["./kb//nested/".into(), "./".into()]),
+        "kb/nested/focus.md",
+        1,
+        10,
+        9,
+    )
+    .unwrap();
+    assert_eq!(request.bundle_root().unwrap(), "kb/nested");
+    for paths in [
+        vec!["kb/../kb".into()],
+        vec!["a".repeat(4097)],
+        (0..=IndexedRepositoryGraphInput::MAX_PATH_FILTERS)
+            .map(|i| format!("kb/{i}"))
+            .collect(),
+    ] {
+        assert!(
+            RepositoryGraphNeighborhoodRequest::new(selector(paths), "kb/2/page.md", 1, 10, 9)
+                .is_err()
+        );
+    }
+    let mut bundle = ConceptBundle::default();
+    assert!(bundle.admits(&"x".repeat(4097), ".").is_err());
+    assert!(!bundle.admits("kb/index.md", "kb").unwrap());
+    let doc = document("kb/nested/focus.md", "---\ntype: A\n---\n[page](page.md)");
+    let concept = parse_concept(&doc, "kb/nested").unwrap();
+    let reference_cost = size_of::<String>() + "kb/nested/page.md".len();
+    bundle.relationship_bytes = MAX_RESOLVED_RELATIONSHIP_BYTES - reference_cost;
+    bundle.insert(concept).unwrap();
+    assert!(bundle.admits(&doc.path, "kb/nested").is_err());
+    let next = document(
+        "kb/nested/second.md",
+        "---\ntype: B\nsources:\n  - resource: page.md\n---\n",
+    );
+    let error = bundle
+        .insert(parse_concept(&next, "kb/nested").unwrap())
+        .unwrap_err();
+    assert!(error.to_string().contains("relationship byte budget"));
+    assert_eq!(bundle.concepts.len(), 1);
+}
+
+#[test]
+fn direct_and_deserialized_graph_reads_recheck_traversal_limits_and_roots() {
+    use super::IndexedRepositoryGraphInput;
+    let valid = RepositoryGraphNeighborhoodRequest::new(
+        selector(vec!["x".into(), ".".into()]),
+        "x/focus.md",
+        1,
+        100,
+        200,
+    )
+    .unwrap();
+    assert_eq!(valid.bundle_root().unwrap(), "x");
+    let doc = document("x/focus.md", "---\ntype: A\n---\n");
+    let encoded = super::index_okf_document(&doc.path, &doc.content, None).unwrap();
+    for (pointer, value) in [
+        ("/depth", serde_json::json!(0)),
+        ("/node_limit", serde_json::json!(usize::MAX)),
+        ("/edge_limit", serde_json::json!(usize::MAX)),
+        ("/focus_path", serde_json::json!("x/../other.md")),
+        ("/repository/path_filters", serde_json::json!(["x/", "."])),
+        ("/repository/path_filters", serde_json::json!(["other"])),
+        ("/repository/language_filters", serde_json::json!(["rust"])),
+    ] {
+        let mut wire = serde_json::to_value(&valid).unwrap();
+        *wire.pointer_mut(pointer).unwrap() = value;
+        let request = serde_json::from_value(wire).unwrap();
+        assert!(
+            project_okf_neighborhood(std::slice::from_ref(&doc), &request).is_err(),
+            "{pointer}"
+        );
+        let projected =
+            IndexedRepositoryGraphInput::Projections(vec![(doc.path.clone(), encoded.clone())]);
+        assert!(projected.project(&request).is_err(), "{pointer}");
+    }
+    let mut modified = valid;
+    modified.node_limit = 0;
+    assert!(project_okf_neighborhood(&[doc], &modified).is_err());
+}

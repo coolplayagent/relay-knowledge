@@ -68,7 +68,7 @@ pub fn deleted_symbol_names_for_diff(
                     &path,
                 )?;
             }
-            GitChange::Copied { .. } => {}
+            GitChange::Copied { .. } | GitChange::ModifiedFile { .. } => {}
         }
     }
     names.sort();

@@ -158,14 +158,21 @@ fn workspace_scope_semantics_are_canonical_and_backward_compatible() {
 }
 
 #[test]
-fn configuration_registry_version_invalidates_previous_completed_scope() {
+fn changed_call_and_configuration_facts_invalidate_previous_completed_scopes() {
     for previous_suffix in [
         "-config-registry-v55-type-ownership",
         "-config-registry-v56-portable-evidence",
         "-config-registry-v54-source-io-isolation-v1",
+        "-config-registry-v56-portable-evidence-source-io-isolation-v1",
+        "-config-registry-v56-portable-evidence-source-io-isolation-v1-rust-qualified-calls-v1-okf-v1",
+        "-config-registry-v56-portable-evidence-source-io-isolation-v1-rust-qualified-calls-v1-okf-v1-call-sites-v1",
+        "-config-registry-v56-portable-evidence-source-io-isolation-v1-rust-qualified-calls-v1-okf-v1-call-sites-v2",
+        "-config-registry-v56-portable-evidence-source-io-isolation-v1-rust-qualified-calls-v1-okf-v1-call-sites-v3",
+        "-config-registry-v56-portable-evidence-source-io-isolation-v1-rust-qualified-calls-v1-okf-v1-call-sites-v4",
+        "-config-registry-v56-portable-evidence-source-io-isolation-v1-rust-qualified-calls-v1-okf-v1-call-sites-v5",
     ] {
         let previous = CODE_SNAPSHOT_FACT_VERSION.replace(
-            "-config-registry-v56-portable-evidence-source-io-isolation-v1",
+            "-config-registry-v56-portable-evidence-source-io-isolation-v1-rust-qualified-calls-v1-okf-v1-call-sites-v6",
             previous_suffix,
         );
         assert_ne!(previous, CODE_SNAPSHOT_FACT_VERSION);

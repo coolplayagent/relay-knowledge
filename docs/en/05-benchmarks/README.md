@@ -18,6 +18,9 @@ performance claim unless a reproducible run confirms the same conditions.
 7. [Multilingual Syntax Self-Iteration Evaluation Set](07-multilingual-syntax-self-iteration-evaluation.md)
 11. [Coding-Agent E2E Evaluation Gate](11-coding-agent-e2e-evaluation.md)
 12. [Elastic Long Budgets for Large Repository Indexing](12-elastic-index-budgets.md)
+13. [Snapshot Graph Retrieval Comparison (2026-12-13)](13-snapshot-graph-retrieval-2026-12-13.md)
+14. [Call Sites, Symbol Identity and Graph Retrieval (2026-12-14)](14-call-site-accuracy-and-graph-retrieval-2026-12-14.md)
+15. [Code Index Build Times and Incremental Updates (2026-12-14)](15-code-index-build-performance-2026-12-14.md)
 
 The following addenda are currently Chinese-only:
 [8. Code-Index Fact Versioning](../../zh/05-benchmarks/08-code-index-fact-versioning.md),

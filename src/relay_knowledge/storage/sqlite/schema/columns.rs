@@ -230,6 +230,7 @@ fn legacy_source_hashes(
 mod tests;
 
 pub(super) const CODE_REPOSITORY_FILES_COLUMNS: &[&str] = &[
+    "okf_projection_v1",
     "repository_id",
     "source_scope",
     "file_id",

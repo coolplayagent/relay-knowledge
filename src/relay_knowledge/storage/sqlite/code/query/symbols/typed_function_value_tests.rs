@@ -28,6 +28,7 @@ fn typed_function_bonus_requires_hybrid_query_coverage() {
     )
     .expect("request should validate");
     let row = SymbolRow {
+        owner: None,
         symbol_snapshot_id: "symbol".to_owned(),
         canonical_symbol_id: "repo://repo/src::callback::onSuccess".to_owned(),
         file_id: "file".to_owned(),

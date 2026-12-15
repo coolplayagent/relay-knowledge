@@ -128,6 +128,7 @@ impl KnowledgeMapService {
             sources.extend(shard.sources);
             routes.extend(shard.route);
         }
+        KnowledgeMap::validate_glossary_layout(&sources, &manifest.directories)?;
         let omitted_through = if manifest.schema_version == ARTIFACT_SCHEMA_VERSION {
             manifest.history.omitted_through
         } else {
@@ -183,6 +184,7 @@ impl KnowledgeMapService {
         let shard = self
             .load_topic_shard_in(root.contract_dir, topic_ref, manifest.schema_version)
             .await?;
+        KnowledgeMap::validate_glossary_layout(&shard.sources, &manifest.directories)?;
         Ok((shard.route, shard.sources))
     }
 }

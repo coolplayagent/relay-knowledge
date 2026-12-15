@@ -48,24 +48,29 @@ pub use repository::{
     CodeRepositoryDegradedFile, CodeRepositoryExcludedPath, CodeRepositoryLanguagePreview,
     CodeRepositoryLargestFile, CodeRepositoryLatencySample, CodeRepositoryRegistration,
     CodeRepositoryRemovalSummary, CodeRepositoryReport, CodeRepositoryScopePreview,
-    CodeRepositorySelector, CodeRepositoryStatus, CodeRepositoryTotals, CodeRetrievalHit,
-    CodeRetrievalLayer, CodeRetrievalRequest, CodeRouteRecord, CodeSymbolGenerationCounts,
+    CodeRepositorySelector, CodeRepositoryStatus, CodeRepositoryStatusRequest,
+    CodeRepositoryTotals, CodeRetrievalHit, CodeRetrievalLayer, CodeRetrievalRequest,
+    CodeRouteRecord, CodeSnapshotIssue, CodeSnapshotReadiness, CodeSymbolGenerationCounts,
     CodeTypeOwner, RepositoryCodeChunkRecord, RepositoryCodeFileRecord, RepositoryCodeRange,
     RepositoryCodeReferenceRecord, RepositoryCodeSymbolRecord,
     clean_git_commit_from_snapshot_identity, code_snapshot_scope_id,
     code_snapshot_scope_id_with_workspace_detection, code_snapshot_scope_is_fact_versioned,
     code_snapshot_scope_matches_identity, code_snapshot_scope_workspace_semantic,
 };
+pub(crate) use repository::{MAX_REQUIRED_PATHS, normalize_path_filter, path_matches_filter};
 pub use repository_graph::{
-    IndexedRepositoryDocument, REPOSITORY_GRAPH_DEFAULT_EDGE_LIMIT,
+    IndexedRepositoryDocument, IndexedRepositoryGraphInput, REPOSITORY_GRAPH_DEFAULT_EDGE_LIMIT,
     REPOSITORY_GRAPH_DEFAULT_NODE_LIMIT, REPOSITORY_GRAPH_MAX_DEPTH,
     REPOSITORY_GRAPH_MAX_EDGE_LIMIT, REPOSITORY_GRAPH_MAX_NODE_LIMIT, RepositoryGraphEdge,
     RepositoryGraphNeighborhood, RepositoryGraphNeighborhoodRequest, RepositoryGraphNode,
     project_okf_neighborhood,
 };
+pub(crate) use repository_graph::{
+    MAX_OKF_PROJECTION_BYTES, index_okf_document, local_markdown_target, parse_markdown_inline,
+};
 pub(crate) use repository_index::{
-    CODE_QUERY_INDEX_PLAN_UNIT_COUNT, CodeIncrementalClonePhase, CodeQueryIndexRepair,
-    CodeQueryIndexRepairResumePhase, CodeReferenceResolution,
+    CODE_QUERY_INDEX_PLAN_UNIT_COUNT, CodeIncrementalClonePhase, CodeIndexResumeStage,
+    CodeQueryIndexRepair, CodeQueryIndexRepairResumePhase, CodeReferenceResolution,
     CodeReferenceResolutionQueryIndexRepair, CodeReferenceResolutionStage,
     CodeReferenceSearchQueryIndexRepair, CodeReferenceSearchRebuild,
     CodeReferenceSearchRebuildStage, CodeSoftwareProjectionPhase, SOFTWARE_PROJECTION_CHECKPOINT,
@@ -79,10 +84,11 @@ pub(crate) use repository_index::{
     code_software_projection_phase,
 };
 pub use repository_index::{
-    CodeIncrementalSummaryReceipt, CodeIndexBatch, CodeIndexCheckpoint, CodeIndexProgressSummary,
-    CodeIndexPublicationFence, CodeIndexResourceBudget, CodeIndexSession, CodeIndexSnapshot,
-    CodeIndexSummary, CodeIndexTaskQueueStatus, CodeIndexTaskRecord, CodeIndexTaskState,
-    CodeRepositoryRetentionJobStatus, CodeScopeRetentionSummary, CodeScopeRetirementJobStatus,
+    CodeIncrementalSummaryReceipt, CodeIndexBatch, CodeIndexCheckpoint, CodeIndexPhaseTimings,
+    CodeIndexProgressSummary, CodeIndexPublicationFence, CodeIndexResourceBudget, CodeIndexSession,
+    CodeIndexSnapshot, CodeIndexSummary, CodeIndexTaskQueueStatus, CodeIndexTaskRecord,
+    CodeIndexTaskState, CodeRepositoryRetentionJobStatus, CodeScopeRetentionSummary,
+    CodeScopeRetirementJobStatus,
 };
 pub use repository_set::{
     CodeRepositoryCrossEdge, CodeRepositorySet, CodeRepositorySetAddMemberRequest,

@@ -392,3 +392,32 @@ fn source_io_git_process_failures_are_never_local_path_diagnostics() {
         CodeIndexError::Invariant(_)
     ));
 }
+
+#[test]
+fn code_index_persistence_performance_suite_pipe_events_wake_before_backoff() {
+    let (sender, receiver) = mpsc::sync_channel(1);
+    let mut wait = PipeWait::default();
+    let interval = Duration::from_millis(10);
+    assert_eq!(
+        wait.next(&receiver, Instant::now(), interval).unwrap(),
+        None
+    );
+    assert!(wait.exit_delay.is_none());
+    sender.send(42).unwrap();
+    drop(sender);
+    let deadline = Instant::now() + Duration::from_secs(5);
+    assert_eq!(wait.next(&receiver, deadline, interval).unwrap(), Some(42));
+    assert_eq!(wait.exit_delay, Some(Duration::from_micros(250)));
+    // A consumed receiver is disconnected. Only recheck child exit, capped
+    // by the original interval and the remaining absolute deadline.
+    for _ in 0..10 {
+        assert_eq!(
+            wait.next(&receiver, Instant::now(), interval).unwrap(),
+            None
+        );
+    }
+    assert_eq!(wait.exit_delay, Some(interval));
+    let mut disconnected = PipeWait::default();
+    assert!(disconnected.next(&receiver, deadline, interval).is_err());
+    assert_eq!(disconnected.exit_delay, Some(Duration::from_micros(250)));
+}

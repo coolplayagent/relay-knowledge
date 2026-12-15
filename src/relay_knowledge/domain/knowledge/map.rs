@@ -2,7 +2,11 @@ use std::collections::HashSet;
 
 use serde::{Deserialize, Serialize};
 
-use super::{DomainError, SourceScope, error::required_text};
+use super::{
+    DomainError, SourceScope,
+    error::required_text,
+    map_directory::{DirectoryUpdateRule, RepositoryMapDirectory, RepositoryMapType},
+};
 
 pub(crate) const BUSINESS_GLOSSARY_RELATIVE_PATH: &str =
     "knowledge/glossary/business-glossary.yaml";
@@ -13,7 +17,8 @@ const SOFTWARE_MODEL_SOURCE_ID: &str = "repository-software-model";
 const SOFTWARE_MODEL_SOURCE_URI: &str = ".";
 const SOFTWARE_MODEL_SOURCE_SCOPE: &str = "repo";
 const BUSINESS_KNOWLEDGE_TOPIC_ID: &str = "business-knowledge";
-const BUSINESS_KNOWLEDGE_SOURCE_ID: &str = "repository-business-glossary";
+pub(crate) const BUSINESS_KNOWLEDGE_SOURCE_ID: &str = "repository-business-glossary";
+pub(crate) const BUSINESS_GLOSSARY_FILE_NAME: &str = "business-glossary.yaml";
 const BUSINESS_KNOWLEDGE_SOURCE_SCOPE: &str = "repo";
 
 /// Assembled inline map used by domain workflows and API responses.
@@ -186,7 +191,43 @@ impl KnowledgeMap {
     /// Validates the cross-reference invariants that keep the map navigable.
     pub fn validate(&self) -> Result<(), DomainError> {
         self.validate_state()?;
+        Self::validate_glossary_layout(&self.sources, &[])?;
         self.validate_history(0)
+    }
+
+    /// An assembled shard cannot authorize a path by itself. Bind the reserved
+    /// source to the owning directory before reading it or publishing a manifest.
+    pub(crate) fn validate_glossary_layout<'a>(
+        sources: &'a [KnowledgeMapSource],
+        directories: &[RepositoryMapDirectory],
+    ) -> Result<Option<&'a str>, DomainError> {
+        let Some(source) = sources
+            .iter()
+            .find(|source| source.id == BUSINESS_KNOWLEDGE_SOURCE_ID)
+        else {
+            return Ok(None);
+        };
+        validate_business_knowledge_source(source)?;
+        let bundle = RepositoryMapType::Knowledge.uses_bundle_directories(directories);
+        let authorized = if bundle {
+            directories.iter().any(|entry| {
+                entry.update_rule == DirectoryUpdateRule::Reviewed
+                    && source
+                        .uri
+                        .starts_with(&format!("knowledge/{}/", entry.directory))
+            })
+        } else {
+            source.uri == BUSINESS_GLOSSARY_RELATIVE_PATH
+        };
+        if !authorized {
+            return Err(DomainError::invalid(
+                "sources",
+                format!(
+                    "reserved source '{BUSINESS_KNOWLEDGE_SOURCE_ID}' must use uri '{BUSINESS_GLOSSARY_RELATIVE_PATH}' or a reviewed bundle directory's business glossary"
+                ),
+            ));
+        }
+        Ok(Some(&source.uri))
     }
 
     /// Validates a snapshot whose older history precedes an omission checkpoint.
@@ -569,7 +610,21 @@ fn validate_software_model_source(source: &KnowledgeMapSource) -> Result<(), Dom
 fn validate_business_knowledge_source(source: &KnowledgeMapSource) -> Result<(), DomainError> {
     let compatible = source.topic == BUSINESS_KNOWLEDGE_TOPIC_ID
         && source.kind == KnowledgeMapSourceKind::File
-        && source.uri == BUSINESS_GLOSSARY_RELATIVE_PATH
+        && source.uri.starts_with("knowledge/")
+        && source
+            .uri
+            .rsplit_once('/')
+            .is_some_and(|(_, name)| name == BUSINESS_GLOSSARY_FILE_NAME)
+        && !source
+            .uri
+            .contains(['\\', ':', '?', '#', '%', '*', '[', ']'])
+        && !source.uri.chars().any(char::is_control)
+        && source.uri.split('/').all(|part| {
+            !part.is_empty()
+                && !part.starts_with('.')
+                && !part.ends_with('.')
+                && part.trim() == part
+        })
         && source.source_scope.as_deref() == Some(BUSINESS_KNOWLEDGE_SOURCE_SCOPE);
     if compatible {
         return Ok(());

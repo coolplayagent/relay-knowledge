@@ -5,11 +5,11 @@ pub(in crate::application::code_repository::indexing) mod publication;
 mod recovery;
 mod snapshot;
 
-use std::sync::Arc;
+use std::{sync::Arc, time::Instant};
 
 use crate::{
     api::{ApiError, CodeRepositoryIndexResponse, RequestContext},
-    application::service::RelayKnowledgeService,
+    application::service::{RelayKnowledgeService, duration_millis},
     domain::{CodeIndexRequest, CodeRepositoryRegistration, CodeRepositoryStatus},
     storage::KnowledgeStore,
 };
@@ -56,12 +56,21 @@ impl RelayKnowledgeService {
             recovery::RecoveryOutcome::Published(response) => return Ok(*response),
             recovery::RecoveryOutcome::Continue(state) => *state,
         };
+        let preparing = Instant::now();
         let generated = snapshot::generate(&workflow, recovery).await?;
+        let snapshot = duration_millis(preparing.elapsed());
         let summary = match publication::publish(&workflow, generated).await? {
             publication::PublicationOutcome::Published(response) => return Ok(*response),
             publication::PublicationOutcome::Summary(summary) => *summary,
         };
-        projection::refresh(&workflow, summary).await
+        let mut response = projection::refresh(&workflow, summary).await?;
+        let timings = response
+            .summary
+            .progress
+            .phase_timings_ms
+            .get_or_insert_default();
+        timings.snapshot = snapshot;
+        Ok(response)
     }
 }
 

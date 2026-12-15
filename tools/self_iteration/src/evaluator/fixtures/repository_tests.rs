@@ -33,6 +33,19 @@ fn generated_language_fixtures_write_syntax_dense_sources() {
         "index_performance_many_files_v1",
     )
     .expect("index performance fixture should write");
+    let topics = root.join("topics_performance");
+    create_generated_repository_files(&topics, "index_performance_many_topics_v1")
+        .expect("heading fixture should write");
+    let docs = topics.join("docs");
+    assert_eq!(std::fs::read_dir(&docs).unwrap().count(), 256);
+    let last = std::fs::read_to_string(docs.join("guide_255.md")).unwrap();
+    assert_eq!(last.matches("## ").count(), 256);
+    assert!(last.ends_with("## Entry 255 item 255\n\n"));
+    create_generated_repository_files(
+        &root.join("calls_performance"),
+        "index_performance_many_calls_v1",
+    )
+    .expect("call-heavy performance fixture should write");
     create_generated_repository_files(
         &root.join("wide_index_performance"),
         "index_performance_wide_mixed_files_v1",
@@ -46,6 +59,12 @@ fn generated_language_fixtures_write_syntax_dense_sources() {
     create_generated_repository_files(&root.join("agent_workflow"), "agent_workflow_v1")
         .expect("agent workflow fixture should write");
 
+    let calls = root.join("calls_performance/src");
+    assert_eq!(std::fs::read_dir(&calls).unwrap().count(), 128);
+    let tail = std::fs::read_to_string(calls.join("worker_127.rs")).unwrap();
+    assert_eq!(tail.matches("value = rk_step_").count(), 320);
+    assert_eq!(tail.matches("value = rk_step_127_15(value)").count(), 20);
+    assert!(tail.ends_with("    value = rk_call_tail(value);\n    value\n}\n"));
     assert!(!root.join("c/.relay-knowledge-fixture-version").exists());
     assert!(
         !root

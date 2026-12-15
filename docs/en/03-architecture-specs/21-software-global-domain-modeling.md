@@ -105,6 +105,8 @@ If these constraints are missing, generation entry points must expose the gap as
 
 ## 7. Initial Implementation Slice
 
+Software projection releases path and deduplication maps after collecting entities and statements and before validating shapes. Validation borrows input keys, names and scopes. It stores the first scope inline and allocates set nodes only for identities appearing in other scopes. Cross-scope evidence and invalid endpoints still produce diagnostics. Valid `supersedes` statements from the same subject to different objects remain visible as conflicts. Repeated references to the same object do not introduce conflicts.
+
 The first foundation slice remains bounded by repository snapshot/source scope and projects existing code-index facts into a software global read model:
 
 - `software_components` is derived from `code_repository_dependencies`, separates manifest `declared` and lockfile `locked` relationships, and preserves ecosystem, package name, requirement, resolved version, dependency group, evidence path, and line range. Declared rows remain evidence-specific because their manifest directory owns dependency-usage matching. Repeated locked rows are coalesced only in this derived model by the repository/scope-level semantic key `(ecosystem, package_name, requirement, resolved_version, dependency_group, source_kind, language_id)`; the first `(evidence_path, line_start, line_end)` in deterministic order is the representative. The resulting projection remains capped at 65,536 components and rejects the first distinct semantic component beyond that cap. Authoritative `code_repository_dependencies` rows and `repo query --kind sbom` evidence are not deleted or coalesced.
