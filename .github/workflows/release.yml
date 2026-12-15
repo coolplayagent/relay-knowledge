@@ -10,7 +10,7 @@ on:
       dry_run_tag:
         description: Tag-like version to validate without creating a release.
         required: true
-        default: v1.1.23
+        default: v1.2.0
 
 permissions:
   contents: read
@@ -24,8 +24,9 @@ env:
   BIN_NAME: relay-knowledge
 
 jobs:
-  verify:
-    name: Verify release inputs and quality gates
+  preflight:
+    name: Validate release inputs
+    timeout-minutes: 5
     runs-on: ubuntu-latest
     outputs:
       tag: ${{ steps.version.outputs.tag }}
@@ -36,77 +37,28 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v6
 
-      - name: Install Rust toolchain
-        run: rustup toolchain install stable --profile minimal --component rustfmt --component clippy
-
       - name: Validate release version
         id: version
         shell: bash
+        env:
+          DRY_RUN_TAG: ${{ inputs.dry_run_tag }}
         run: |
           set -euo pipefail
+          python3 -m unittest discover -s tools/release -p test_release_inputs.py
+          python3 tools/release/check_release_inputs.py >> "$GITHUB_OUTPUT"
 
-          if [[ "${{ github.event_name }}" == "workflow_dispatch" ]]; then
-            tag="${{ inputs.dry_run_tag }}"
-          else
-            tag="${GITHUB_REF_NAME}"
-          fi
-
-          if [[ ! "$tag" =~ ^v?[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]]; then
-            echo "Release tag must look like v1.0.0, 1.0.0, or v1.0.0-rc.1: $tag" >&2
-            exit 1
-          fi
-
-          version="${tag#v}"
-          manifest_version="$(cargo metadata --no-deps --format-version 1 \
-            | python3 -c 'import json,sys; print(json.load(sys.stdin)["packages"][0]["version"])')"
-
-          if [[ "$version" != "$manifest_version" ]]; then
-            echo "Tag $tag does not match Cargo.toml package.version $manifest_version" >&2
-            exit 1
-          fi
-
-          prerelease=false
-          publish_crate=true
-          if [[ "$version" == *-* || "${{ github.event_name }}" == "workflow_dispatch" ]]; then
-            prerelease=true
-            publish_crate=false
-          fi
-
-          {
-            echo "tag=$tag"
-            echo "version=$version"
-            echo "prerelease=$prerelease"
-            echo "publish_crate=$publish_crate"
-          } >> "$GITHUB_OUTPUT"
-
-      - name: Documentation structure and local-link gate
+      - name: Check documentation and platform policy
         run: |
-          python3 tools/docs/check_docs.py --self-test
-          python3 tools/docs/check_docs.py
-
-      - name: Format gate
-        run: cargo fmt --all -- --check
-
-      - name: Clippy gate
-        run: cargo clippy --all-targets --all-features -- -D warnings
-
-      - name: Unit and integration test suite
-        env:
-          CARGO_PROFILE_TEST_DEBUG: '0'
-        run: cargo test --jobs 1 --all-targets --all-features
-
-      - name: Package crate
-        run: cargo package
-
-      - name: Validate crates.io publication
-        run: cargo publish --dry-run --locked
+          python3 tools/docs/check_docs.py --self-test-and-check
+          python3 tools/release/check_linux_glibc_compat.py --self-test \
+            --verify-workflow .github/workflows/release.yml
 
       - name: Validate CLI skill bundle
         shell: bash
+        env:
+          manifest_version: ${{ steps.version.outputs.version }}
         run: |
           set -euo pipefail
-          manifest_version="$(cargo metadata --no-deps --format-version 1 \
-            | python3 -c 'import json,sys; print(json.load(sys.stdin)["packages"][0]["version"])')"
           test -f skills/relay-knowledge-cli/README.md
           test -f skills/relay-knowledge-cli/SKILL.md
           test -f skills/relay-knowledge-cli/agents/openai.yaml
@@ -133,15 +85,46 @@ jobs:
           grep -q 'Do not use this skill for MCP' skills/relay-knowledge-cli/SKILL.md
           grep -q 'default_prompt: "Use \$relay-knowledge-cli' skills/relay-knowledge-cli/agents/openai.yaml
 
-      - name: Publish dry run
-        run: cargo publish --dry-run
+      - name: Verify repository is unchanged after input checks
+        run: git diff --exit-code
+
+  verify:
+    name: Check Rust and package quality
+    needs: preflight
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    env:
+      CARGO_PROFILE_DEV_DEBUG: '0'
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v6
+
+      - name: Install Rust toolchain
+        run: rustup toolchain install stable --profile minimal --component rustfmt --component clippy
+
+      - name: Format gate
+        run: cargo fmt --all -- --check
+
+      - name: Clippy gate
+        run: cargo clippy --locked --all-targets --all-features -- -D warnings
+
+      - name: Unit and integration test suite
+        env:
+          CARGO_PROFILE_TEST_DEBUG: '0'
+        run: cargo test --locked --jobs 1 --all-targets --all-features
+
+      - name: Package crate
+        run: cargo package --locked
+
+      - name: Validate crates.io publication
+        run: cargo publish --dry-run --locked
 
       - name: Verify repository is unchanged after checks
         run: git diff --exit-code
 
   build:
     name: Build ${{ matrix.target }}
-    needs: verify
+    needs: preflight
     timeout-minutes: 45
     strategy:
       fail-fast: false
@@ -272,7 +255,7 @@ jobs:
           target/${{ matrix.target }}/release/${BIN_NAME} --version
           target/${{ matrix.target }}/release/${BIN_NAME} status --format json
           target/${{ matrix.target }}/release/${BIN_NAME} service doctor --format json
-          target/${{ matrix.target }}/release/${BIN_NAME} service plan upgrade --target-version "${{ needs.verify.outputs.version }}" --format json
+          target/${{ matrix.target }}/release/${BIN_NAME} service plan upgrade --target-version "${{ needs.preflight.outputs.version }}" --format json
           target/${{ matrix.target }}/release/${BIN_NAME} service lifecycle install --dry-run --format json
 
       - name: Smoke test Windows x64 release binary
@@ -283,14 +266,14 @@ jobs:
           target\${{ matrix.target }}\release\${{ env.BIN_NAME }}.exe --version
           target\${{ matrix.target }}\release\${{ env.BIN_NAME }}.exe status --format json
           target\${{ matrix.target }}\release\${{ env.BIN_NAME }}.exe service doctor --format json
-          target\${{ matrix.target }}\release\${{ env.BIN_NAME }}.exe service plan upgrade --target-version "${{ needs.verify.outputs.version }}" --format json
+          target\${{ matrix.target }}\release\${{ env.BIN_NAME }}.exe service plan upgrade --target-version "${{ needs.preflight.outputs.version }}" --format json
           target\${{ matrix.target }}\release\${{ env.BIN_NAME }}.exe service lifecycle install --dry-run --format json
 
       - name: Prepare archive directory
         shell: bash
         run: |
           set -euo pipefail
-          package="${BIN_NAME}-${{ needs.verify.outputs.tag }}-${{ matrix.target }}"
+          package="${BIN_NAME}-${{ needs.preflight.outputs.tag }}-${{ matrix.target }}"
           mkdir -p "dist/$package"
           if [[ "${{ runner.os }}" == "Windows" ]]; then
             cp "target/${{ matrix.target }}/release/${BIN_NAME}.exe" "dist/$package/"
@@ -304,7 +287,7 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          package="${BIN_NAME}-${{ needs.verify.outputs.tag }}-${{ matrix.target }}"
+          package="${BIN_NAME}-${{ needs.preflight.outputs.tag }}-${{ matrix.target }}"
           tar -C dist -czf "dist/$package.tar.gz" "$package"
 
       - name: Create zip archive
@@ -312,20 +295,20 @@ jobs:
         shell: pwsh
         run: |
           $ErrorActionPreference = "Stop"
-          $package = "${{ env.BIN_NAME }}-${{ needs.verify.outputs.tag }}-${{ matrix.target }}"
+          $package = "${{ env.BIN_NAME }}-${{ needs.preflight.outputs.tag }}-${{ matrix.target }}"
           Compress-Archive -Path "dist\$package" -DestinationPath "dist\$package.zip" -Force
 
       - name: Upload release archive
         uses: actions/upload-artifact@v6
         with:
-          name: ${{ env.BIN_NAME }}-${{ needs.verify.outputs.tag }}-${{ matrix.target }}
-          path: dist/${{ env.BIN_NAME }}-${{ needs.verify.outputs.tag }}-${{ matrix.target }}.${{ matrix.archive }}
+          name: ${{ env.BIN_NAME }}-${{ needs.preflight.outputs.tag }}-${{ matrix.target }}
+          path: dist/${{ env.BIN_NAME }}-${{ needs.preflight.outputs.tag }}-${{ matrix.target }}.${{ matrix.archive }}
           if-no-files-found: error
 
   skill:
     name: Package CLI skill
     needs:
-      - verify
+      - preflight
       - build
     runs-on: ubuntu-latest
     steps:
@@ -335,13 +318,13 @@ jobs:
       - name: Download Linux x64 release archive
         uses: actions/download-artifact@v7
         with:
-          name: ${{ env.BIN_NAME }}-${{ needs.verify.outputs.tag }}-x86_64-unknown-linux-gnu
+          name: ${{ env.BIN_NAME }}-${{ needs.preflight.outputs.tag }}-x86_64-unknown-linux-gnu
           path: skill-artifacts/linux-x86_64
 
       - name: Download Windows x64 release archive
         uses: actions/download-artifact@v7
         with:
-          name: ${{ env.BIN_NAME }}-${{ needs.verify.outputs.tag }}-x86_64-pc-windows-msvc
+          name: ${{ env.BIN_NAME }}-${{ needs.preflight.outputs.tag }}-x86_64-pc-windows-msvc
           path: skill-artifacts/windows-x86_64
 
       - name: Validate CLI skill version inputs
@@ -350,8 +333,8 @@ jobs:
           set -euo pipefail
           manifest_version="$(cargo metadata --no-deps --format-version 1 \
             | python3 -c 'import json,sys; print(json.load(sys.stdin)["packages"][0]["version"])')"
-          if [[ "$manifest_version" != "${{ needs.verify.outputs.version }}" ]]; then
-            echo "Skill release version must follow Cargo.toml: $manifest_version != ${{ needs.verify.outputs.version }}" >&2
+          if [[ "$manifest_version" != "${{ needs.preflight.outputs.version }}" ]]; then
+            echo "Skill release version must follow Cargo.toml: $manifest_version != ${{ needs.preflight.outputs.version }}" >&2
             exit 1
           fi
 
@@ -359,9 +342,9 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          package="${BIN_NAME}-cli-skill-${{ needs.verify.outputs.tag }}"
-          linux_archive="skill-artifacts/linux-x86_64/${BIN_NAME}-${{ needs.verify.outputs.tag }}-x86_64-unknown-linux-gnu.tar.gz"
-          windows_archive="skill-artifacts/windows-x86_64/${BIN_NAME}-${{ needs.verify.outputs.tag }}-x86_64-pc-windows-msvc.zip"
+          package="${BIN_NAME}-cli-skill-${{ needs.preflight.outputs.tag }}"
+          linux_archive="skill-artifacts/linux-x86_64/${BIN_NAME}-${{ needs.preflight.outputs.tag }}-x86_64-unknown-linux-gnu.tar.gz"
+          windows_archive="skill-artifacts/windows-x86_64/${BIN_NAME}-${{ needs.preflight.outputs.tag }}-x86_64-pc-windows-msvc.zip"
           mkdir -p "dist/$package"
           cp -R skills/relay-knowledge-cli/. "dist/$package/"
           test -f "dist/$package/README.md"
@@ -369,11 +352,11 @@ jobs:
           test -f "dist/$package/references/codespec-map.schema.json"
           test -f "dist/$package/references/business-glossary.schema.json"
           python3 tools/release/update_skill_metadata_version.py \
-            "dist/$package/SKILL.md" "${{ needs.verify.outputs.version }}"
+            "dist/$package/SKILL.md" "${{ needs.preflight.outputs.version }}"
           mkdir -p "dist/$package/assets/linux-x86_64" "dist/$package/assets/windows-x86_64"
 
           tar -xzf "$linux_archive" -C skill-artifacts/linux-x86_64
-          cp "skill-artifacts/linux-x86_64/${BIN_NAME}-${{ needs.verify.outputs.tag }}-x86_64-unknown-linux-gnu/${BIN_NAME}" \
+          cp "skill-artifacts/linux-x86_64/${BIN_NAME}-${{ needs.preflight.outputs.tag }}-x86_64-unknown-linux-gnu/${BIN_NAME}" \
             "dist/$package/assets/linux-x86_64/${BIN_NAME}"
 
           python3 - "$windows_archive" "skill-artifacts/windows-x86_64" <<'PY'
@@ -383,7 +366,7 @@ jobs:
           with zipfile.ZipFile(sys.argv[1]) as archive:
               archive.extractall(sys.argv[2])
           PY
-          cp "skill-artifacts/windows-x86_64/${BIN_NAME}-${{ needs.verify.outputs.tag }}-x86_64-pc-windows-msvc/${BIN_NAME}.exe" \
+          cp "skill-artifacts/windows-x86_64/${BIN_NAME}-${{ needs.preflight.outputs.tag }}-x86_64-pc-windows-msvc/${BIN_NAME}.exe" \
             "dist/$package/assets/windows-x86_64/${BIN_NAME}.exe"
 
           chmod 0755 "dist/$package/assets/linux-x86_64/${BIN_NAME}"
@@ -394,7 +377,7 @@ jobs:
             --max 2.28 \
             "dist/$package/assets/linux-x86_64/${BIN_NAME}"
           python3 tools/release/update_skill_metadata_version.py --check \
-            "dist/$package/SKILL.md" "${{ needs.verify.outputs.version }}"
+            "dist/$package/SKILL.md" "${{ needs.preflight.outputs.version }}"
           tar -C dist -czf "dist/$package.tar.gz" "$package"
           tar -tzf "dist/$package.tar.gz" | grep -Fx "$package/README.md" >/dev/null
           tar -tzf "dist/$package.tar.gz" \
@@ -409,16 +392,18 @@ jobs:
       - name: Upload skill archive
         uses: actions/upload-artifact@v6
         with:
-          name: ${{ env.BIN_NAME }}-cli-skill-${{ needs.verify.outputs.tag }}
-          path: dist/${{ env.BIN_NAME }}-cli-skill-${{ needs.verify.outputs.tag }}.tar.gz
+          name: ${{ env.BIN_NAME }}-cli-skill-${{ needs.preflight.outputs.tag }}
+          path: dist/${{ env.BIN_NAME }}-cli-skill-${{ needs.preflight.outputs.tag }}.tar.gz
           if-no-files-found: error
 
   publish-crate:
     name: Publish crate
-    if: github.event_name == 'push' && needs.verify.outputs.publish_crate == 'true'
+    if: success() && github.event_name == 'push' && needs.preflight.outputs.publish_crate == 'true'
     needs:
+      - preflight
       - verify
       - build
+      - skill
     runs-on: ubuntu-latest
     permissions:
       contents: read
@@ -431,11 +416,12 @@ jobs:
 
       - name: Publish crate to crates.io
         env:
+          CARGO_PROFILE_DEV_DEBUG: '0'
           CARGO_REGISTRY_TOKEN: ${{ secrets.CARGO_REGISTRY_TOKEN }}
         shell: bash
         run: |
           set -euo pipefail
-          version="${{ needs.verify.outputs.version }}"
+          version="${{ needs.preflight.outputs.version }}"
           published="$(python3 - "$version" <<'PY'
           import json
           import sys
@@ -461,12 +447,18 @@ jobs:
             exit 0
           fi
 
-          cargo publish
+          cargo publish --locked
 
   release:
     name: Publish GitHub release
-    if: always() && github.event_name == 'push' && needs.verify.result == 'success' && needs.build.result == 'success' && needs.skill.result == 'success' && (needs.publish-crate.result == 'success' || needs.publish-crate.result == 'skipped')
+    if: >-
+      github.event_name == 'push' && !cancelled() &&
+      needs.preflight.result == 'success' && needs.verify.result == 'success' &&
+      needs.build.result == 'success' && needs.skill.result == 'success' &&
+      ((needs.preflight.outputs.publish_crate == 'true' && needs.publish-crate.result == 'success') ||
+       (needs.preflight.outputs.prerelease == 'true' && needs.publish-crate.result == 'skipped'))
     needs:
+      - preflight
       - verify
       - build
       - skill
@@ -499,37 +491,32 @@ jobs:
         run: |
           set -euo pipefail
           cat > release-notes.md <<'NOTES'
-          ## Version 1.1.23
+          ## Version ${{ needs.preflight.outputs.version }}
 
-          - Inspect `summary.progress.phase_timings_ms` to see where an index
-            build spent time. Historical reuse can save CPU while a full build
-            can finish sooner. An already published commit may have no timings.
-          - Use `repo status --expect-commit` and `--require-path` to check a
-            snapshot before querying. The CLI skill includes a guide to bounded
-            context, source excerpts, call evidence and linked Markdown.
-          - More precise call sites and source ranges improve code navigation.
-            Bounded Git reads, batched search writes and checkpoint-aware
-            cloning reduce rebuild work while preserving diagnostics.
-          - Prebuilt binaries and locked Cargo installations use `rustls` 0.23.46.
+          - Compare Pi with and without the CLI Skill on SWE-bench Verified
+            and DeepSWE using the optional evaluator in the source checkout.
+            Reports distinguish infrastructure errors, candidate failures and
+            successful pairs. Checkpoints retain input and image identities.
+          - Index performance checks require a distinct successful completion
+            and an in-budget measurement for each required phase. The evaluator
+            waits for running tasks until the configured deadline.
+          - Release builds now run alongside Rust checks after input validation.
+            Stable publication waits for quality checks, all six archives and
+            the CLI Skill bundle.
 
           ## Upgrade
 
-          Stop writers, drain or cancel active work and take a consistent backup
-          of the runtime database and shards. Preserve tasks, leases, checkpoints,
-          journals and repository-owned materials. Upgrade the service first.
-          Opening an older store adds the nullable `code_repository_files.okf_projection_v1`
-          column. Existing rows remain NULL until indexing populates them.
+          Version 1.2.0 keeps the CLI commands, database schema, service layout
+          and index format from 1.1.23. Stop writers, back up the database and
+          shards together, replace the binary and restart the managed service.
+          Check `relay-knowledge version --format json` and
+          `relay-knowledge repo status <alias> --format json`.
+          Current 1.1.23 indexes need no rebuild for this update. To roll back,
+          stop writers and restore the previous binary and matching backup.
+          Keep earlier evaluator output separate from new runs.
 
-          Check `repo status <alias> --expect-commit <sha> --format json`.
-          For `invalid_scope`, run `repo index <alias> --ref <sha>` once within
-          the authorized scope to rebuild with `call-sites-v6`. Wait for completion
-          and check `readiness.ready` and `readiness.reasons` again. Rust users
-          constructing public structs with literals should review the new fields.
-          For an exact rollback, stop writers and restore the prior binary with
-          its matching backup.
-
-          [Release notes](https://coolplayagent.github.io/relay-knowledge/en/releases/1.1.23.html) · [中文发布说明](https://coolplayagent.github.io/relay-knowledge/zh/releases/1.1.23.html)
-          [Index benchmarks](https://github.com/coolplayagent/relay-knowledge/blob/v1.1.23/docs/en/05-benchmarks/15-code-index-build-performance-2026-12-14.md)
+          [Release notes](https://coolplayagent.github.io/relay-knowledge/en/releases/${{ needs.preflight.outputs.version }}.html) · [中文发布说明](https://coolplayagent.github.io/relay-knowledge/zh/releases/${{ needs.preflight.outputs.version }}.html)
+          [Evaluation protocol](https://github.com/coolplayagent/relay-knowledge/blob/${{ needs.preflight.outputs.tag }}/docs/en/05-benchmarks/16-cli-skill-swebench-ab-evaluation.md)
 
           ## Install
 
@@ -538,12 +525,12 @@ jobs:
           Install the matching version from crates.io with Cargo.
 
           ```bash
-          cargo install relay-knowledge --version 1.1.23 --locked
+          cargo install relay-knowledge --version ${{ needs.preflight.outputs.version }} --locked
           ```
 
           ## CLI Skill
 
-          This release includes `relay-knowledge-cli-skill-${{ needs.verify.outputs.tag }}.tar.gz`, a ClawHub-compatible skill that teaches LLM agents to use the `relay-knowledge` CLI for local graph and code-repository workflows. The skill package includes root-level `README.md` guidance plus Linux x64 and Windows x64 binaries under `assets/`; agents prefer the matching bundled asset for the current operating system, CPU, and active command runner when `version --format json` succeeds, and use PATH only as a fallback or when explicitly requested. Windows `.exe` asset examples stay in PowerShell or cmd.exe instructions, not bash/POSIX command blocks. It is intentionally separate from MCP protocol access.
+          This release includes `relay-knowledge-cli-skill-${{ needs.preflight.outputs.tag }}.tar.gz`, a ClawHub-compatible skill that teaches LLM agents to use the `relay-knowledge` CLI for local graph and code-repository workflows. The skill package includes root-level `README.md` guidance plus Linux x64 and Windows x64 binaries under `assets/`; agents prefer the matching bundled asset for the current operating system, CPU, and active command runner when `version --format json` succeeds, and use PATH only as a fallback or when explicitly requested. Windows `.exe` asset examples stay in PowerShell or cmd.exe instructions, not bash/POSIX command blocks. It is intentionally separate from MCP protocol access.
 
           The optional ClawHub package contains the same instructions without embedded binaries because
           the registry enforces a 10 MB per-file limit. Its runtime selection falls back to a
@@ -551,14 +538,18 @@ jobs:
           Registry maintainers can use this command to publish the lightweight layout.
 
           ```bash
-          clawhub publish skills/relay-knowledge-cli --slug relay-knowledge-cli --name "Relay Knowledge CLI" --version ${{ needs.verify.outputs.version }}
+          clawhub publish skills/relay-knowledge-cli --slug relay-knowledge-cli --name "Relay Knowledge CLI" --version ${{ needs.preflight.outputs.version }}
           ```
 
           ## Verification
 
+          For Linux x64, download the archive and `checksums.txt` into the same
+          directory. Verify both the checksum and the release tag before installing.
+
           ```bash
-          sha256sum -c checksums.txt
-          gh attestation verify <artifact> -R coolplayagent/relay-knowledge
+          archive=relay-knowledge-${{ needs.preflight.outputs.tag }}-x86_64-unknown-linux-gnu.tar.gz
+          awk -v f="$archive" '$2 == f' checksums.txt | sha256sum --check -
+          gh attestation verify "$archive" -R coolplayagent/relay-knowledge --source-ref refs/tags/${{ needs.preflight.outputs.tag }}
           relay-knowledge --version
           relay-knowledge status --format json
           relay-knowledge service doctor --format json
@@ -587,9 +578,9 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          tag="${{ needs.verify.outputs.tag }}"
+          tag="${{ needs.preflight.outputs.tag }}"
           prerelease_args=()
-          if [[ "${{ needs.verify.outputs.prerelease }}" == "true" ]]; then
+          if [[ "${{ needs.preflight.outputs.prerelease }}" == "true" ]]; then
             prerelease_args+=(--prerelease)
           fi
 
@@ -610,9 +601,11 @@ jobs:
 
   publish-skill:
     name: Publish ClawHub skill
-    if: github.event_name == 'push'
+    if: >-
+      github.event_name == 'push' && !cancelled() &&
+      needs.preflight.result == 'success' && needs.release.result == 'success'
     needs:
-      - verify
+      - preflight
       - release
     runs-on: ubuntu-latest
     permissions:
@@ -647,9 +640,9 @@ jobs:
         run: |
           set -euo pipefail
           python3 tools/release/update_skill_metadata_version.py \
-            skills/relay-knowledge-cli/SKILL.md "${{ needs.verify.outputs.version }}"
+            skills/relay-knowledge-cli/SKILL.md "${{ needs.preflight.outputs.version }}"
           python3 tools/release/update_skill_metadata_version.py --check \
-            skills/relay-knowledge-cli/SKILL.md "${{ needs.verify.outputs.version }}"
+            skills/relay-knowledge-cli/SKILL.md "${{ needs.preflight.outputs.version }}"
           python3 - <<'PY'
           from pathlib import Path
 
@@ -673,7 +666,7 @@ jobs:
         run: |
           set -euo pipefail
           tags="latest"
-          if [[ "${{ needs.verify.outputs.prerelease }}" == "true" ]]; then
+          if [[ "${{ needs.preflight.outputs.prerelease }}" == "true" ]]; then
             tags="prerelease"
           fi
 
@@ -681,6 +674,6 @@ jobs:
           clawhub publish skills/relay-knowledge-cli \
             --slug relay-knowledge-cli \
             --name "Relay Knowledge CLI" \
-            --version "${{ needs.verify.outputs.version }}" \
-            --changelog "relay-knowledge ${{ needs.verify.outputs.tag }}" \
+            --version "${{ needs.preflight.outputs.version }}" \
+            --changelog "relay-knowledge ${{ needs.preflight.outputs.tag }}" \
             --tags "$tags"

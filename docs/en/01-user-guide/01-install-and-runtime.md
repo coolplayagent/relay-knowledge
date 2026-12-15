@@ -4,7 +4,7 @@
 
 This chapter covers the shortest path for getting the local development environment running. Full release, installer, and service-hosting requirements are covered in [Chapter 9: Service Deployment and Resident Operation](09-resident-service.md) and [Installation, Release, and Upgrade](../03-architecture-specs/19-installation-release-and-upgrade.md).
 
-For packaged installations, see the [1.1.23 release notes](../../../pages/en/releases/1.1.23.html). Back up the database and shards before upgrading. Check readiness for the required commit after the upgrade and rebuild indexes from earlier fact versions.
+For packaged installations, see the [1.2.0 release notes](../../../pages/en/releases/1.2.0.html). Back up the database and shards before upgrading and check the required commit afterward. Upgrading from 1.1.23 preserves the schema and index format. For older stores, see the [1.1.23 migration steps](../../../pages/en/releases/1.1.23.html).
 
 ## 1.1 Prerequisites
 

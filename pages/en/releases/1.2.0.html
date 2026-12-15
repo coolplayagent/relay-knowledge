@@ -1,0 +1,74 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <meta name="description" content="Version 1.2.0 adds a paired CLI Skill evaluator for SWE-bench Verified and DeepSWE. Existing 1.1.23 indexes stay usable. Release builds and quality checks now run in parallel." />
+    <link rel="stylesheet" href="../../assets/styles.css" />
+    <title>relay-knowledge 1.2.0 release notes</title>
+  </head>
+  <body>
+    <header class="topbar">
+      <a class="brand" href="../">relay-knowledge</a>
+      <nav aria-label="Page navigation">
+        <a href="../">English documentation</a>
+        <a href="../../zh/releases/1.2.0.html">中文</a>
+        <a href="https://github.com/coolplayagent/relay-knowledge/releases/tag/v1.2.0">GitHub Release</a>
+      </nav>
+    </header>
+    <main class="page release-note">
+      <section class="section">
+        <h1>relay-knowledge 1.2.0 release notes</h1>
+        <p>Version 1.2.0 adds a paired CLI Skill evaluator for SWE-bench Verified and DeepSWE. Existing 1.1.23 indexes stay usable. Release builds and quality checks now run in parallel.</p>
+        <p><time datetime="2026-12-15">December 15, 2026</time></p>
+        <p class="links">
+          <a href="https://github.com/coolplayagent/relay-knowledge/releases/tag/v1.2.0">Release downloads</a>
+          <a href="https://crates.io/crates/relay-knowledge/1.2.0">crates.io</a>
+          <a href="https://github.com/coolplayagent/relay-knowledge/releases/download/v1.2.0/checksums.txt">Checksums</a>
+        </p>
+      </section>
+      <section class="section">
+        <h2>Measure the effect of the CLI Skill</h2>
+        <p>The optional evaluator in the source checkout runs Pi on the same task with and without the Skill. Compare paired pass rates, tokens, cost and time. Reports keep infrastructure failures separate from candidate failures. A mode that requires a successful CLI query measures the effect of that extra instruction too.</p>
+        <p>Both suites record the runtime image. Changes to the Skill, launcher, proxy or harness produce a new tag. SWE-bench also checks the prepared task environment before scoring. Use a fresh output directory for the new evaluation protocol.</p>
+        <p>To check the evaluator without model credentials, use Python 3.12 and Node 22 in a checkout of this tag. The first sync downloads the locked dependencies. Live model runs require a separate Docker environment and incur provider charges.</p>
+        <pre><code class="language-bash">cd tools/relay_knowledge_skill_eval
+uv sync --locked --group dev
+uv run --locked pytest</code></pre>
+      </section>
+      <section class="section">
+        <h2>Index and publication checks</h2>
+        <p>During evaluation, polling a running index task uses its time budget. The limit of 100 attempts applies only to worker calls. The performance check requires separate cold and incremental completions and validates each named timing.</p>
+        <p>Release validation checks the requested version, lockfile, documentation and Skill before starting platform builds alongside Rust tests and package checks. Stable publication waits for all six archives and the Skill bundle.</p>
+      </section>
+      <section class="section">
+        <h2>Install, upgrade or roll back</h2>
+        <p class="notice">Drain or cancel active tasks, stop managed services and other writers, retain the previous executable and back up the database and all shards together. Upgrade remote services before their clients.</p>
+        <p>Install a verified archive or use Cargo. After restarting the service, check the version and the indexed repository. Replace <code>code</code> with your registered alias.</p>
+        <pre><code class="language-bash">cargo install relay-knowledge --version 1.2.0 --locked
+relay-knowledge version --format json
+relay-knowledge service doctor --format json
+relay-knowledge repo status code --format json</code></pre>
+        <p>The CLI commands, schema, index format, service layout and uninstall procedure are unchanged from 1.1.23. Upgrading from that version requires no index rebuild. For earlier formats, follow the <a href="./1.1.23.html">1.1.23 migration guidance</a>. To roll back, stop writers and restore the prior binary and its matching backup.</p>
+      </section>
+      <section class="section">
+        <h2>Packages and verification</h2>
+        <p>Choose Linux x64 or ARM64 (glibc 2.28 baseline), macOS Intel or Apple Silicon, or Windows x64 or ARM64. Windows ARM64 is cross-compiled. The <code>relay-knowledge-cli-skill-v1.2.0.tar.gz</code> archive bundles Linux x64 and Windows x64 executables, instructions and schemas.</p>
+        <p>In the download directory, verify the selected archive. This example uses Linux x64.</p>
+        <pre><code class="language-bash">archive=relay-knowledge-v1.2.0-x86_64-unknown-linux-gnu.tar.gz
+awk -v f="$archive" '$2 == f' checksums.txt | sha256sum --check -
+gh attestation verify "$archive" -R coolplayagent/relay-knowledge --source-ref refs/tags/v1.2.0</code></pre>
+      </section>
+      <section class="section">
+        <h2>Further reading</h2>
+        <div class="link-grid">
+          <a href="https://github.com/coolplayagent/relay-knowledge/blob/v1.2.0/docs/en/05-benchmarks/16-cli-skill-swebench-ab-evaluation.md">Evaluation protocol and historical results</a>
+          <a href="https://github.com/coolplayagent/relay-knowledge/blob/v1.2.0/tools/relay_knowledge_skill_eval/README.md">Evaluator setup and commands</a>
+          <a href="https://github.com/coolplayagent/relay-knowledge/blob/v1.2.0/docs/en/05-benchmarks/15-code-index-build-performance-2026-12-14.md">Benchmark results and method</a>
+          <a href="https://github.com/coolplayagent/relay-knowledge/blob/v1.2.0/docs/en/03-architecture-specs/19-installation-release-and-upgrade.md">Installation, release and upgrade</a>
+          <a href="https://github.com/coolplayagent/relay-knowledge/blob/v1.2.0/skills/relay-knowledge-cli/references/evidence-workflows.md">Snapshot and evidence guide</a>
+        </div>
+      </section>
+    </main>
+  </body>
+</html>

@@ -46,10 +46,9 @@ target/debug/relay-knowledge help --format json
 
 ## 安装发布版
 
-1.1.23 加快了代码索引构建，提供分阶段耗时，并支持在使用图谱证据前核对指定提交和文件。
-升级前请备份数据库及全部分片。升级服务和 CLI 后，若就绪检查返回 `invalid_scope`，
-请在已授权范围内重建索引。新增的 SQLite 列、事实版本变更和回滚步骤见
-[1.1.23 发布说明](pages/zh/releases/1.1.23.html)。
+1.2.0 在源码仓库中新增可选的 [CLI Skill 评测工具](tools/relay_knowledge_skill_eval/README.md)，
+并分别验证冷索引和增量更新的耗时。升级前请备份运行时数据库及全部分片。
+1.1.23 的有效索引可继续使用。安装、验证和回滚步骤见 [1.2.0 发布说明](pages/zh/releases/1.2.0.html)。
 
 [GitHub Releases](https://github.com/coolplayagent/relay-knowledge/releases)
 提供 Linux x64/ARM64、macOS Intel/Apple Silicon 和 Windows x64/ARM64

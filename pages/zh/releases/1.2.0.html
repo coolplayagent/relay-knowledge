@@ -1,0 +1,74 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <meta name="description" content="1.2.0 新增 CLI Skill 配对评测工具，支持 SWE-bench Verified 和 DeepSWE。1.1.23 的有效索引可继续使用。平台构建和质量检查改为并行执行。" />
+    <link rel="stylesheet" href="../../assets/styles.css" />
+    <title>relay-knowledge 1.2.0 发布说明</title>
+  </head>
+  <body>
+    <header class="topbar">
+      <a class="brand" href="../">relay-knowledge</a>
+      <nav aria-label="页面导航">
+        <a href="../">中文文档</a>
+        <a href="../../en/releases/1.2.0.html">English</a>
+        <a href="https://github.com/coolplayagent/relay-knowledge/releases/tag/v1.2.0">GitHub Release</a>
+      </nav>
+    </header>
+    <main class="page release-note">
+      <section class="section">
+        <h1>relay-knowledge 1.2.0 发布说明</h1>
+        <p>1.2.0 新增 CLI Skill 配对评测工具，支持 SWE-bench Verified 和 DeepSWE。1.1.23 的有效索引可继续使用。平台构建和质量检查改为并行执行。</p>
+        <p><time datetime="2026-12-15">2026 年 12 月 15 日</time></p>
+        <p class="links">
+          <a href="https://github.com/coolplayagent/relay-knowledge/releases/tag/v1.2.0">发布与下载</a>
+          <a href="https://crates.io/crates/relay-knowledge/1.2.0">crates.io</a>
+          <a href="https://github.com/coolplayagent/relay-knowledge/releases/download/v1.2.0/checksums.txt">Checksums</a>
+        </p>
+      </section>
+      <section class="section">
+        <h2>评估 CLI Skill 的效果</h2>
+        <p>源码仓库中的可选评测工具让 Pi 在同一任务上分别加载和不加载 Skill，配对比较通过率、Token 用量、费用和时间。报告分开统计基础设施故障与候选方案失败。若要求 Agent 必须成功查询 CLI，结果也包含这条附加指令的影响。</p>
+        <p>两套评测均记录实际运行镜像。Skill、启动器、代理或评测代码变更后，镜像标签随之变化。SWE-bench 在评分前还会核对任务镜像。请为新版评测协议使用新的输出目录。</p>
+        <p>在本版本源码中使用 Python 3.12 和 Node 22 执行以下离线检查。首次同步会下载锁定依赖，测试无需模型密钥。正式模型实验需要独立的 Docker 环境，并会产生模型调用费用。</p>
+        <pre><code class="language-bash">cd tools/relay_knowledge_skill_eval
+uv sync --locked --group dev
+uv run --locked pytest</code></pre>
+      </section>
+      <section class="section">
+        <h2>索引和发布检查</h2>
+        <p>评测时，轮询运行中的索引任务只消耗等待时间，100 次上限仅统计实际调用 worker 的次数。性能门禁分别核对冷建和增量更新的完成记录，逐项验证耗时指标。</p>
+        <p>发布流程先核对版本、锁文件、文档和 Skill，再并行执行平台构建、Rust 测试和打包检查。六个平台的压缩包和 Skill 包全部就绪后才允许正式发布。</p>
+      </section>
+      <section class="section">
+        <h2>安装、升级与回滚</h2>
+        <p class="notice">先等待活动任务完成或取消任务，停止托管服务和其他写入进程，保留旧程序，同时备份数据库及全部分片。远程部署先升级服务端，再升级客户端。</p>
+        <p>安装已验证的压缩包或使用 Cargo。重启服务后检查版本和仓库状态。请将 <code>code</code> 替换为已注册的仓库别名。</p>
+        <pre><code class="language-bash">cargo install relay-knowledge --version 1.2.0 --locked
+relay-knowledge version --format json
+relay-knowledge service doctor --format json
+relay-knowledge repo status code --format json</code></pre>
+        <p>相较 1.1.23，CLI 命令、数据库结构、索引格式、服务布局和卸载方式保持不变。从该版本升级无需重建索引。较早版本请参阅 <a href="./1.1.23.html">1.1.23 迁移说明</a>。回滚时先停止写入，恢复旧程序和对应备份。</p>
+      </section>
+      <section class="section">
+        <h2>发布产物和验证</h2>
+        <p>支持 Linux x64 和 ARM64（glibc 2.28 基线）、macOS Intel 和 Apple Silicon、Windows x64 和 ARM64。Windows ARM64 使用交叉编译。<code>relay-knowledge-cli-skill-v1.2.0.tar.gz</code> 包含 Linux x64 和 Windows x64 二进制、说明及 Schema。</p>
+        <p>在下载目录中核对选定的压缩包。下面以 Linux x64 为例。</p>
+        <pre><code class="language-bash">archive=relay-knowledge-v1.2.0-x86_64-unknown-linux-gnu.tar.gz
+awk -v f="$archive" '$2 == f' checksums.txt | sha256sum --check -
+gh attestation verify "$archive" -R coolplayagent/relay-knowledge --source-ref refs/tags/v1.2.0</code></pre>
+      </section>
+      <section class="section">
+        <h2>进一步阅读</h2>
+        <div class="link-grid">
+          <a href="https://github.com/coolplayagent/relay-knowledge/blob/v1.2.0/docs/zh/05-benchmarks/16-cli-skill-swebench-ab-evaluation.md">评测协议和历史结果</a>
+          <a href="https://github.com/coolplayagent/relay-knowledge/blob/v1.2.0/tools/relay_knowledge_skill_eval/README.md">评测工具安装与命令（英文）</a>
+          <a href="https://github.com/coolplayagent/relay-knowledge/blob/v1.2.0/docs/zh/05-benchmarks/15-code-index-build-performance-2026-12-14.md">构建性能与复测方法</a>
+          <a href="https://github.com/coolplayagent/relay-knowledge/blob/v1.2.0/docs/zh/03-architecture-specs/19-installation-release-and-upgrade.md">安装、发布与升级</a>
+          <a href="https://github.com/coolplayagent/relay-knowledge/blob/v1.2.0/skills/relay-knowledge-cli/references/evidence-workflows.md">快照与证据指南（英文）</a>
+        </div>
+      </section>
+    </main>
+  </body>
+</html>

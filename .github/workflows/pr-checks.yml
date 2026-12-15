@@ -270,6 +270,9 @@ jobs:
           python3 tools/release/update_skill_metadata_version.py --self-test --check \
             skills/relay-knowledge-cli/SKILL.md "$manifest_version"
 
+      - name: Check release tag and publication policy
+        run: python3 -m unittest discover -s tools/release -p test_release_inputs.py
+
       - name: Linux glibc compatibility policy gate
         run: |
           python3 tools/release/check_linux_glibc_compat.py --self-test \

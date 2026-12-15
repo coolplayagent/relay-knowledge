@@ -53,12 +53,11 @@ Proxies accept `host:port`; invalid values produce a diagnostic warning and fall
 
 ## Installing Releases
 
-Version 1.1.23 speeds up code indexing and reports time spent in each stage.
-You can verify a specific commit and required files before using graph evidence.
-Back up the database and all shards, upgrade the service and CLI together, then
-rebuild authorized repositories whose readiness check reports `invalid_scope`.
-See the [1.1.23 release notes](pages/en/releases/1.1.23.html) for the new
-SQLite column, the fact version change and rollback steps.
+Version 1.2.0 adds an optional [CLI Skill evaluator](tools/relay_knowledge_skill_eval/README.md)
+in the source checkout and verifies cold and incremental index timings separately.
+Back up the runtime database and all shards before upgrading. Existing 1.1.23
+indexes remain compatible. See the [1.2.0 release notes](pages/en/releases/1.2.0.html)
+for installation, verification and rollback.
 
 [GitHub Releases](https://github.com/coolplayagent/relay-knowledge/releases)
 provide prebuilt archives for Linux x64/ARM64, macOS Intel/Apple Silicon, and
