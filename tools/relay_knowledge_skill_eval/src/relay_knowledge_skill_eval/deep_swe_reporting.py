@@ -42,6 +42,7 @@ def write_deep_swe_report(
     *,
     skill_version: str,
     skill_sha256: str,
+    runtime_image: str = "",
     expected_results: int = 226,
     output_path: Path | None = None,
 ) -> Path:
@@ -72,6 +73,7 @@ def write_deep_swe_report(
                 "thinking": "high",
                 "pi_version": "0.80.3",
                 "pier_revision": DEEP_SWE_PIER_REVISION,
+                "runtime_image": runtime_image,
                 "skill_version": skill_version,
                 "skill_sha256": skill_sha256,
             },

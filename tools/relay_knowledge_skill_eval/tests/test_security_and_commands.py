@@ -190,7 +190,6 @@ def test_docker_key_is_forwarded_by_name_not_command_value(
         tool_root=tmp_path,
         cache_dir=tmp_path,
         runtime_image="runtime",
-        image_prefix="prefix",
         api_key=secret,
         redactor=SecretRedactor(secret),
     )
@@ -231,7 +230,6 @@ def test_runtime_image_build_targets_linux_amd64(tmp_path: Path, monkeypatch) ->
         tool_root=tool_root,
         cache_dir=tmp_path / "cache",
         runtime_image="runtime",
-        image_prefix="prefix",
         api_key="secret",
         redactor=SecretRedactor("secret"),
     )
@@ -260,7 +258,6 @@ def test_runtime_network_uses_fixed_deepseek_egress_proxy(
         tool_root=tmp_path,
         cache_dir=tmp_path,
         runtime_image="runtime",
-        image_prefix="prefix",
         api_key="secret",
         redactor=SecretRedactor("secret"),
     )
@@ -301,7 +298,6 @@ def test_partial_runtime_setup_is_cleaned_and_can_retry(
         tool_root=tmp_path,
         cache_dir=tmp_path,
         runtime_image="runtime",
-        image_prefix="prefix",
         api_key="secret",
         redactor=SecretRedactor("secret"),
     )
@@ -348,7 +344,7 @@ def test_agent_environment_reuses_preindexed_relay_home() -> None:
 def test_runtime_image_identity_includes_skill_content_hash(tmp_path: Path) -> None:
     paths = RuntimePaths(
         workspace=tmp_path,
-        tool_root=tmp_path,
+        tool_root=Path(__file__).resolve().parents[1],
         cache_dir=tmp_path / "cache",
         output_dir=tmp_path / "output",
         dataset_path=tmp_path / "dataset.jsonl",

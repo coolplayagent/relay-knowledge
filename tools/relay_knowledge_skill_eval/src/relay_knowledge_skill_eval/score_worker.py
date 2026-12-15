@@ -21,6 +21,7 @@ def main() -> None:
     )
     diagnostics, seconds = harness._score_direct(
         item=item,
+        instance_image=str(payload["instance_image"]),
         condition=str(payload["condition"]),
         generated_patch=str(payload["generated_patch"]),
         run_id=str(payload["run_id"]),

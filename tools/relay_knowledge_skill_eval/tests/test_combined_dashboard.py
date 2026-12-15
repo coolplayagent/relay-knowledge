@@ -3,6 +3,9 @@ from __future__ import annotations
 import json
 from pathlib import Path
 
+import pytest
+
+from relay_knowledge_skill_eval import combined_dashboard
 from relay_knowledge_skill_eval.combined_dashboard import (
     _completed,
     _condition_row,
@@ -58,3 +61,56 @@ def test_dashboard_counts_every_accepted_repository_query_kind() -> None:
     )
 
     assert '知识库查询</span><span class="metric-value">15</span>' in rendered
+
+
+def test_dashboard_watcher_recovers_partial_reports_and_escapes_task_names(
+    tmp_path, monkeypatch
+):
+    swe = tmp_path / "swe.json"
+    deep = tmp_path / "deep.json"
+    swe.write_text("{", encoding="utf-8")
+    target = tmp_path / "site" / "live.html"
+    snapshots = []
+
+    def pause(delay):
+        assert delay == 15
+        snapshots.append(target.read_text(encoding="utf-8"))
+        if len(snapshots) == 2:
+            deep.write_text(
+                json.dumps(
+                    {
+                        "metadata": {},
+                        "results": [
+                            {
+                                "instance_id": "<task>",
+                                "condition": "baseline",
+                                "swebench": {"resolved": False},
+                            },
+                            {
+                                "instance_id": "<task>",
+                                "condition": "skill",
+                                "resolved": True,
+                                "tokens": {"total": 1001},
+                            },
+                            {"instance_id": "partial", "condition": "skill"},
+                            {"condition": "other"},
+                        ],
+                    }
+                ),
+                encoding="utf-8",
+            )
+        if len(snapshots) == 3:
+            raise StopIteration
+
+    monkeypatch.setattr(combined_dashboard.time, "sleep", pause)
+    with pytest.raises(StopIteration):
+        combined_dashboard.watch_combined_dashboard(
+            swe_report_path=swe,
+            deep_swe_report_path=deep,
+            output_dir=target.parent,
+        )
+    assert snapshots[0] == snapshots[1]
+    assert "&lt;task&gt;" in snapshots[-1]
+    assert "<task>" not in snapshots[-1]
+    assert "✓ 通过" in snapshots[-1] and "未通过" in snapshots[-1]
+    assert "<code>partial</code>" not in snapshots[-1]

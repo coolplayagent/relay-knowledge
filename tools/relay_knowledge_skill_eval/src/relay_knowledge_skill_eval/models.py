@@ -114,6 +114,7 @@ class EvalResult(BaseModel):
 
     instance_id: str
     condition: Condition
+    instance_image: str = ""
     attempt: int = 1
     infrastructure_retries: int = 0
     outcome: RunOutcome

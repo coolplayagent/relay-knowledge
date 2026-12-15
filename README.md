@@ -325,6 +325,13 @@ Run history, reports, patches, and resume state stay under
 the exact pinned commits and reproducible detached-checkout preparation for
 external repositories.
 
+### CLI Skill evaluation
+
+The [paired evaluator](tools/relay_knowledge_skill_eval/README.md) compares Pi
+with and without the published CLI Skill on SWE-bench Verified and DeepSWE.
+See the [protocol and historical results](docs/en/05-benchmarks/16-cli-skill-swebench-ab-evaluation.md)
+before interpreting a change in pass rate. Offline tests need no model credentials.
+
 ### Browser Checks
 
 ```bash

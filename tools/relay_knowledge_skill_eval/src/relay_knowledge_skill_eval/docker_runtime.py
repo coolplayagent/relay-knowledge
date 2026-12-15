@@ -33,14 +33,12 @@ class DockerRuntime:
         tool_root: Path,
         cache_dir: Path,
         runtime_image: str,
-        image_prefix: str,
         api_key: str,
         redactor: SecretRedactor,
     ) -> None:
         self.tool_root = tool_root
         self.cache_dir = cache_dir
         self.runtime_image = runtime_image
-        self.image_prefix = image_prefix
         self.api_key = api_key
         self.redactor = redactor
         self.runtime_container = ""
@@ -91,9 +89,6 @@ class DockerRuntime:
     def image_exists(self, image: str) -> bool:
         result = self.run_command(["docker", "image", "inspect", image], check=False)
         return result.returncode == 0
-
-    def instance_image(self, instance_id: str) -> str:
-        return f"{self.image_prefix}.{instance_id}:latest"
 
     def start_runtime_container(self) -> None:
         with self._runtime_lock:
@@ -150,7 +145,7 @@ class DockerRuntime:
             self.egress_proxy = proxy
             self.egress_proxy_ip = proxy_ip
 
-    def start_instance(self, instance_id: str, condition: str) -> tuple[str, float]:
+    def start_instance(self, instance_image: str, condition: str) -> tuple[str, float]:
         self.start_runtime_container()
         name = f"relay-skill-eval-{condition}-{uuid.uuid4().hex[:10]}"
         started = time.monotonic()
@@ -171,7 +166,7 @@ class DockerRuntime:
         ]
         for variable, value in RELAY_KNOWLEDGE_ENVIRONMENT:
             command.extend(["-e", f"{variable}={value}"])
-        command.extend([self.instance_image(instance_id), "sleep", "infinity"])
+        command.extend([instance_image, "sleep", "infinity"])
         environment = os.environ.copy()
         environment["DEEPSEEK_API_KEY"] = self.api_key
         self.run_command(command, env=environment)

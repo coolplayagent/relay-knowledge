@@ -14,7 +14,7 @@ from pier.models.agent.context import AgentContext
 from pier.models.agent.network import NetworkAllowlist
 
 from relay_knowledge_skill_eval.docker_runtime import merge_relay_environment
-from relay_knowledge_skill_eval.indexer import parse_index_progress
+from relay_knowledge_skill_eval.indexer import IndexPoll
 from relay_knowledge_skill_eval.models import Condition, TokenUsage, ToolUsage
 from relay_knowledge_skill_eval.pi_events import (
     REPOSITORY_QUERY_COMMANDS,
@@ -615,62 +615,23 @@ class PiDeepSweAgent(BaseAgent):
         deadline: float,
         entries: list[dict[str, object]],
     ) -> None:
-        for _ in range(100):
+        poll = IndexPoll(deadline)
+        while True:
             output = await self._run_index_command(
                 environment,
                 f"{RELAY_BINARY} repo status deepswe --format json",
                 deadline,
                 entries,
             )
-            progress = parse_index_progress(output)
-            if not progress.state:
-                if progress.indexed_scope_present:
-                    return
-                raise RuntimeError("Repository index ended without an indexed scope")
-            if progress.state == "succeeded":
+            action = poll.next_action(output)
+            if action is None:
                 return
-            if progress.state in {"failed", "dead_letter", "cancelled"}:
-                raise RuntimeError(
-                    f"Repository index task reached terminal state {progress.state}"
-                )
-            if progress.state in {"queued", "retrying", "pending"}:
-                if progress.state == "retrying":
-                    delay = max(
-                        0.0,
-                        (progress.next_retry_at_ms / 1000) - time.time(),
-                    )
-                    if delay > 0:
-                        remaining = deadline - time.monotonic()
-                        if remaining <= 0:
-                            raise TimeoutError("Repository pre-index timeout expired")
-                        await asyncio.sleep(min(delay, remaining))
-                        if time.monotonic() >= deadline:
-                            raise TimeoutError("Repository pre-index timeout expired")
-                        continue
-                worker = f"{RELAY_BINARY} repo index-worker"
-                if progress.task_id:
-                    worker += f" --task-id {shlex.quote(progress.task_id)}"
+            if action.wait_seconds:
+                await asyncio.sleep(action.wait_seconds)
+            else:
                 await self._run_index_command(
-                    environment,
-                    worker + " --format json",
-                    deadline,
-                    entries,
+                    environment, shlex.join(action.worker), deadline, entries
                 )
-                continue
-            if progress.state == "running":
-                remaining = deadline - time.monotonic()
-                if remaining <= 0:
-                    raise TimeoutError(
-                        "Repository index lease did not complete before timeout"
-                    )
-                await asyncio.sleep(min(2.0, remaining))
-                continue
-            raise RuntimeError(
-                f"Unsupported repository index task state: {progress.state!r}"
-            )
-        raise RuntimeError(
-            "Repository index exceeded 100 bounded worker/status attempts"
-        )
 
     async def _run_index_command(
         self,

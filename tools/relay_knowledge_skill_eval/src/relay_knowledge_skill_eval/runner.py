@@ -34,7 +34,7 @@ from relay_knowledge_skill_eval.reporting import write_reports
 from relay_knowledge_skill_eval.security import SecretRedactor
 from relay_knowledge_skill_eval.swebench_support import SweBenchHarness
 
-PI_STREAM_CHUNK_CHARS = 64 * 1024
+PI_STREAM_CHUNK_BYTES = 64 * 1024
 PI_STREAM_QUEUE_ITEMS = 256
 PI_OUTPUT_BUDGET_BYTES = 64 * 1024 * 1024
 PATCH_OUTPUT_BUDGET_BYTES = 64 * 1024 * 1024
@@ -172,7 +172,9 @@ class SkillEvaluator:
         image_started = time.monotonic()
         try:
             with self._image_lock:
-                image_prepare_seconds = self._scorer.ensure_instance_image(item)
+                instance_image, image_prepare_seconds = (
+                    self._scorer.ensure_instance_image(item)
+                )
         except Exception as exc:
             shared_prepare = (time.monotonic() - image_started) / max(1, len(selected))
             results: list[EvalResult] = []
@@ -211,6 +213,7 @@ class SkillEvaluator:
                         item,
                         condition,
                         shared_prepare,
+                        instance_image,
                         existing.get(f"{item.instance_id}:{condition.value}"),
                         existing,
                     )
@@ -222,6 +225,7 @@ class SkillEvaluator:
                 item,
                 condition,
                 shared_prepare,
+                instance_image,
                 existing.get(f"{item.instance_id}:{condition.value}"),
                 existing,
             )
@@ -233,6 +237,7 @@ class SkillEvaluator:
         item: SweBenchItem,
         condition: Condition,
         image_prepare_seconds: float,
+        instance_image: str,
         previous: EvalResult | None,
         existing: dict[str, EvalResult],
     ) -> EvalResult:
@@ -240,6 +245,7 @@ class SkillEvaluator:
             item,
             condition,
             image_prepare_seconds=image_prepare_seconds,
+            instance_image=instance_image,
             previous=previous,
         )
         self._checkpoint_result(result, existing)
@@ -275,6 +281,7 @@ class SkillEvaluator:
         condition: Condition,
         *,
         image_prepare_seconds: float,
+        instance_image: str,
         previous: EvalResult | None,
     ) -> EvalResult:
         end_to_end_started = time.monotonic()
@@ -300,7 +307,7 @@ class SkillEvaluator:
         diagnostics = None
         try:
             container, timings.container_start_seconds = self._runtime.start_instance(
-                item.instance_id, condition.value
+                instance_image, condition.value
             )
             self._reset_repository(container, item.base_commit)
             if condition is Condition.SKILL:
@@ -429,6 +436,7 @@ class SkillEvaluator:
                         item=item,
                         condition=condition.value,
                         generated_patch=generated_patch,
+                        instance_image=instance_image,
                     )
         except Exception as exc:  # persist the failed attempt for diagnosis/resume
             if outcome in {RunOutcome.TIMED_OUT, RunOutcome.AGENT_ERROR} and (
@@ -445,6 +453,7 @@ class SkillEvaluator:
         timings.end_to_end_seconds = time.monotonic() - end_to_end_started
         return EvalResult(
             instance_id=item.instance_id,
+            instance_image=instance_image,
             condition=condition,
             attempt=previous.attempt + 1 if previous is not None else 1,
             infrastructure_retries=(
@@ -553,18 +562,15 @@ class SkillEvaluator:
             stdin=subprocess.PIPE,
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
             env=os.environ.copy(),
         )
-        stream: queue.Queue[tuple[str, str | None, float]] = queue.Queue(
+        stream: queue.Queue[tuple[str, bytes | None, float]] = queue.Queue(
             maxsize=PI_STREAM_QUEUE_ITEMS
         )
 
         def drain(label: str, handle: object) -> None:
             while True:
-                chunk = handle.readline(PI_STREAM_CHUNK_CHARS)
+                chunk = handle.read1(PI_STREAM_CHUNK_BYTES)
                 if not chunk:
                     break
                 stream.put((label, chunk, time.monotonic()))
@@ -580,7 +586,7 @@ class SkillEvaluator:
         stderr_thread.start()
         if process.stdin is None:
             raise RuntimeError("Pi stdin pipe is unavailable")
-        process.stdin.write(prompt)
+        process.stdin.write(prompt.encode("utf-8"))
         process.stdin.close()
         last_output = time.monotonic()
         ended_streams: set[str] = set()
@@ -590,13 +596,12 @@ class SkillEvaluator:
         transport_error = False
         output_limited = False
         output_bytes = 0
-        pending = {"stdout": "", "stderr": ""}
+        pending = {"stdout": bytearray(), "stderr": bytearray()}
         trace_path.parent.mkdir(parents=True, exist_ok=True)
         trace_mode = "at" if append_trace and trace_path.exists() else "wt"
 
         def consume_line(label: str, line: str, observed_at: float) -> None:
-            nonlocal last_output, transport_error
-            last_output = observed_at
+            nonlocal transport_error
             redacted = self._redactor.redact(line)
             transport_error = transport_error or stream_has_transport_error(
                 label, redacted
@@ -619,6 +624,7 @@ class SkillEvaluator:
                 elif (
                     now - last_output >= self._config.stall_timeout_seconds
                     and process.poll() is None
+                    and stream.empty()
                     and not stalled
                 ):
                     stalled = True
@@ -634,21 +640,31 @@ class SkillEvaluator:
                     continue
                 if chunk is None:
                     if pending[label]:
-                        consume_line(label, pending[label], observed_at)
-                        pending[label] = ""
+                        consume_line(
+                            label,
+                            pending[label].decode("utf-8", "replace"),
+                            observed_at,
+                        )
+                        pending[label].clear()
                     ended_streams.add(label)
                     continue
-                output_bytes += len(chunk.encode("utf-8", errors="replace"))
+                last_output = max(last_output, observed_at)
+                output_bytes += len(chunk)
                 if output_bytes > PI_OUTPUT_BUDGET_BYTES and not output_limited:
                     output_limited = True
                     self._terminate_container_process(container, pid_file)
                     process.kill()
                 if output_limited:
                     continue
-                pending[label] += chunk
-                while "\n" in pending[label]:
-                    line, pending[label] = pending[label].split("\n", 1)
+                # Buffer bytes until a complete line so split secrets and UTF-8
+                # characters are processed together even on a slow pipe.
+                parts = chunk.split(b"\n")
+                for part in parts[:-1]:
+                    pending[label].extend(part)
+                    line = pending[label].decode("utf-8", "replace")
+                    pending[label].clear()
                     consume_line(label, line + "\n", observed_at)
+                pending[label].extend(parts[-1])
         try:
             returncode = process.wait(timeout=10)
         except subprocess.TimeoutExpired:

@@ -6,6 +6,8 @@ import tarfile
 import urllib.error
 from pathlib import Path
 
+import pytest
+
 from relay_knowledge_skill_eval import assets
 
 
@@ -97,6 +99,18 @@ def test_release_skill_uses_unique_atomic_extraction_directory(
     assert extraction_roots[0].startswith(".extracting-")
     assert extraction_roots[0].endswith(".tmp")
     assert not list(prepared.parent.glob(".extracting-*.tmp"))
+    assert assets.prepare_skill(cache_dir=cache, version=version) == (
+        prepared,
+        checksum,
+    )
+    assert len(extraction_roots) == 1
+    (prepared / "SKILL.md").write_text("changed", encoding="utf-8")
+    with pytest.raises(RuntimeError, match="modified"):
+        assets.prepare_skill(cache_dir=cache, version=version)
+    (prepared.parent / "tree.sha256").unlink()
+    with pytest.raises(RuntimeError, match="different content"):
+        assets.prepare_skill(cache_dir=cache, version=version)
+    assert not list(prepared.parent.glob(".extracting-*.tmp"))
 
 
 def test_atomic_skill_publication_accepts_identical_race_winner(
@@ -140,3 +154,27 @@ def test_private_release_download_falls_back_to_authenticated_gh(
         asset_name="asset.tar.gz",
     )
     assert destination.read_bytes() == b"asset"
+
+
+def test_local_skill_hash_frames_filenames_and_content(tmp_path: Path) -> None:
+    a = tmp_path / "first"
+    b = tmp_path / "second"
+    a.mkdir()
+    b.mkdir()
+    (a / "a").write_bytes(b"bc")
+    (b / "ab").write_bytes(b"c")
+    assert assets._tree_sha256(a) != assets._tree_sha256(b)
+
+
+@pytest.mark.parametrize("name", ["link", "../escape"])
+def test_archive_rejects_links_and_traversal(tmp_path: Path, name: str) -> None:
+    path = tmp_path / "skill.tar.gz"
+    with tarfile.open(path, "w:gz") as archive:
+        member = tarfile.TarInfo(name)
+        if name == "link":
+            member.type = tarfile.SYMTYPE
+            member.linkname = "target"
+        archive.addfile(member)
+    with pytest.raises(RuntimeError, match="archive member"):
+        assets._safe_extract(path, tmp_path / "staging")
+    assert not (tmp_path / "escape").exists()

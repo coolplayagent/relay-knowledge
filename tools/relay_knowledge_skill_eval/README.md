@@ -39,8 +39,23 @@ immutable revision `91aa3ed51b709be6457e12d00300a6a596d4c6a3`, requires exactly
 500 unique rows, and verifies both downloaded and cached normalized JSONL against
 SHA-256 `de1e478b9b64b2d69a46bfe329273f3dc56f201307cd6dd0055f8d9a4de98841`.
 It also verifies the published
-`relay-knowledge-cli-skill-v1.1.13.tar.gz` against the release checksum. It does
-not build the skill binary from source.
+`relay-knowledge-cli-skill-v<version>.tar.gz` for the checkout’s Cargo version against the release checksum. Run the evaluator from this source checkout, including after installing its wheel.
+
+## Image identity and recovery
+
+The runtime tag includes the full Skill SHA-256 and the digest of the Pi launcher,
+proxy, Dockerfile, evaluator sources, manifest and lockfile. Both suites retain
+the exact tag in their run metadata. SWE-bench base, environment and instance
+tags incorporate generated scripts, Dockerfiles and pinned inputs. Each build
+uses a private staging directory in the configured cache. Each condition records
+its instance image, and scoring verifies the same identity. Start a new output
+directory for runs made before harness signature version 3.
+
+Running tasks and retry windows consume the index deadline, normally 600 seconds
+for Verified and 900 seconds for DeepSWE. Only worker claims count toward the
+100-call cap. Each chunk of Pi output counts as activity. A partial line is
+decoded and redacted when complete. See the [evaluation protocol](../../docs/en/05-benchmarks/16-cli-skill-swebench-ab-evaluation.md)
+for timing and interpretation.
 
 ## Commands
 
@@ -65,7 +80,7 @@ uv run relay-knowledge-skill-eval run `
   --agent-timeout 3600 `
   --max-continuations 3 `
   --stall-timeout 600 `
-  --output-dir ..\..\.evals\relay-knowledge-skill\runs\1.1.13-forced-skill-parallel
+  --output-dir ..\..\.evals\relay-knowledge-skill\runs\forced-skill-parallel
 ```
 
 After the 10-instance smoke run has produced 20 condition records, continue the
@@ -79,7 +94,7 @@ uv run relay-knowledge-skill-eval run `
   --parallel-conditions `
   --require-skill-use `
   --agent-timeout 3600 `
-  --output-dir ..\..\.evals\relay-knowledge-skill\runs\1.1.13-forced-skill-parallel
+  --output-dir ..\..\.evals\relay-knowledge-skill\runs\forced-skill-parallel
 ```
 
 To stop at the first 100 rows in the official Verified split while preserving the
@@ -367,8 +382,10 @@ content cannot silently reuse an image built from older bytes.
 Local skill caches are copied through a temporary directory and rehashed before
 reuse, so interrupted or manually changed cache trees are rebuilt.
 Release downloads and extraction also use per-invocation UUID staging paths and
-atomically publish a validated skill tree, preventing cold-cache races between
-parallel prepare or run processes.
+atomically publish a validated Skill tree. Subsequent runs rehash the extracted
+files against the recorded tree digest and reject a modified copy. Clear only
+the affected release cache directory before retrying. Use regular files for
+local Skill inputs and release archives. Linked files are rejected.
 Agent containers mount the runtime skill and CLI volume read-only; per-task index
 state remains writable only in the task container's isolated `/tmp` directory.
 SWE-bench Agent containers use an internal Docker network with no default egress.
@@ -416,7 +433,7 @@ total tokens, 3.8% less reported cost, and 4.9% less agent time; SWE-bench Skill
 used 23.6% more total tokens, 20.9% more cost, and 17.1% more agent time.
 
 The full tables and interpretation are recorded in
-`docs/zh/05-benchmarks/13-cli-skill-swebench-ab-evaluation.md`. These numbers
+`docs/zh/05-benchmarks/16-cli-skill-swebench-ab-evaluation.md`. These numbers
 measure the explicit `--require-skill-use` protocol, not the isolated effect of
 merely making a skill available. Raw traces and scorer artifacts remain in the
 gitignored evaluation archive rather than Git.
@@ -424,12 +441,13 @@ gitignored evaluation archive rather than Git.
 ## Development checks
 
 ```powershell
-uv run ruff format --check .
-uv run ruff check .
-uv run pytest
+uv sync --locked --group dev
+uv run --locked ruff format --check src tests
+uv run --locked ruff check src tests
+uv run --locked pytest --cov=relay_knowledge_skill_eval --cov-precision=2 --cov-fail-under=90.01
 ```
 
-Tests use fake Docker, Pi, relay indexer, and SWE-bench boundaries to cover trace
+Benchmark Checks uses Python 3.12 and Node 22. Tests exercise real process pipes, local Git checkouts, the pinned SWE-bench 4.1.0 cached-report API and simulated Docker, Pi and indexer boundaries. They cover trace
 parsing, timing segmentation, A/B command equality, redaction, checkpoint recovery,
 timeouts, incomplete JSONL, empty and over-budget patches, successful mandatory
 queries, Docker client cleanup, scorer failure, reporting, and smoke-to-full

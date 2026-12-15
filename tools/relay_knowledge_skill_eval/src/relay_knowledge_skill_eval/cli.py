@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import subprocess
@@ -28,12 +29,14 @@ from relay_knowledge_skill_eval.runner import (
     SkillEvaluator,
 )
 from relay_knowledge_skill_eval.security import SecretRedactor
-from relay_knowledge_skill_eval.swebench_support import SweBenchHarness
+from relay_knowledge_skill_eval.swebench_support import (
+    SWEBENCH_VERSION,
+    SweBenchHarness,
+)
 
 PI_VERSION = "0.80.3"
 NODE_VERSION = "22.19.0"
-SWEBENCH_VERSION = "4.1.0"
-HARNESS_VERSION = "2"
+HARNESS_VERSION = "3"
 MODEL = "deepseek-v4-flash"
 THINKING = "high"
 IMAGE_PREFIX = "sweb.eval.x86_64"
@@ -95,7 +98,8 @@ def prepare(
         image_seconds = 0.0
         for index, item in enumerate(selected, start=1):
             typer.echo(f"[{index}/{len(selected)}] preparing {item.instance_id}")
-            image_seconds += scorer.ensure_instance_image(item)
+            _, elapsed = scorer.ensure_instance_image(item)
+            image_seconds += elapsed
     finally:
         runtime.close()
     typer.echo(
@@ -373,11 +377,14 @@ def deep_swe_report(
     report_output = resolved_output / "report.json"
     skill_version = repository_version(paths.workspace)
     skill_sha256 = ""
+    runtime_image = ""
     if report_output.exists():
         try:
             existing = json.loads(report_output.read_text(encoding="utf-8"))
             metadata = existing.get("metadata", {})
             if isinstance(metadata, dict):
+                if isinstance(metadata.get("runtime_image"), str):
+                    runtime_image = metadata["runtime_image"]
                 recorded_version = metadata.get("skill_version")
                 recorded_sha = metadata.get("skill_sha256")
                 if isinstance(recorded_version, str) and recorded_version:
@@ -389,6 +396,7 @@ def deep_swe_report(
     report_path = write_deep_swe_report(
         resolved_output / JOBS_DIR_NAME,
         output_path=report_output,
+        runtime_image=runtime_image,
         skill_version=skill_version,
         skill_sha256=skill_sha256,
     )
@@ -425,6 +433,17 @@ def combined_dashboard(
 
 def resolve_paths(*, cache_dir: Path | None, output_dir: Path | None) -> RuntimePaths:
     tool_root = Path(__file__).resolve().parents[2]
+    if not (tool_root / "docker" / "Dockerfile.runtime").is_file():
+        # An installed wheel still needs the selected source checkout for
+        # Cargo metadata, Git provenance and the Docker build context.
+        cwd = Path.cwd().resolve()
+        for candidate in (cwd, *cwd.parents):
+            root = candidate / "tools" / "relay_knowledge_skill_eval"
+            if (root / "docker" / "Dockerfile.runtime").is_file():
+                tool_root = root
+                break
+        else:
+            raise typer.BadParameter("Run the evaluator in a relay-knowledge checkout")
     workspace = tool_root.parent.parent
     eval_root = workspace / ".evals" / "relay-knowledge-skill"
     resolved_cache = (cache_dir or eval_root / "cache").resolve()
@@ -475,14 +494,34 @@ def make_runtime(
         character not in "0123456789abcdef" for character in skill_sha256.lower()
     ):
         raise ValueError("skill_sha256 must be a hexadecimal SHA-256 digest")
+    # Hash the actual runner inputs in a stable order. Ignore bytecode,
+    # generated reports, tests, local credentials and unrelated checkout files.
+    root = paths.tool_root
+    package = Path(__file__).resolve().parent
+    sources = sorted(package.glob("*.py"))
+    if not sources:
+        raise ValueError(f"Missing evaluation harness under {root}")
+    digest = hashlib.sha256()
+    for path in [
+        root / "docker" / "Dockerfile.runtime",
+        root / "docker" / "pi-eval",
+        root / "docker" / "deepseek-egress-proxy.mjs",
+        root / "pyproject.toml",
+        root / "uv.lock",
+        *sources,
+    ]:
+        name = (
+            path.name if path.parent == package else path.relative_to(root).as_posix()
+        )
+        digest.update(name.encode() + b"\0")
+        digest.update(hashlib.sha256(path.read_bytes()).digest())
     return DockerRuntime(
         tool_root=paths.tool_root,
         cache_dir=paths.cache_dir,
         runtime_image=(
             f"relay-knowledge-skill-eval:pi-{PI_VERSION}-v{version}-"
-            f"skill-{skill_sha256.lower()}"
+            f"{digest.hexdigest()[:24]}-skill-{skill_sha256.lower()}"
         ),
-        image_prefix=IMAGE_PREFIX,
         api_key=api_key,
         redactor=redactor,
     )

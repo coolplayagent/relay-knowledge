@@ -228,6 +228,7 @@ async def _run(
         jobs_dir,
         expected_results=EXPECTED_RESULTS,
         output_path=report_path,
+        runtime_image=runtime_image,
         skill_version=skill_version,
         skill_sha256=skill_sha256,
     )
@@ -238,6 +239,7 @@ async def _run(
                     jobs_dir,
                     expected_results=EXPECTED_RESULTS,
                     output_path=report_path,
+                    runtime_image=runtime_image,
                     skill_version=skill_version,
                     skill_sha256=skill_sha256,
                 )
@@ -249,6 +251,7 @@ async def _run(
                     jobs_dir,
                     expected_results=EXPECTED_RESULTS,
                     output_path=report_path,
+                    runtime_image=runtime_image,
                     skill_version=skill_version,
                     skill_sha256=skill_sha256,
                 )
@@ -259,6 +262,7 @@ async def _run(
                 jobs_dir,
                 expected_results=EXPECTED_RESULTS,
                 output_path=report_path,
+                runtime_image=runtime_image,
                 skill_version=skill_version,
                 skill_sha256=skill_sha256,
             )

@@ -1,4 +1,7 @@
-# relay-knowledge CLI skill 的 SWE-bench A/B 测评
+# CLI Skill 在 SWE-bench 与 DeepSWE 上的配对评测
+
+[中文](16-cli-skill-swebench-ab-evaluation.md) | [English](../../en/05-benchmarks/16-cli-skill-swebench-ab-evaluation.md)
+
 
 ## 目标
 
@@ -28,13 +31,13 @@ baseline 禁用全部 skill；treatment 同样禁用自动 skill 发现，只显
 强制使用变体通过 `--require-skill-use` 只在 treatment prompt 中要求执行
 skill 自带的 CLI，并通过 `--parallel-conditions` 并行运行同题两组。配合
 `--concurrency 2` 时最多同时运行 2 个 baseline 与 2 个 treatment Agent，
-官方评分也由独立宿主 Python 子进程并行控制隔离的 Linux Docker 评分容器。
+官方评分使用独立的 Linux Docker 评分容器，Windows 宿主额外使用独立 Python 子进程。
 该变体衡量的是“加载 skill + 强制使用提示”的组合效果，其结果目录与
 checkpoint 必须和默认受控协议隔离。
 
 Pi 运行过程中如果发生网络、限流或进程中断，harness 会保留当前容器、工作树
 和 Pi session，在同一小时总时限内最多发送 3 次继续指令。连续 10 分钟没有任何
-输出也按可恢复中断处理。每次续跑都会写入 trace 和报告，不会重置已经完成的工作。
+输出也按可恢复中断处理。每个 stdout 或 stderr 片段都会刷新活动时间，整行组装后再进行 UTF-8 解码和脱敏。每次续跑都会写入 trace 和报告，不会重置已经完成的工作。
 只有停滞、已识别传输故障或明确的临时进程退出码会触发续跑；普通非零退出属于最终
 Agent 失败，不会被反复记成可重试基础设施故障。
 传输识别同时覆盖 `request timed out`、`timeout` 等文本，不只识别 `ETIMEDOUT`。
@@ -46,11 +49,12 @@ SWE-bench 实例镜像使用固定的 Python 构建依赖，避免上游打包�
 Windows 宿主生成的 Linux 构建脚本和 Dockerfile 强制使用 LF，避免 CRLF shebang
 使环境镜像或实例镜像在 Agent 启动前失败。
 无论官方构建脚本是否带 shebang，克隆命令和 Python 包安装命令都会执行相同转换。
-SWE-bench constants 与 docker_build 模块内缓存的构建目录会同时指向评测 cache，
-不会把脚本和日志写到进程当前目录。
+基础镜像、环境镜像和实例镜像逐层计算标签。输入包括锁定的 SWE-bench 版本、平台、生成的 Dockerfile、
+环境脚本、受约束的安装脚本和任务提交。评分前核对实例镜像与 Agent 运行时一致。
+每次构建在缓存中创建独立目录，临时重定向 `constants` 与 `docker_build` 中的三类路径，退出时恢复并清理。
 单题镜像构建失败会写为可恢复的基础设施结果，不会中止其他题目。
 本地 skill 与 release skill 使用相互隔离的内容寻址缓存，版本号相同也不会互相覆盖。
-Pi runtime 镜像标签包含完整 skill SHA256，skill 内容变化后不会静默复用旧镜像。
+Pi 运行镜像标签包含完整 Skill SHA256、Pi 与 CLI 版本，以及 Dockerfile、启动器、代理、评测源码和依赖锁的摘要。
 Agent 容器以只读方式挂载 skill 和 CLI；每题索引仅写入该题容器隔离的 `/tmp`。
 SWE-bench Agent 仅加入无默认外网的内部 Docker 网络，并通过固定 sidecar 访问
 `api.deepseek.com:443`；DeepSWE 使用 Pier 的同域名网络白名单。
@@ -132,7 +136,7 @@ patch 提取本身受 5 分钟时限和 64 MiB 大小预算约束，超过预算
 DeepSWE 采用相同规则。镜像准备与 Linux 直接评分使用的 Docker SDK client 均在
 边界调用结束后关闭，避免全量长跑累积连接和文件描述符。
 索引任务进入 retrying 时，harness 按持久化 `next_retry_at_ms` 等待后再尝试 worker，
-不会在退避窗口到达前空转耗尽有界轮次。
+两套评测最多调用 100 次 worker。等待退避和轮询正在执行的任务只占用时间预算，默认分别为 SWE-bench 600 秒、DeepSWE 900 秒。
 Windows scorer worker 超过外层时限时，父进程会按 run-scoped 容器名执行有界清理，
 再返回可重试评分基础设施失败。
 
@@ -144,21 +148,21 @@ checkpoint 或报告。trace 与 stderr 都按精确值和通用 `sk-...` 模式
 同步到公开 Site 的报告按嵌套字段递归白名单重建，不上传评分日志路径、测试输出
 路径、prompt、trace、patch、本地路径或错误详情。
 
-索引性能 CI 将结构与延迟判定集中在 `.github/index-performance-gate.jq`。产品代码、
-性能 fixture 或 self-iteration harness 变更使用实际运行指标强制预算；只修改门禁
-workflow 或该 jq 文件时，CI 仍运行完整结构检查，并以同一 jq 程序验证预算边界值
-必须通过、超预算值必须失败，并分别要求冷索引和增量索引完成命令成功，避免重复命令
-掩盖缺失的增量验证。三项延迟指标也按名称逐项验证；产品代码与门禁文件同时修改时，
-实际性能预算和门禁语义自检都会执行，避免共享 runner 的冷启动噪声掩盖或误报门禁语义。
+Benchmark Checks 在离线任务中校验 `uv.lock`、格式、静态检查和超过 90% 的行覆盖率。
+安装依赖后，测试使用固定版 `swebench==4.1.0` 的官方评分入口读写本地样本报告，无需 Docker 服务、数据集下载或模型密钥。
+[评分代码](https://github.com/SWE-bench/SWE-bench/blob/v4.1.0/swebench/harness/run_evaluation.py)要求明确传入 `rm_image` 和 `force_rebuild`。
+索引性能门禁继续独立执行所有工作负载，详见[自迭代说明](../../../tools/self_iteration/README.zh-CN.md)。
 
 ## 解释限制
 
 smoke-10 用于验证执行链、工件完整性和趋势，不用于给出最终总体结论。最终
 结论以 500 个配对实例为准，并同时报告通过率差、skill-only/baseline-only、
 McNemar 配对统计、token、费用、时间和行为指标。运行命令、恢复策略和工件
-路径见 `tools/relay_knowledge_skill_eval/README.md`。
+路径见[工具说明](../../../tools/relay_knowledge_skill_eval/README.md)。
 
-## 2026-08-13 实测结果
+## 2026-08-13 历史结果
+
+以下结果来自当时的实验。当前版本的离线门禁没有重新运行付费模型实验。
 
 这次实测采用 Pi `0.80.3`、DeepSeek 官方 `deepseek-v4-flash`、`high` 推理档位、
 每个 Agent 3600 秒上限，以及 `--require-skill-use` 强制使用协议。SWE-bench

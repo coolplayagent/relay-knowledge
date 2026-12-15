@@ -71,27 +71,38 @@ def prepare_skill(
             asset_name="checksums.txt",
         )
     expected = _expected_checksum(checksums_path, archive_name)
-    if not archive_path.exists() or _file_sha256(archive_path) != expected:
+    actual = _file_sha256(archive_path) if archive_path.exists() else None
+    if actual != expected:
         _download_release_asset(
             f"{base_url}/{archive_name}",
             archive_path,
             version=version,
             asset_name=archive_name,
         )
-    actual = _file_sha256(archive_path)
+        actual = _file_sha256(archive_path)
     if actual != expected:
         raise RuntimeError(
             f"Skill checksum mismatch: expected {expected}, downloaded {actual}"
         )
     destination = cache_dir / "skill" / "release" / version / actual / SKILL_NAME
-    if not destination.exists():
+    marker = destination.parent / "tree.sha256"
+    if marker.is_file() and destination.is_dir():
+        # Never label a changed extraction with the original archive hash.
+        _validate_skill(destination)
+        if _tree_sha256(destination) != marker.read_text(encoding="ascii").strip():
+            raise RuntimeError(f"Cached release skill was modified: {destination}")
+    else:
         extract_root = destination.parent / f".extracting-{uuid.uuid4().hex}.tmp"
         extract_root.mkdir(parents=True)
         try:
             _safe_extract(archive_path, extract_root)
             source = _find_skill_root(extract_root)
             _validate_skill(source)
-            _publish_skill_tree(source, destination)
+            tree_digest = _tree_sha256(source)
+            _publish_skill_tree(source, destination, expected_tree_sha256=tree_digest)
+            staged_marker = extract_root / "tree.sha256"
+            staged_marker.write_text(tree_digest, encoding="ascii")
+            staged_marker.replace(marker)
         finally:
             shutil.rmtree(extract_root, ignore_errors=True)
     _validate_skill(destination)
@@ -110,8 +121,11 @@ def _download_release_asset(
         url, headers={"User-Agent": "relay-knowledge-skill-eval/1"}
     )
     try:
-        with urllib.request.urlopen(request, timeout=120) as response:
-            temporary.write_bytes(response.read())
+        with (
+            urllib.request.urlopen(request, timeout=120) as response,
+            temporary.open("wb") as output,
+        ):
+            shutil.copyfileobj(response, output, length=1024 * 1024)
     except Exception as exc:
         temporary.unlink(missing_ok=True)
         _download_with_gh(
@@ -128,7 +142,7 @@ def _publish_skill_tree(
     staging: Path,
     destination: Path,
     *,
-    expected_tree_sha256: str | None = None,
+    expected_tree_sha256: str,
 ) -> None:
     """Atomically publish a validated tree or accept an identical race winner."""
     try:
@@ -139,10 +153,7 @@ def _publish_skill_tree(
             _validate_skill(destination)
         except (OSError, ValueError):
             raise error from None
-        if (
-            expected_tree_sha256 is not None
-            and _tree_sha256(destination) != expected_tree_sha256
-        ):
+        if _tree_sha256(destination) != expected_tree_sha256:
             raise RuntimeError(
                 "Concurrent skill cache publication produced different content"
             ) from error
@@ -201,6 +212,8 @@ def _safe_extract(archive_path: Path, destination: Path) -> None:
     root = destination.resolve()
     with tarfile.open(archive_path, "r:gz") as archive:
         for member in archive.getmembers():
+            if not (member.isfile() or member.isdir()):
+                raise RuntimeError(f"Unsupported skill archive member: {member.name}")
             target = (destination / member.name).resolve()
             if target != root and root not in target.parents:
                 raise RuntimeError(f"Unsafe skill archive member: {member.name}")
@@ -235,9 +248,10 @@ def _file_sha256(path: Path) -> str:
 
 def _tree_sha256(path: Path) -> str:
     digest = hashlib.sha256()
-    for item in sorted(
-        candidate for candidate in path.rglob("*") if candidate.is_file()
-    ):
-        digest.update(item.relative_to(path).as_posix().encode())
-        digest.update(item.read_bytes())
+    for item in sorted(path.rglob("*")):
+        if item.is_symlink():
+            raise ValueError(f"Linked skill input is not supported: {item}")
+        if item.is_file():
+            digest.update(item.relative_to(path).as_posix().encode() + b"\0")
+            digest.update(bytes.fromhex(_file_sha256(item)))
     return digest.hexdigest()

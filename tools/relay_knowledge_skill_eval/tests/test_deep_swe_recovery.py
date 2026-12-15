@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 from concurrent.futures import ThreadPoolExecutor
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from types import SimpleNamespace
 from typing import cast
@@ -263,3 +264,53 @@ def test_missing_trial_result_is_an_infrastructure_failure(tmp_path: Path) -> No
     (job_dir / "trial-b").mkdir()
 
     assert _has_infrastructure_failure(job_dir) is True
+
+
+def test_deep_swe_report_verifies_handoff_and_omits_local_artifacts(
+    tmp_path, monkeypatch
+):
+    start = datetime(2026, 1, 1, tzinfo=UTC)
+    finish = start + timedelta(seconds=3)
+    for name in ("baseline", "skill"):
+        folder = tmp_path / "tasks" / "trial" / name
+        (folder / "artifacts").mkdir(parents=True)
+        (folder / "artifacts" / "model.patch").write_text("private", encoding="utf-8")
+        (folder / "result.json").write_text(name, encoding="utf-8")
+    (tmp_path / "tasks" / "result.json").write_text("broken", encoding="utf-8")
+
+    def parse(raw):
+        if raw == "broken":
+            raise ValueError("Incomplete job summary")
+        return SimpleNamespace(
+            config=SimpleNamespace(agent=SimpleNamespace(kwargs={"condition": raw})),
+            agent_result=SimpleNamespace(
+                metadata={"tokens": {"total": 3}, "preindex_seconds": 2}
+            ),
+            verifier_result=SimpleNamespace(rewards={"reward": int(raw == "skill")}),
+            verifier=SimpleNamespace(started_at=start, finished_at=finish),
+            agent_execution=SimpleNamespace(started_at=finish, finished_at=start),
+            environment_setup=None,
+            exception_info=None,
+            task_name="org/task",
+            started_at=start,
+            finished_at=finish,
+        )
+
+    monkeypatch.setattr(TrialResult, "model_validate_json", parse)
+    report = write_deep_swe_report(
+        tmp_path / "tasks",
+        skill_version="test",
+        skill_sha256="a" * 64,
+        expected_results=2,
+        runtime_image="tag",
+    )
+    contents = report.read_text(encoding="utf-8")
+    assert str(tmp_path) not in contents
+    assert "private" not in contents
+    parsed = json.loads(contents)
+    assert parsed["metadata"]["final"] is True
+    assert parsed["paired"]["count"] == 1
+    assert parsed["paired"]["pass_rate_delta"] == 1
+    assert parsed["results"][0]["timings"]["agent_seconds"] == 0
+    assert parsed["results"][0]["timings"]["scoring_seconds"] == 3
+    assert parsed["results"][1]["tokens"]["total"] == 3

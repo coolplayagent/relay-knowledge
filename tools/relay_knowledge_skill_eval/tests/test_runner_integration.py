@@ -1,10 +1,15 @@
 from __future__ import annotations
 
+import gzip
 import json
 import subprocess
+import sys
 import threading
+import time
 from pathlib import Path
 from types import SimpleNamespace
+
+import pytest
 
 from relay_knowledge_skill_eval.checkpoint import CheckpointStore
 from relay_knowledge_skill_eval.indexer import RepositoryIndexer
@@ -16,6 +21,7 @@ from relay_knowledge_skill_eval.models import (
     SweBenchDiagnostics,
     SweBenchItem,
 )
+from relay_knowledge_skill_eval.pi_events import PiTraceAccumulator
 from relay_knowledge_skill_eval.runner import (
     PI_OUTPUT_BUDGET_BYTES,
     PI_STREAM_QUEUE_ITEMS,
@@ -104,13 +110,20 @@ class FakeScorer:
         self.image_fail = image_fail
         self.patches: list[str] = []
 
-    def ensure_instance_image(self, eval_item: SweBenchItem) -> float:
-        _ = eval_item
+    def ensure_instance_image(self, eval_item: SweBenchItem) -> tuple[str, float]:
         if self.image_fail:
             raise RuntimeError("fake image build failure")
-        return 2.0
+        return eval_item.instance_id, 2.0
 
-    def score(self, *, item: SweBenchItem, condition: str, generated_patch: str):
+    def score(
+        self,
+        *,
+        item: SweBenchItem,
+        condition: str,
+        generated_patch: str,
+        instance_image: str,
+    ):
+        assert instance_image == item.instance_id
         _ = (item, condition)
         if self.fail:
             raise RuntimeError("fake scorer failure")
@@ -575,3 +588,64 @@ def test_container_agent_process_group_is_terminated_before_host_client(
     assert 'kill -TERM -"$pid"' in script
     assert 'kill -KILL -"$pid"' in script
     assert calls[0]["timeout"] == 15
+
+
+@pytest.mark.parametrize("mode", ["active", "silent", "oversized", "expired"])
+def test_stream_preserves_partial_activity_and_enforces_limits(
+    tmp_path: Path, monkeypatch, mode: str
+) -> None:
+    evaluation, _ = evaluator(tmp_path, FakeRuntime(), FakeScorer())
+    evaluation._config = evaluation._config.model_copy(
+        update={"stall_timeout_seconds": 1}
+    )
+    evaluation._redactor = SecretRedactor("split-key")
+    stopped = []
+    monkeypatch.setattr(
+        evaluation,
+        "_terminate_container_process",
+        lambda container, pid: stopped.append((container, pid)),
+    )
+    # A real pipe delivers partial lines and even partial UTF-8 characters.
+    code = """
+import os, sys, time
+assert sys.stdin.buffer.read() == b"prompt"
+for block in (b'{"text":"split-', b'key ', bytes([228]), bytes([184]),
+              bytes([173]), b'"}'):
+    os.write(1, block)
+    time.sleep(0.26)
+os.write(2, b'warning')
+"""
+    if mode == "oversized":
+        monkeypatch.setattr(
+            "relay_knowledge_skill_eval.runner.PI_OUTPUT_BUDGET_BYTES", 32
+        )
+        code = "import os, time; os.write(1, b'x'*33); time.sleep(15)"
+    elif mode in {"silent", "expired"}:
+        code = "import time; time.sleep(15)"
+    monkeypatch.setattr(
+        "relay_knowledge_skill_eval.runner.pi_docker_exec_command",
+        lambda *_args: [sys.executable, "-u", "-c", code],
+    )
+    trace = tmp_path / "trace.jsonl.gz"
+    result = evaluation._stream_pi(
+        container="test",
+        command=["pi"],
+        prompt="prompt",
+        trace_path=trace,
+        accumulator=PiTraceAccumulator(),
+        deadline=time.monotonic() + (0 if mode == "expired" else 10),
+        append_trace=False,
+    )
+    if mode == "active":
+        assert result == (0, False, False, False, False, "warning")
+        assert not stopped
+        with gzip.open(trace, "rt", encoding="utf-8") as handle:
+            assert json.loads(handle.read()) == {"text": "[REDACTED] 中"}
+    else:
+        assert len(stopped) == 1
+        assert result[1:5] == (
+            mode == "expired",
+            mode == "silent",
+            False,
+            mode == "oversized",
+        )

@@ -43,6 +43,50 @@ def parse_index_progress(status_output: str) -> IndexProgress:
     )
 
 
+@dataclass(frozen=True)
+class IndexAction:
+    wait_seconds: float = 0.0
+    worker: tuple[str, ...] = ()
+
+
+@dataclass
+class IndexPoll:
+    """Share one deadline and a separate worker-claim budget across both runners."""
+
+    deadline: float
+    workers: int = 0
+
+    def next_action(self, status_output: str) -> IndexAction | None:
+        progress = parse_index_progress(status_output)
+        state = progress.state
+        if not state:
+            if progress.indexed_scope_present:
+                return None
+            raise RuntimeError("Repository index ended without an indexed scope")
+        if state == "succeeded":
+            return None
+        if state in {"failed", "dead_letter", "cancelled"}:
+            raise RuntimeError(f"Repository index task reached terminal state {state}")
+        remaining = self.deadline - time.monotonic()
+        if remaining <= 0:
+            raise TimeoutError("Repository pre-index timeout expired")
+        if state == "running":
+            return IndexAction(wait_seconds=min(2.0, remaining))
+        if state not in {"queued", "pending", "retrying"}:
+            raise RuntimeError(f"Unsupported repository index task state: {state!r}")
+        if state == "retrying":
+            delay = progress.next_retry_at_ms / 1000 - time.time()
+            if delay > 0:
+                return IndexAction(wait_seconds=min(delay, remaining))
+        if self.workers >= 100:
+            raise RuntimeError("Repository index exceeded 100 worker attempts")
+        self.workers += 1
+        task = ("--task-id", progress.task_id) if progress.task_id else ()
+        return IndexAction(
+            worker=(_BINARY, "repo", "index-worker", *task, "--format", "json")
+        )
+
+
 class RepositoryIndexer:
     def __init__(
         self,
@@ -100,64 +144,21 @@ class RepositoryIndexer:
         return time.monotonic() - started
 
     def _drain_task(self, container: str, deadline: float, log: object) -> None:
-        attempts = 0
-        while attempts < 100:
-            status_output = self._run(
+        poll = IndexPoll(deadline)
+        while True:
+            output = self._run(
                 container,
                 [_BINARY, "repo", "status", "swebench", "--format", "json"],
                 deadline,
                 log,
             )
-            progress = parse_index_progress(status_output)
-            if not progress.state:
-                if progress.indexed_scope_present:
-                    return
-                raise RuntimeError("Repository index ended without an indexed scope")
-            state = progress.state
-            if state == "succeeded":
+            action = poll.next_action(output)
+            if action is None:
                 return
-            if state in {"failed", "dead_letter", "cancelled"}:
-                raise RuntimeError(
-                    f"Repository index task reached terminal state {state}"
-                )
-            if state in {"queued", "retrying", "pending"}:
-                if state == "retrying" and self._wait_for_retry_window(
-                    progress.next_retry_at_ms, deadline
-                ):
-                    attempts += 1
-                    continue
-                command = [_BINARY, "repo", "index-worker"]
-                if progress.task_id:
-                    command.extend(["--task-id", progress.task_id])
-                command.extend(["--format", "json"])
-                self._run(container, command, deadline, log)
-                attempts += 1
-                continue
-            if state == "running":
-                if time.monotonic() >= deadline:
-                    raise TimeoutError(
-                        "Repository index lease did not complete before timeout"
-                    )
-                time.sleep(min(2.0, max(0.0, deadline - time.monotonic())))
-                attempts += 1
-                continue
-            raise RuntimeError(f"Unsupported repository index task state: {state!r}")
-        raise RuntimeError(
-            "Repository index exceeded 100 bounded worker/status attempts"
-        )
-
-    @staticmethod
-    def _wait_for_retry_window(next_retry_at_ms: int, deadline: float) -> bool:
-        delay = max(0.0, (next_retry_at_ms / 1000) - time.time())
-        if delay <= 0:
-            return False
-        remaining = deadline - time.monotonic()
-        if remaining <= 0:
-            raise TimeoutError("Repository pre-index timeout expired")
-        time.sleep(min(delay, remaining))
-        if time.monotonic() >= deadline:
-            raise TimeoutError("Repository pre-index timeout expired")
-        return True
+            if action.wait_seconds:
+                time.sleep(action.wait_seconds)
+            else:
+                self._run(container, list(action.worker), deadline, log)
 
     def _run(
         self,

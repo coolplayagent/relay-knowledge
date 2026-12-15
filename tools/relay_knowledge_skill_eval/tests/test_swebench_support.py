@@ -1,7 +1,10 @@
 from __future__ import annotations
 
 import builtins
+import io
+import json
 import subprocess
+import sys
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -11,32 +14,53 @@ from relay_knowledge_skill_eval.models import SweBenchItem
 from relay_knowledge_skill_eval.swebench_support import (
     PYTHON_BUILD_CONSTRAINT,
     PYTHON_BUILD_PIP,
+    SWEBENCH_VERSION,
     SweBenchHarness,
-    _configure_swebench_build_roots,
     _constrain_python_build_dependencies,
     _diagnostics_from_report,
     _force_lf_text_writes,
+    _image_spec,
     _open_text_utf8,
+    _swebench_build_roots,
+    install_windows_resource_stub,
 )
 
 
 class FakeDockerClient:
     def __init__(self) -> None:
         self.closed = False
+        self.images = SimpleNamespace(get=lambda name: name)
 
     def close(self) -> None:
         self.closed = True
 
 
-def test_swebench_build_roots_update_both_imported_modules(tmp_path: Path) -> None:
-    constants = SimpleNamespace()
-    docker_build = SimpleNamespace()
+def _roots() -> SimpleNamespace:
+    return SimpleNamespace(
+        BASE_IMAGE_BUILD_DIR=Path("original/base"),
+        ENV_IMAGE_BUILD_DIR=Path("original/env"),
+        INSTANCE_IMAGE_BUILD_DIR=Path("original/instances"),
+    )
 
-    _configure_swebench_build_roots(constants, docker_build, tmp_path)
 
-    for module in (constants, docker_build):
-        assert tmp_path / "env" == module.ENV_IMAGE_BUILD_DIR
-        assert tmp_path / "instances" == module.INSTANCE_IMAGE_BUILD_DIR
+def test_swebench_build_roots_are_private_and_restored(tmp_path: Path) -> None:
+    constants = _roots()
+    docker_build = _roots()
+    with (
+        pytest.raises(RuntimeError, match="interrupted"),
+        _swebench_build_roots(constants, docker_build, tmp_path) as staging,
+    ):
+        for module in (constants, docker_build):
+            assert staging / "base" == module.BASE_IMAGE_BUILD_DIR
+            assert staging / "env" == module.ENV_IMAGE_BUILD_DIR
+            assert staging / "instances" == module.INSTANCE_IMAGE_BUILD_DIR
+        assert staging.parent == tmp_path
+        raise RuntimeError("interrupted")
+    assert not staging.exists()
+    assert constants == docker_build == _roots()
+    with _swebench_build_roots(constants, docker_build, tmp_path) as other:
+        assert other != staging
+    assert constants == docker_build == _roots()
 
 
 def test_instance_build_pins_legacy_packaging_dependency() -> None:
@@ -108,59 +132,150 @@ def test_windows_image_build_boundary_forces_lf_writes(monkeypatch) -> None:
     assert builtins.open is not _open_text_utf8
 
 
-def test_instance_image_build_closes_docker_client(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    client = FakeDockerClient()
-    instance_checks = 0
+@pytest.fixture
+def official_spec(monkeypatch):
+    install_windows_resource_stub()
+    from swebench.harness.test_spec import test_spec
 
-    def image_exists(image: str) -> bool:
-        nonlocal instance_checks
-        if image == "instance-image":
-            instance_checks += 1
-            return instance_checks > 1
-        return True
-
-    runtime = SimpleNamespace(
-        instance_image=lambda _instance_id: "instance-image",
-        image_exists=image_exists,
-    )
-    docker_build = SimpleNamespace(
-        build_env_images=lambda **_kwargs: None,
-        build_image=lambda **_kwargs: None,
-    )
-    test_spec = SimpleNamespace(
-        env_image_key="environment-image",
-        instance_image_key="instance-image",
-        install_repo_script="echo setup\n",
-        instance_dockerfile="FROM environment-image\n",
-        platform="linux/amd64",
-    )
-    modules = {
-        "docker": SimpleNamespace(from_env=lambda: client),
-        "swebench.harness.docker_build": docker_build,
-        "swebench.harness.constants": SimpleNamespace(),
-        "swebench.harness.test_spec.test_spec": SimpleNamespace(
-            make_test_spec=lambda _item: test_spec
-        ),
-    }
-    monkeypatch.setattr(
-        "relay_knowledge_skill_eval.swebench_support.import_module",
-        lambda name: modules[name],
-    )
-    harness = SweBenchHarness(
-        runtime, cache_dir=tmp_path / "cache", output_dir=tmp_path
-    )
     item = SweBenchItem(
         instance_id="case",
-        repo="org/repo",
+        repo="django/django",
         base_commit="abc",
+        version="4.0",
         problem_statement="fix it",
     )
 
-    harness.ensure_instance_image(item)
+    def make_spec(data):
+        return test_spec.TestSpec(
+            instance_id=data["instance_id"],
+            repo=data["repo"],
+            version=data["version"],
+            arch="x86_64",
+            language="py",
+            repo_script_list=[
+                "git reset --hard " + data["base_commit"],
+                "conda activate testbed",
+            ],
+            env_script_list=["echo prepare"],
+            eval_script_list=[],
+            docker_specs={},
+            namespace=None,
+            FAIL_TO_PASS=[],
+            PASS_TO_PASS=[],
+        )
 
-    assert client.closed is True
+    monkeypatch.setattr(test_spec, "make_test_spec", make_spec)
+    return item
+
+
+def test_instance_image_reuses_only_matching_setup_and_pinned_inputs(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, official_spec: SweBenchItem
+) -> None:
+    from swebench.harness import docker_build
+
+    import docker
+
+    client = FakeDockerClient()
+    images = {"sweb.eval.x86_64.case:latest"}
+    builds = []
+
+    def build_env(**kwargs):
+        spec = kwargs["dataset"][0]
+        assert spec.base_image_key in spec.env_dockerfile
+        assert spec.env_image_key in spec.instance_dockerfile
+        assert ":latest" not in spec.env_image_key
+        images.add(spec.env_image_key)
+
+    def build(**kwargs):
+        builds.append(kwargs)
+        assert kwargs["build_dir"].is_relative_to(tmp_path / "cache" / "build-images")
+        assert PYTHON_BUILD_CONSTRAINT in kwargs["setup_scripts"]["setup_repo.sh"]
+        images.add(kwargs["image_name"])
+
+    monkeypatch.setattr(docker, "from_env", lambda: client)
+    monkeypatch.setattr(docker_build, "build_env_images", build_env)
+    monkeypatch.setattr(docker_build, "build_image", build)
+    harness = SweBenchHarness(
+        SimpleNamespace(image_exists=images.__contains__),
+        cache_dir=tmp_path / "cache",
+        output_dir=tmp_path,
+    )
+    first, _ = harness.ensure_instance_image(official_spec)
+    assert first.startswith("sweb.eval.x86_64.case:relay-")
+    assert client.closed
+    assert harness.ensure_instance_image(official_spec)[0] == first
+    assert len(builds) == 1
+    changed, _ = harness.ensure_instance_image(
+        official_spec.model_copy(update={"base_commit": "def"})
+    )
+    assert changed != first
+    monkeypatch.setattr(
+        "relay_knowledge_skill_eval.swebench_support.PYTHON_BUILD_PIP", "pip==99"
+    )
+    assert harness.ensure_instance_image(official_spec)[0] != first
+    assert len({build["build_dir"] for build in builds}) == 3
+
+
+@pytest.mark.parametrize("resolved", [True, False])
+def test_pinned_scorer_reads_real_offline_report(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    official_spec: SweBenchItem,
+    resolved: bool,
+) -> None:
+    import swebench
+    from swebench.harness import constants, run_evaluation
+
+    import docker
+
+    assert swebench.__version__ == SWEBENCH_VERSION
+    client = FakeDockerClient()
+    monkeypatch.setattr(docker, "from_env", lambda: client)
+    for module in (constants, run_evaluation):
+        monkeypatch.setattr(module, "RUN_EVALUATION_LOG_DIR", tmp_path)
+    spec, _ = _image_spec(official_spec)
+    harness = SweBenchHarness(None, cache_dir=tmp_path / "cache", output_dir=tmp_path)
+    report = (
+        tmp_path
+        / "official-scorer"
+        / "offline"
+        / "pi-deepseek-v4-flash-baseline"
+        / "case"
+        / "report.json"
+    )
+    report.parent.mkdir(parents=True)
+    report.write_text(
+        json.dumps(
+            {
+                "case": {
+                    "resolved": resolved,
+                    "patch_exists": True,
+                    "patch_successfully_applied": True,
+                    "tests_status": {"PASS_TO_PASS": {"success": ["unit"]}},
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
+    # Execute the installed run_instance through its cached-report path.
+    diagnostics, _ = harness._score_direct(
+        item=official_spec,
+        condition="baseline",
+        generated_patch="patch",
+        instance_image=spec.instance_image_key,
+        run_id="offline",
+    )
+    assert diagnostics.completed and diagnostics.resolved is resolved
+    assert diagnostics.pass_to_pass.success == ("unit",)
+    assert client.closed
+    with pytest.raises(RuntimeError, match="image inputs changed"):
+        harness._score_direct(
+            item=official_spec,
+            condition="baseline",
+            generated_patch="patch",
+            instance_image="different",
+            run_id="offline",
+        )
 
 
 def test_scorer_worker_timeout_removes_known_container(
@@ -200,6 +315,7 @@ def test_scorer_worker_timeout_removes_known_container(
     with pytest.raises(RuntimeError, match="scorer timed out"):
         harness._score_in_subprocess(
             item=item,
+            instance_image="case-image",
             condition="baseline",
             generated_patch="patch",
         )
@@ -255,8 +371,9 @@ def test_incomplete_scorer_result_distinguishes_candidate_failures(
         LOG_INSTANCE="run_instance.log",
         APPLY_PATCH_FAIL=">>>>> Patch Apply Failed",
     )
-    test_spec_module = SimpleNamespace(
-        make_test_spec=lambda _: SimpleNamespace(instance_id="case")
+    monkeypatch.setattr(
+        "relay_knowledge_skill_eval.swebench_support._image_spec",
+        lambda _: (SimpleNamespace(instance_image_key="case-image"), "setup"),
     )
     client = FakeDockerClient()
     modules = {
@@ -265,7 +382,6 @@ def test_incomplete_scorer_result_distinguishes_candidate_failures(
             RUN_EVALUATION_LOG_DIR=tmp_path,
             run_instance=lambda **_: {},
         ),
-        "swebench.harness.test_spec.test_spec": test_spec_module,
         "docker": SimpleNamespace(from_env=lambda: client),
     }
     monkeypatch.setattr(
@@ -310,7 +426,10 @@ def test_incomplete_scorer_result_distinguishes_candidate_failures(
 
     if failure_kind != "infrastructure":
         diagnostics, _ = harness._score_direct(
-            item=item, condition="baseline", generated_patch="bad patch"
+            item=item,
+            instance_image="case-image",
+            condition="baseline",
+            generated_patch="bad patch",
         )
         assert diagnostics.completed is False
         assert diagnostics.patch_exists is True
@@ -318,6 +437,69 @@ def test_incomplete_scorer_result_distinguishes_candidate_failures(
     else:
         with pytest.raises(RuntimeError, match="scorer did not complete"):
             harness._score_direct(
-                item=item, condition="baseline", generated_patch="patch"
+                item=item,
+                instance_image="case-image",
+                condition="baseline",
+                generated_patch="patch",
             )
     assert client.closed is True
+
+
+@pytest.mark.parametrize("result_kind", ["ok", "failure", "invalid"])
+def test_isolated_score_worker_transports_pinned_image_and_drops_credentials(
+    tmp_path: Path,
+    monkeypatch,
+    result_kind: str,
+):
+    from relay_knowledge_skill_eval import score_worker
+    from relay_knowledge_skill_eval.models import SweBenchDiagnostics
+
+    monkeypatch.setattr(
+        "relay_knowledge_skill_eval.swebench_support.platform",
+        SimpleNamespace(system=lambda: "Windows"),
+    )
+    monkeypatch.setenv("DEEPSEEK_API_KEY", "test-key")
+    monkeypatch.delenv("RELAY_SKILL_EVAL_SCORE_WORKER", raising=False)
+    item = SweBenchItem(
+        instance_id="case",
+        repo="org/repo",
+        base_commit="abc",
+        problem_statement="fix it",
+    )
+
+    def score(self, **kwargs):
+        assert kwargs["item"] == item
+        assert kwargs["instance_image"] == "image:relay-pinned"
+        assert kwargs["run_id"].startswith("case-baseline-")
+        assert kwargs["generated_patch"] == "patch"
+        return SweBenchDiagnostics(completed=True, resolved=True), 0.2
+
+    def worker(command, **kwargs):
+        assert "DEEPSEEK_API_KEY" not in kwargs["env"]
+        assert kwargs["env"]["RELAY_SKILL_EVAL_SCORE_WORKER"] == "1"
+        assert kwargs["timeout"] == 1020
+        monkeypatch.setattr(sys, "stdin", io.StringIO(kwargs["input"]))
+        if result_kind == "failure":
+            return subprocess.CompletedProcess(command, 1, "", "worker failure")
+        score_worker.main()
+        if result_kind == "invalid":
+            Path(json.loads(kwargs["input"])["result_path"]).write_text(
+                "[]", encoding="utf-8"
+            )
+        return subprocess.CompletedProcess(command, 0, "", "")
+
+    monkeypatch.setattr(SweBenchHarness, "_score_direct", score)
+    monkeypatch.setattr(subprocess, "run", worker)
+    harness = SweBenchHarness(None, cache_dir=tmp_path / "cache", output_dir=tmp_path)
+    arguments = dict(
+        item=item,
+        instance_image="image:relay-pinned",
+        condition="baseline",
+        generated_patch="patch",
+    )
+    if result_kind != "ok":
+        with pytest.raises(RuntimeError, match=r"worker failure|invalid JSON"):
+            harness.score(**arguments)
+    else:
+        diagnostics, _ = harness.score(**arguments)
+        assert diagnostics.completed and diagnostics.resolved

@@ -1,17 +1,20 @@
 from __future__ import annotations
 
 import builtins
+import hashlib
 import json
 import os
 import platform
 import shlex
 import subprocess
 import sys
+import tempfile
+import threading
 import time
 import types
 import uuid
 from collections.abc import Iterator
-from contextlib import contextmanager, suppress
+from contextlib import ExitStack, contextmanager, suppress
 from importlib import import_module
 from pathlib import Path
 from unittest.mock import patch
@@ -23,6 +26,8 @@ from relay_knowledge_skill_eval.models import (
     TestBucket,
 )
 
+SWEBENCH_VERSION = "4.1.0"
+_BUILD_ROOT_LOCK = threading.Lock()
 PYTHON_BUILD_CONSTRAINT = "setuptools==63.4.3"
 PYTHON_BUILD_PIP = "pip==23.3.2"
 
@@ -62,48 +67,45 @@ class SweBenchHarness:
         self._output_dir = output_dir
         self._score_timeout_seconds = score_timeout_seconds
 
-    def ensure_instance_image(self, item: SweBenchItem) -> float:
-        image = self._runtime.instance_image(item.instance_id)
-        if self._runtime.image_exists(image):
-            return 0.0
+    def ensure_instance_image(self, item: SweBenchItem) -> tuple[str, float]:
         started = time.monotonic()
         install_windows_resource_stub()
+        test_spec, setup_script = _image_spec(item)
+        image = test_spec.instance_image_key
+        if self._runtime.image_exists(image) and self._runtime.image_exists(
+            test_spec.env_image_key
+        ):
+            return image, time.monotonic() - started
         docker_module = import_module("docker")
         docker_build = import_module("swebench.harness.docker_build")
         constants = import_module("swebench.harness.constants")
-        test_spec_module = import_module("swebench.harness.test_spec.test_spec")
         client = docker_module.from_env()
         try:
-            test_spec = test_spec_module.make_test_spec(item.official_instance())
-            build_root = self._cache_dir / "build-images"
-            _configure_swebench_build_roots(constants, docker_build, build_root)
-            with _force_lf_text_writes():
+            with (
+                _swebench_build_roots(
+                    constants, docker_build, self._cache_dir / "build-images"
+                ) as build_root,
+                _force_lf_text_writes(),
+            ):
                 docker_build.build_env_images(
                     client=client,
                     dataset=[test_spec],
                     force_rebuild=False,
                     max_workers=1,
-                    env_image_tag="latest",
+                    env_image_tag=test_spec.env_image_tag,
+                    instance_image_tag=test_spec.instance_image_tag,
                 )
                 if not self._runtime.image_exists(test_spec.env_image_key):
                     raise RuntimeError(
                         "SWE-bench environment image was not created: "
                         f"{test_spec.env_image_key}"
                     )
-                build_dir = (
-                    build_root
-                    / "instances"
-                    / test_spec.instance_image_key.replace(":", "__")
-                )
+                build_dir = build_root / "instances" / image.replace(":", "__")
                 for attempt in range(1, 4):
                     try:
                         docker_build.build_image(
-                            image_name=test_spec.instance_image_key,
-                            setup_scripts={
-                                "setup_repo.sh": _constrain_python_build_dependencies(
-                                    test_spec.install_repo_script
-                                )
-                            },
+                            image_name=image,
+                            setup_scripts={"setup_repo.sh": setup_script},
                             dockerfile=test_spec.instance_dockerfile,
                             platform=test_spec.platform,
                             client=client,
@@ -119,7 +121,7 @@ class SweBenchHarness:
             _close_docker_client(client)
         if not self._runtime.image_exists(image):
             raise RuntimeError(f"SWE-bench instance image was not created: {image}")
-        return time.monotonic() - started
+        return image, time.monotonic() - started
 
     def score(
         self,
@@ -127,6 +129,7 @@ class SweBenchHarness:
         item: SweBenchItem,
         condition: str,
         generated_patch: str,
+        instance_image: str,
     ) -> tuple[SweBenchDiagnostics, float]:
         if platform.system() == "Windows" and not os.environ.get(
             "RELAY_SKILL_EVAL_SCORE_WORKER"
@@ -135,11 +138,13 @@ class SweBenchHarness:
                 item=item,
                 condition=condition,
                 generated_patch=generated_patch,
+                instance_image=instance_image,
             )
         return self._score_direct(
             item=item,
             condition=condition,
             generated_patch=generated_patch,
+            instance_image=instance_image,
         )
 
     def _score_in_subprocess(
@@ -148,6 +153,7 @@ class SweBenchHarness:
         item: SweBenchItem,
         condition: str,
         generated_patch: str,
+        instance_image: str,
     ) -> tuple[SweBenchDiagnostics, float]:
         started = time.monotonic()
         model_name = f"pi-deepseek-v4-flash-{condition}"
@@ -164,6 +170,7 @@ class SweBenchHarness:
         log_path = artifact_root / "worker.log"
         result_path.unlink(missing_ok=True)
         payload = {
+            "instance_image": instance_image,
             "item": item.model_dump(mode="json", by_alias=True),
             "condition": condition,
             "generated_patch": generated_patch,
@@ -229,18 +236,20 @@ class SweBenchHarness:
         item: SweBenchItem,
         condition: str,
         generated_patch: str,
+        instance_image: str,
         run_id: str | None = None,
     ) -> tuple[SweBenchDiagnostics, float]:
         started = time.monotonic()
         install_windows_resource_stub()
         constants = import_module("swebench.harness.constants")
         run_module = import_module("swebench.harness.run_evaluation")
-        test_spec_module = import_module("swebench.harness.test_spec.test_spec")
         docker_module = import_module("docker")
         score_root = self._output_dir / "official-scorer"
         constants.RUN_EVALUATION_LOG_DIR = score_root
         run_module.RUN_EVALUATION_LOG_DIR = score_root
-        test_spec = test_spec_module.make_test_spec(item.official_instance())
+        test_spec, _ = _image_spec(item)
+        if test_spec.instance_image_key != instance_image:
+            raise RuntimeError("SWE-bench image inputs changed after agent execution")
         model_name = f"pi-deepseek-v4-flash-{condition}"
         run_id = run_id or f"{item.instance_id}-{condition}-{uuid.uuid4().hex[:12]}"
         prediction = {
@@ -250,6 +259,9 @@ class SweBenchHarness:
         }
         client = docker_module.from_env()
         try:
+            # The upstream scorer otherwise rebuilds a missing instance using
+            # its unconstrained install script under the same tag.
+            client.images.get(instance_image)
             result = self._run_instance(
                 run_module.run_instance,
                 test_spec=test_spec,
@@ -285,6 +297,10 @@ class SweBenchHarness:
                     f"{item.instance_id}; see {instance_log}"
                 )
         report = _load_instance_report(report_path, item.instance_id)
+        if result.get("completed") and not isinstance(report.get("resolved"), bool):
+            raise RuntimeError(
+                f"SWE-bench scorer report missing or invalid: {report_path}"
+            )
         diagnostics = _diagnostics_from_report(
             report,
             completed=bool(result.get("completed", False)),
@@ -312,6 +328,8 @@ class SweBenchHarness:
     ) -> dict[str, object]:
         if not callable(callable_run):
             raise RuntimeError("swebench run_instance is unavailable")
+        # SWE-bench 4.1.0 requires both image flags and returns a completion
+        # summary. Per-test diagnostics live in the persisted instance report.
         keyword_arguments = {
             "test_spec": test_spec,
             "pred": prediction,
@@ -338,16 +356,51 @@ def _close_docker_client(client: object) -> None:
         close()
 
 
-def _configure_swebench_build_roots(
+def _image_tag(*inputs: str) -> str:
+    encoded = json.dumps((SWEBENCH_VERSION, *inputs), separators=(",", ":")).encode()
+    return "relay-" + hashlib.sha256(encoded).hexdigest()[:32]
+
+
+def _image_spec(item: SweBenchItem) -> tuple[object, str]:
+    """Fingerprint each layer after pinning its parent in the generated Dockerfile."""
+    module = import_module("swebench.harness.test_spec.test_spec")
+    spec = module.make_test_spec(item.official_instance())
+    spec.base_image_tag = _image_tag(spec.platform, spec.base_dockerfile)
+    spec.env_image_tag = _image_tag(spec.env_dockerfile, spec.setup_env_script)
+    setup = _constrain_python_build_dependencies(spec.install_repo_script)
+    spec.instance_image_tag = _image_tag(
+        spec.instance_dockerfile,
+        item.repo,
+        item.base_commit,
+        item.environment_setup_commit,
+        item.version,
+        setup,
+    )
+    return spec, setup
+
+
+@contextmanager
+def _swebench_build_roots(
     constants: object,
     docker_build: object,
-    build_root: Path,
-) -> None:
-    """Redirect both SWE-bench modules that cache build-directory globals."""
-    constants.ENV_IMAGE_BUILD_DIR = build_root / "env"
-    constants.INSTANCE_IMAGE_BUILD_DIR = build_root / "instances"
-    docker_build.ENV_IMAGE_BUILD_DIR = build_root / "env"
-    docker_build.INSTANCE_IMAGE_BUILD_DIR = build_root / "instances"
+    cache: Path,
+) -> Iterator[Path]:
+    """Isolate concurrent processes and restore the upstream globals on all exits."""
+    cache.mkdir(parents=True, exist_ok=True)
+    with (
+        _BUILD_ROOT_LOCK,
+        tempfile.TemporaryDirectory(prefix="build-", dir=cache) as staging,
+        ExitStack() as patches,
+    ):
+        root = Path(staging)
+        for module in (constants, docker_build):
+            for name, child in (
+                ("BASE_IMAGE_BUILD_DIR", "base"),
+                ("ENV_IMAGE_BUILD_DIR", "env"),
+                ("INSTANCE_IMAGE_BUILD_DIR", "instances"),
+            ):
+                patches.enter_context(patch.object(module, name, root / child))
+        yield root
 
 
 @contextmanager

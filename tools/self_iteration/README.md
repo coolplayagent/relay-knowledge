@@ -304,6 +304,13 @@ For a declared `index_only_performance_target`, a successful `<repository>_cold_
 
 Isolation is a within-run measurement and disk-lifetime boundary, not a substitute for shared-state coverage. A repository configured with `isolated_index_home=true` receives a child home under the unique run home and is removed after its commands, cases, metrics, and in-memory report are collected unless `--keep-workdirs` was requested; cleanup also runs on evaluation errors. Creation and recursive cleanup require every run/isolation/home component to be a non-symlink directory with canonical direct-parent containment. Repository-set members are rejected if they request isolation because their overlay must read all members from the evaluation's common home. The small LevelDB and OpenTelemetry set workloads remain shared within one fresh run to retain ordering and overlay coverage without carrying state into another run.
 
+The [index policy](../../.github/index-performance-gate.jq) requires a unique
+completion for each phase and a numeric, in-budget value for each named duration.
+For the 1,024-file workload the incremental metric is
+`initialization_incremental_index_ms`. The workflow also mutates the real report
+to check that excessive latency, duplicate completions and duplicate measurements
+fail the same gate. All pull requests and main pushes retain the execution budgets.
+
 `.github/workflows/benchmark-checks.yml` builds the release product before timing. It checks the selected binary, incremental build gate, cold and incremental completion, query results, read and parse counts, and latency budgets in the JSON report. The 1,024-file fixture changes three paths and reads two blobs. The 40,961-call fixture changes 64 paths and checks that the receipt covers multiple delta batches.
 
 ### Coding-Agent Workflow Gate
