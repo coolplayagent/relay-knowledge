@@ -160,6 +160,7 @@ their entry point is the [Chinese archive index](../zh/05-benchmarks/archive/REA
 - [Appendix B.18 Self-Iteration Failed-Case Verification 2026-09-18](06-verification/18-self-iteration-failed-cases-2026-09-18.md)
 - [Appendix B.19 1.1.23 Release Documentation Verification 2026-12-15](06-verification/19-release-documentation-2026-12-15.md)
 - [Appendix B.20 1.2.0 Release Gate Verification 2026-12-15](06-verification/20-release-gates-2026-12-15.md)
+- [Appendix B.21 1.2.1 Incremental Index Release Verification 2026-12-15](06-verification/21-incremental-index-release-2026-12-15.md)
 
 Appendix B keeps one chronological identity across both editions. Entries B.3
 and B.4 therefore stay in sequence while their English translations are pending.

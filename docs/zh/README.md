@@ -151,5 +151,6 @@
 - [附录 B.18 自迭代失败用例修复验证 2026-09-18](06-verification/18-self-iteration-failed-cases-2026-09-18.md)
 - [附录 B.19 1.1.23 发布文档验证 2026-12-15](06-verification/19-release-documentation-2026-12-15.md)
 - [附录 B.20 1.2.0 发布门禁验证 2026-12-15](06-verification/20-release-gates-2026-12-15.md)
+- [附录 B.21 1.2.1 增量索引发布验证 2026-12-15](06-verification/21-incremental-index-release-2026-12-15.md)
 
 - [研究材料与地图事务](01-user-guide/17-research-workflow.md)

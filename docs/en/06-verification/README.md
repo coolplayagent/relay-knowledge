@@ -37,6 +37,7 @@ The 2026-06-05 documentation audit remains a historical snapshot.
 18. [Self-Iteration Failed-Case Verification 2026-09-18](18-self-iteration-failed-cases-2026-09-18.md)
 19. [1.1.23 Release Documentation Verification 2026-12-15](19-release-documentation-2026-12-15.md)
 20. [1.2.0 Release Gate Verification 2026-12-15](20-release-gates-2026-12-15.md)
+21. [1.2.1 Incremental Index Release Verification 2026-12-15](21-incremental-index-release-2026-12-15.md)
 
 Records 3 and 4 remain explicit positions in the chronological index even
 though their English translations are pending. This keeps record identity

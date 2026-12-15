@@ -1,0 +1,75 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <meta name="description" content="Version 1.2.1 speeds up historical data copying and rebuilds of calls and full-text search during incremental indexing. Published 1.2.0 indexes need no migration or rebuild." />
+    <link rel="stylesheet" href="../../assets/styles.css" />
+    <title>relay-knowledge 1.2.1 release notes</title>
+  </head>
+  <body>
+    <header class="topbar">
+      <a class="brand" href="../">relay-knowledge</a>
+      <nav aria-label="Page navigation">
+        <a href="../">English documentation</a>
+        <a href="../../zh/releases/1.2.1.html">中文</a>
+        <a href="https://github.com/coolplayagent/relay-knowledge/releases/tag/v1.2.1">GitHub Release</a>
+      </nav>
+    </header>
+    <main class="page release-note">
+      <section class="section">
+        <h1>relay-knowledge 1.2.1 release notes</h1>
+        <p>Version 1.2.1 speeds up historical data copying and rebuilds of calls and full-text search during incremental indexing. Published 1.2.0 indexes need no migration or rebuild.</p>
+        <p><time datetime="2026-12-15">December 15, 2026</time></p>
+        <p class="links">
+          <a href="https://github.com/coolplayagent/relay-knowledge/releases/tag/v1.2.1">Release downloads</a>
+          <a href="https://crates.io/crates/relay-knowledge/1.2.1">crates.io</a>
+          <a href="https://github.com/coolplayagent/relay-knowledge/releases/download/v1.2.1/checksums.txt">Checksums</a>
+        </p>
+      </section>
+      <section class="section">
+        <h2>Time saved on incremental updates</h2>
+        <p>We changed 30 of this project’s 2,096 files and restored the same historical database for each run. With <code>--reuse-historical</code>, median command time fell from 25.650 to 19.225 seconds, a 25.0% reduction. The new version finished faster in all six pairs.</p>
+        <ul>
+          <li>Baseline validation, copying and delta writes fell from 10.477 to 7.514 seconds.</li>
+          <li>Rebuilding calls and search documents fell from 9.297 to 6.317 seconds.</li>
+          <li>Adding those two stages within each run gave a median of 13.867 seconds, down 29.7% from 19.723 seconds.</li>
+        </ul>
+        <p>Workers verify ownership in bounded pages. When row IDs are contiguous, workers read in storage order and cluster references by file within each page. Gaps or tighter budgets select the existing logical key order. Both paths retain task leases, checkpoints and full-text ownership checks.</p>
+      </section>
+      <section class="section">
+        <h2>When to reuse a historical index</h2>
+        <p>For small changes, you can reuse an earlier snapshot of the same repository. Replace <code>code</code> with the registered alias and <code>HEAD</code> with the target commit or branch.</p>
+        <pre><code class="language-bash">relay-knowledge repo index code --ref HEAD --reuse-historical --format json</code></pre>
+        <p>The default strategy is unchanged. A full rebuild finished faster in a separate 128-file test repository with half its files changed. Results depend on data layout and the scope of changes.</p>
+      </section>
+      <section class="section">
+        <h2>Install, upgrade or roll back</h2>
+        <p class="notice">Drain or cancel active tasks, stop managed services and other writers, retain the previous executable and back up the database and all shards together. Upgrade remote services before their clients.</p>
+        <p>Install a verified archive or use Cargo. After restarting the service, check the version and the indexed repository. Replace <code>code</code> with your registered alias.</p>
+        <pre><code class="language-bash">cargo install relay-knowledge --version 1.2.1 --locked
+relay-knowledge version --format json
+relay-knowledge service doctor --format json
+relay-knowledge repo status code --format json</code></pre>
+        <p>Upgrading from 1.2.0 preserves the schema, service paths and uninstall procedure. For older stores, see the <a href="./1.1.23.html">1.1.23 migration guidance</a>. Before a downgrade, finish or cancel active tasks with the current worker. Older workers cannot resume the new temporary cursors. Stop writers and restore the previous executable and matching backup. Do not edit checkpoints by hand.</p>
+      </section>
+      <section class="section">
+        <h2>Packages and verification</h2>
+        <p>Choose Linux x64 or ARM64 (glibc 2.28 baseline), macOS Intel or Apple Silicon, or Windows x64 or ARM64. Windows ARM64 is cross-compiled. The <code>relay-knowledge-cli-skill-v1.2.1.tar.gz</code> archive bundles Linux x64 and Windows x64 executables, instructions and schemas.</p>
+        <p>In the download directory, verify the selected archive. This example uses Linux x64.</p>
+        <pre><code class="language-bash">archive=relay-knowledge-v1.2.1-x86_64-unknown-linux-gnu.tar.gz
+awk -v f="$archive" '$2 == f' checksums.txt | sha256sum --check -
+gh attestation verify "$archive" -R coolplayagent/relay-knowledge --source-ref refs/tags/v1.2.1</code></pre>
+      </section>
+      <section class="section">
+        <h2>Further reading</h2>
+        <div class="link-grid">
+          <a href="https://github.com/coolplayagent/relay-knowledge/blob/v1.2.1/docs/en/05-benchmarks/17-incremental-index-reuse-2026-12-15.md">Paired results and reproduction</a>
+          <a href="https://github.com/coolplayagent/relay-knowledge/blob/v1.2.1/docs/en/06-verification/21-incremental-index-release-2026-12-15.md">Release verification</a>
+          <a href="https://github.com/coolplayagent/relay-knowledge/blob/v1.2.1/docs/en/03-architecture-specs/19-installation-release-and-upgrade.md">Installation, release and upgrade</a>
+          <a href="./1.2.0.html">Previous release notes</a>
+        </div>
+      </section>
+    </main>
+  </body>
+</html>

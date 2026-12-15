@@ -10,7 +10,7 @@ on:
       dry_run_tag:
         description: Tag-like version to validate without creating a release.
         required: true
-        default: v1.2.0
+        default: v1.2.1
 
 permissions:
   contents: read
@@ -493,30 +493,29 @@ jobs:
           cat > release-notes.md <<'NOTES'
           ## Version ${{ needs.preflight.outputs.version }}
 
-          - Compare Pi with and without the CLI Skill on SWE-bench Verified
-            and DeepSWE using the optional evaluator in the source checkout.
-            Reports distinguish infrastructure errors, candidate failures and
-            successful pairs. Checkpoints retain input and image identities.
-          - Index performance checks require a distinct successful completion
-            and an in-budget measurement for each required phase. The evaluator
-            waits for running tasks until the configured deadline.
-          - Release builds now run alongside Rust checks after input validation.
-            Stable publication waits for quality checks, all six archives and
-            the CLI Skill bundle.
+          - With 30 of this project's 2,096 files changed, median indexing time
+            with `--reuse-historical` fell 25.0%, from 25.650 to 19.225 seconds
+            across six paired runs. Applying the delta and rebuilding calls
+            and search documents took 29.7% less time combined.
+          - Index workers check ownership in bounded pages before copying
+            contiguous rows in storage order. Grouping references by file
+            reduces repeated work when rebuilding calls and search documents.
+          - The default indexing strategy stays the same. A full rebuild was
+            faster on a generated repository with half its files changed.
 
           ## Upgrade
 
-          Version 1.2.0 keeps the CLI commands, database schema, service layout
-          and index format from 1.1.23. Stop writers, back up the database and
-          shards together, replace the binary and restart the managed service.
+          Published 1.2.0 indexes need no migration or rebuild. Let active
+          tasks finish, stop writers, back up the database and all shards
+          together, replace the binary and restart the managed service.
           Check `relay-knowledge version --format json` and
           `relay-knowledge repo status <alias> --format json`.
-          Current 1.1.23 indexes need no rebuild for this update. To roll back,
-          stop writers and restore the previous binary and matching backup.
-          Keep earlier evaluator output separate from new runs.
+          Before a downgrade, finish or cancel active tasks with the current
+          worker. Older workers cannot resume the new temporary cursors.
+          Stop writers and restore the previous binary and matching backup.
 
-          [Release notes](https://coolplayagent.github.io/relay-knowledge/en/releases/${{ needs.preflight.outputs.version }}.html) · [中文发布说明](https://coolplayagent.github.io/relay-knowledge/zh/releases/${{ needs.preflight.outputs.version }}.html)
-          [Evaluation protocol](https://github.com/coolplayagent/relay-knowledge/blob/${{ needs.preflight.outputs.tag }}/docs/en/05-benchmarks/16-cli-skill-swebench-ab-evaluation.md)
+          [Release notes](https://coolplayagent.github.io/relay-knowledge/en/releases/${{ needs.preflight.outputs.version }}.html) · [中文发布说明](https://coolplayagent.github.io/relay-knowledge/zh/releases/${{ needs.preflight.outputs.version }}.html) ·
+          [Index measurements and reproduction](https://github.com/coolplayagent/relay-knowledge/blob/${{ needs.preflight.outputs.tag }}/docs/en/05-benchmarks/17-incremental-index-reuse-2026-12-15.md)
 
           ## Install
 

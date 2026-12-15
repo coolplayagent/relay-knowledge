@@ -1,0 +1,75 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <meta name="description" content="1.2.1 加快了增量索引中的历史复制、调用边和全文检索重建。已发布的 1.2.0 索引无需迁移或重建。" />
+    <link rel="stylesheet" href="../../assets/styles.css" />
+    <title>relay-knowledge 1.2.1 发布说明</title>
+  </head>
+  <body>
+    <header class="topbar">
+      <a class="brand" href="../">relay-knowledge</a>
+      <nav aria-label="页面导航">
+        <a href="../">中文文档</a>
+        <a href="../../en/releases/1.2.1.html">English</a>
+        <a href="https://github.com/coolplayagent/relay-knowledge/releases/tag/v1.2.1">GitHub Release</a>
+      </nav>
+    </header>
+    <main class="page release-note">
+      <section class="section">
+        <h1>relay-knowledge 1.2.1 发布说明</h1>
+        <p>1.2.1 加快了增量索引中的历史复制、调用边和全文检索重建。已发布的 1.2.0 索引无需迁移或重建。</p>
+        <p><time datetime="2026-12-15">2026 年 12 月 15 日</time></p>
+        <p class="links">
+          <a href="https://github.com/coolplayagent/relay-knowledge/releases/tag/v1.2.1">发布与下载</a>
+          <a href="https://crates.io/crates/relay-knowledge/1.2.1">crates.io</a>
+          <a href="https://github.com/coolplayagent/relay-knowledge/releases/download/v1.2.1/checksums.txt">Checksums</a>
+        </p>
+      </section>
+      <section class="section">
+        <h2>增量更新节省了多少时间</h2>
+        <p>在本项目的 2,096 个文件中改动 30 个，用同一份历史库做了 6 组配对测试。使用 <code>--reuse-historical</code> 时，命令耗时中位数从 25.650 秒降至 19.225 秒，缩短 25.0%。6 组都更快。</p>
+        <ul>
+          <li>历史校验、复制和变更写入从 10.477 秒降至 7.514 秒。</li>
+          <li>调用边及检索重建从 9.297 秒降至 6.317 秒。</li>
+          <li>每轮先将这两段相加，再取中位数，耗时从 19.723 秒降至 13.867 秒，缩短 29.7%。</li>
+        </ul>
+        <p>工作进程分批校验历史记录的归属。行号连续时按存储顺序读取，并在每页内将同一文件的引用放在一起。行号有空洞或预算不足时按原来的逻辑键分页。两种路径都保留任务租约、检查点和全文归属校验。</p>
+      </section>
+      <section class="section">
+        <h2>何时复用历史索引</h2>
+        <p>已有同一仓库的历史快照且改动较少时，可以显式复用。请将 <code>code</code> 换成已注册的仓库别名，并将 <code>HEAD</code> 换成目标提交或分支。</p>
+        <pre><code class="language-bash">relay-knowledge repo index code --ref HEAD --reuse-historical --format json</code></pre>
+        <p>默认策略保持不变。在另一个改动了半数文件的 128 文件测试仓库中，全量重建更快。实际收益取决于数据布局和改动范围。</p>
+      </section>
+      <section class="section">
+        <h2>安装、升级与回滚</h2>
+        <p class="notice">先等待活动任务完成或取消任务，停止托管服务和其他写入进程，保留旧程序，同时备份数据库及全部分片。远程部署先升级服务端，再升级客户端。</p>
+        <p>安装已验证的压缩包或使用 Cargo。重启服务后检查版本和仓库状态。请将 <code>code</code> 替换为已注册的仓库别名。</p>
+        <pre><code class="language-bash">cargo install relay-knowledge --version 1.2.1 --locked
+relay-knowledge version --format json
+relay-knowledge service doctor --format json
+relay-knowledge repo status code --format json</code></pre>
+        <p>从 1.2.0 升级时，数据库结构、服务目录和卸载方式保持不变。较早版本请参阅 <a href="./1.1.23.html">1.1.23 迁移说明</a>。降级前先用当前版本完成或取消活动任务。旧版无法接续新的临时游标。停止写入后恢复原程序及配套备份，切勿手工修改检查点。</p>
+      </section>
+      <section class="section">
+        <h2>发布产物和验证</h2>
+        <p>支持 Linux x64 和 ARM64（glibc 2.28 基线）、macOS Intel 和 Apple Silicon、Windows x64 和 ARM64。Windows ARM64 使用交叉编译。<code>relay-knowledge-cli-skill-v1.2.1.tar.gz</code> 包含 Linux x64 和 Windows x64 二进制、说明及 Schema。</p>
+        <p>在下载目录中核对选定的压缩包。下面以 Linux x64 为例。</p>
+        <pre><code class="language-bash">archive=relay-knowledge-v1.2.1-x86_64-unknown-linux-gnu.tar.gz
+awk -v f="$archive" '$2 == f' checksums.txt | sha256sum --check -
+gh attestation verify "$archive" -R coolplayagent/relay-knowledge --source-ref refs/tags/v1.2.1</code></pre>
+      </section>
+      <section class="section">
+        <h2>进一步阅读</h2>
+        <div class="link-grid">
+          <a href="https://github.com/coolplayagent/relay-knowledge/blob/v1.2.1/docs/zh/05-benchmarks/17-incremental-index-reuse-2026-12-15.md">配对测试数据与复现步骤</a>
+          <a href="https://github.com/coolplayagent/relay-knowledge/blob/v1.2.1/docs/zh/06-verification/21-incremental-index-release-2026-12-15.md">发布验证记录</a>
+          <a href="https://github.com/coolplayagent/relay-knowledge/blob/v1.2.1/docs/zh/03-architecture-specs/19-installation-release-and-upgrade.md">安装、发布与升级</a>
+          <a href="./1.2.0.html">上个版本的发布说明</a>
+        </div>
+      </section>
+    </main>
+  </body>
+</html>

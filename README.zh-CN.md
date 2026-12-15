@@ -46,9 +46,10 @@ target/debug/relay-knowledge help --format json
 
 ## 安装发布版
 
-1.2.0 在源码仓库中新增可选的 [CLI Skill 评测工具](tools/relay_knowledge_skill_eval/README.md)，
-并分别验证冷索引和增量更新的耗时。升级前请备份运行时数据库及全部分片。
-1.1.23 的有效索引可继续使用。安装、验证和回滚步骤见 [1.2.0 发布说明](pages/zh/releases/1.2.0.html)。
+1.2.1 加快了使用 `--reuse-historical` 的增量索引。在本项目的 2,096 个文件中改动 30 个时，
+[6 组配对测试](https://github.com/coolplayagent/relay-knowledge/blob/v1.2.1/docs/zh/05-benchmarks/17-incremental-index-reuse-2026-12-15.md)的命令耗时中位数缩短了 25.0%。
+已发布的 1.2.0 索引可继续使用。升级前请同时备份数据库及全部分片。
+降级前先用当前版本完成或取消活动任务，详见 [1.2.1 发布说明](https://coolplayagent.github.io/relay-knowledge/zh/releases/1.2.1.html)。
 
 [GitHub Releases](https://github.com/coolplayagent/relay-knowledge/releases)
 提供 Linux x64/ARM64、macOS Intel/Apple Silicon 和 Windows x64/ARM64
@@ -257,8 +258,7 @@ Miri 和 sanitizer 也作为 Linux pull request job 自动运行。它们依赖 
 
 ### 自迭代 Harness
 
-检索与索引优化使用独立 Rust harness，详见
-[tools/self_iteration](tools/self_iteration/README.zh-CN.md)：
+[检索与索引评测工具](https://github.com/coolplayagent/relay-knowledge/blob/v1.2.1/tools/self_iteration/README.zh-CN.md) 是源码仓库中的独立 Rust 包。请在源码仓库根目录执行以下命令。
 
 ```bash
 ./self-iterate.sh

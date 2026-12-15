@@ -53,11 +53,11 @@ Proxies accept `host:port`; invalid values produce a diagnostic warning and fall
 
 ## Installing Releases
 
-Version 1.2.0 adds an optional [CLI Skill evaluator](tools/relay_knowledge_skill_eval/README.md)
-in the source checkout and verifies cold and incremental index timings separately.
-Back up the runtime database and all shards before upgrading. Existing 1.1.23
-indexes remain compatible. See the [1.2.0 release notes](pages/en/releases/1.2.0.html)
-for installation, verification and rollback.
+Version 1.2.1 speeds up incremental indexing with `--reuse-historical`.
+Median command time fell by 25.0% in [six paired runs](https://github.com/coolplayagent/relay-knowledge/blob/v1.2.1/docs/en/05-benchmarks/17-incremental-index-reuse-2026-12-15.md)
+with 30 of this project's 2,096 files changed. Published 1.2.0 indexes remain usable.
+Back up the database and all shards together. Before downgrading, finish or cancel
+active tasks with the current version. See the [1.2.1 release notes](https://coolplayagent.github.io/relay-knowledge/en/releases/1.2.1.html).
 
 [GitHub Releases](https://github.com/coolplayagent/relay-knowledge/releases)
 provide prebuilt archives for Linux x64/ARM64, macOS Intel/Apple Silicon, and
@@ -312,8 +312,7 @@ files stay below 1,000 lines are mandatory in
 
 ### Self-Iteration Harness
 
-The independent Rust harness for retrieval and indexing optimization is
-documented in [tools/self_iteration](tools/self_iteration/README.md):
+The [Rust evaluation harness](https://github.com/coolplayagent/relay-knowledge/blob/v1.2.1/tools/self_iteration/README.md) is a separate package in the source repository. Run these commands from a checkout.
 
 ```bash
 ./self-iterate.sh
