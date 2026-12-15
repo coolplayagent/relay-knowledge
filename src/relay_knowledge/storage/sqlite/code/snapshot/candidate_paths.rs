@@ -3,6 +3,7 @@ use std::collections::BTreeSet;
 use rusqlite::{Connection, params_from_iter, types::Value};
 
 use crate::storage::StorageError;
+use crate::storage::sqlite::code::search::EXACT_SEARCH_OWNER_PREDICATE_SQL;
 
 use super::super::query::prepare::retry_code_search_operation;
 
@@ -31,6 +32,7 @@ pub(in crate::storage::sqlite) fn file_candidate_paths_for_scope(
         SELECT path
         FROM code_repository_files
         WHERE source_scope = ?
+          AND parse_status != 'excluded'
           {path_filter}
           {language_filter}
           {generated_filter}
@@ -122,6 +124,7 @@ fn file_candidate_paths_from_search(
         FROM code_repository_search
         WHERE code_repository_search MATCH ?
           AND source_scope = ?
+          {EXACT_SEARCH_OWNER_PREDICATE_SQL}
           {path_filter}
           {language_filter}
           {generated_filter}
@@ -186,6 +189,7 @@ fn file_candidate_paths_from_indexed_content(
           ON c.source_scope = f.source_scope
          AND c.path = f.path
         WHERE f.source_scope = ?
+          AND f.parse_status != 'excluded'
           {path_filter}
           {language_filter}
           {generated_filter}
@@ -341,6 +345,9 @@ fn language_filter_sql_for_columns(
     path_column: &str,
     filters: &[String],
 ) -> String {
+    let atoms = crate::domain::code_language_filter_atoms(filters);
+    let filters = atoms.as_slice();
+
     let clauses = filters
         .iter()
         .map(|filter| {
@@ -371,6 +378,9 @@ fn push_path_filter_values(values: &mut Vec<Value>, filters: &[String]) {
 }
 
 fn push_language_filter_values(values: &mut Vec<Value>, filters: &[String]) {
+    let atoms = crate::domain::code_language_filter_atoms(filters);
+    let filters = atoms.as_slice();
+
     values.extend(
         filters
             .iter()

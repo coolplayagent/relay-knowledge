@@ -12,22 +12,26 @@ use relay_knowledge::{
     domain::{
         CodeChunkRecord, CodeFileFingerprint, CodeGraphBatch, CodeGraphCommitReceipt,
         CodeImpactRequest, CodeIndexCheckpoint, CodeIndexMode, CodeIndexRequest, CodeIndexSummary,
-        CodeIndexTaskRecord, CodeQueryKind, CodeReferenceRecord, CodeRepositoryRegistration,
-        CodeRepositorySelector, CodeRepositoryStatus, CodeRetrievalHit, CodeRetrievalLayer,
-        CodeRetrievalRequest, CodeScopeRetentionSummary, CodeSymbolRecord, CommitReceipt,
-        FreshnessPolicy, GraphMutationBatch, GraphVersion, IndexKind, IndexStatus,
+        CodeIndexTaskQueueStatus, CodeIndexTaskRecord, CodeQueryKind, CodeReferenceRecord,
+        CodeRepositoryRegistration, CodeRepositorySelector, CodeRepositoryStatus, CodeRetrievalHit,
+        CodeRetrievalLayer, CodeRetrievalRequest, CodeScopeRetentionSummary, CodeSymbolRecord,
+        CommitReceipt, FreshnessPolicy, GraphMutationBatch, GraphVersion, IndexKind, IndexStatus,
         RepositoryCodeRange, code_snapshot_scope_id,
     },
     env::{EnvironmentConfig, PlatformKind},
     storage::{
-        CodeChunkSearchRequest, CodeGraphStore, CodeImpactChanges, CodeIndexTaskClaimRequest,
-        CodeIndexTaskCompletion, CodeIndexTaskFailure, CodeIndexTaskSeed,
-        CodeReferenceSearchRequest, CodeRepositoryStore, CodeScopeRetentionRequest,
-        CodeSymbolSearchRequest, GraphInspection, GraphSearchOutcome, GraphSearchRequest,
-        GraphStore, IndexStore, KnowledgeStore, MutationLogEntry, MutationLogStore,
-        SqliteGraphStore, StorageError, StorageFuture,
+        BusinessKnowledgeStore, CodeChunkSearchRequest, CodeGraphStore, CodeImpactChanges,
+        CodeIndexPublicationStore, CodeIndexSourceStore, CodeIndexTaskClaimRequest,
+        CodeIndexTaskCompletion, CodeIndexTaskFailure, CodeIndexTaskSeed, CodeIndexTaskStore,
+        CodeQueryReadStore, CodeReferenceSearchRequest, CodeRepositorySetStore,
+        CodeScopeRetentionRequest, CodeScopeRetentionStore, CodeSymbolSearchRequest,
+        GraphInspection, GraphSearchOutcome, GraphSearchRequest, GraphStore, IndexStore,
+        KnowledgeStore, MutationLogEntry, MutationLogStore, RepositoryCatalogStore,
+        SoftwareProjectionStore, SqliteGraphStore, StorageError, StorageFuture,
     },
 };
+
+mod definitions;
 
 #[tokio::test]
 async fn reference_query_uses_internal_text_fallback_for_comment_reference() {
@@ -63,6 +67,7 @@ async fn reference_query_uses_internal_text_fallback_for_comment_reference() {
                 mode: CodeIndexMode::Full,
                 workspace_detection: Default::default(),
                 freshness_policy: FreshnessPolicy::WaitUntilFresh,
+                reuse_historical: false,
             },
             context("index-source-fallback-reference"),
         )
@@ -143,6 +148,7 @@ async fn source_fallback_uses_query_candidates_before_scope_file_budget() {
                 mode: CodeIndexMode::Full,
                 workspace_detection: Default::default(),
                 freshness_policy: FreshnessPolicy::WaitUntilFresh,
+                reuse_historical: false,
             },
             context("index-source-fallback-query-candidates"),
         )
@@ -208,6 +214,7 @@ async fn definition_query_line_scans_long_definition_lines() {
                 mode: CodeIndexMode::Full,
                 workspace_detection: Default::default(),
                 freshness_policy: FreshnessPolicy::WaitUntilFresh,
+                reuse_historical: false,
             },
             context("index-long-line-definition"),
         )
@@ -323,7 +330,7 @@ async fn status_skips_optional_task_lease_recovery_for_partial_store() {
 }
 
 #[tokio::test]
-async fn import_query_uses_source_fallback_for_unindexed_external_dependency() {
+async fn complete_import_graph_surface_skips_redundant_source_fallback() {
     let repo = FixtureRepo::create("code-source-fallback-external-import");
     repo.write(
         "src/component.tsx",
@@ -360,6 +367,7 @@ export function Panel({ value }: { value: string }) {
                 mode: CodeIndexMode::Full,
                 workspace_detection: Default::default(),
                 freshness_policy: FreshnessPolicy::WaitUntilFresh,
+                reuse_historical: false,
             },
             context("index-external-import"),
         )
@@ -388,19 +396,18 @@ export function Panel({ value }: { value: string }) {
             hit.path == "src/component.tsx"
                 && hit.edge_kind.as_deref() == Some("import")
                 && hit.edge_resolution_state.as_deref() == Some("unresolved")
+                && hit
+                    .retrieval_layers
+                    .contains(&CodeRetrievalLayer::ImportGraph)
         }),
         "expected unresolved import graph evidence: {:?}",
         response.results
     );
     assert!(
-        response.results.iter().any(|hit| {
-            hit.path == "src/component.tsx"
-                && hit.excerpt.contains("react")
-                && hit
-                    .retrieval_layers
-                    .contains(&CodeRetrievalLayer::TextFallback)
-        }),
-        "expected current-repository text fallback evidence: {:?}",
+        response.results.iter().all(|hit| !hit
+            .retrieval_layers
+            .contains(&CodeRetrievalLayer::TextFallback)),
+        "complete import-graph source evidence must not add redundant text fallback: {:?}",
         response.results
     );
 }
@@ -458,6 +465,7 @@ fn repository_status(root: &std::path::Path, commit: &str) -> CodeRepositoryStat
     let source_scope = code_snapshot_scope_id("repo", &tree_hash, &[], &[]);
 
     CodeRepositoryStatus {
+        content_integrity: Default::default(),
         repository_id: "repo".to_owned(),
         alias: "fixture".to_owned(),
         root_path: root.display().to_string(),
@@ -556,7 +564,7 @@ impl CodeGraphStore for CandidatePathUnavailableStore {
 }
 
 macro_rules! unsupported_code_repository_method {
-    ($name:ident($($arg:ident: $ty:ty),*) -> $ret:ty) => {
+    ($name:ident($($arg:ident: $ty:ty),* $(,)?) -> $ret:ty) => {
         fn $name(&self, $($arg: $ty),*) -> StorageFuture<'_, $ret> {
             $(let _ = $arg;)*
             unsupported("candidate fixture method is unavailable")
@@ -564,8 +572,14 @@ macro_rules! unsupported_code_repository_method {
     };
 }
 
-impl CodeRepositoryStore for CandidatePathUnavailableStore {
-    unsupported_code_repository_method!(upsert_code_repository(registration: CodeRepositoryRegistration) -> CodeRepositoryStatus);
+impl BusinessKnowledgeStore for CandidatePathUnavailableStore {}
+
+impl relay_knowledge::storage::FrameworkGraphStore for CandidatePathUnavailableStore {}
+
+impl RepositoryCatalogStore for CandidatePathUnavailableStore {
+    unsupported_code_repository_method!(
+        upsert_code_repository(registration: CodeRepositoryRegistration) -> CodeRepositoryStatus
+    );
 
     fn code_repository_status(
         &self,
@@ -585,12 +599,24 @@ impl CodeRepositoryStore for CandidatePathUnavailableStore {
         let status = self.status.clone();
         Box::pin(async move { Ok(Some(status)) })
     }
+}
 
-    unsupported_code_repository_method!(queue_code_index_task(task: CodeIndexTaskSeed) -> CodeIndexTaskRecord);
-    unsupported_code_repository_method!(claim_code_index_task(request: CodeIndexTaskClaimRequest) -> Option<CodeIndexTaskRecord>);
-    unsupported_code_repository_method!(complete_code_index_task(request: CodeIndexTaskCompletion) -> CodeIndexTaskRecord);
-    unsupported_code_repository_method!(fail_code_index_task(request: CodeIndexTaskFailure) -> CodeIndexTaskRecord);
-    unsupported_code_repository_method!(code_index_task(task_id: String) -> Option<CodeIndexTaskRecord>);
+impl CodeIndexTaskStore for CandidatePathUnavailableStore {
+    unsupported_code_repository_method!(
+        queue_code_index_task(task: CodeIndexTaskSeed) -> CodeIndexTaskRecord
+    );
+    unsupported_code_repository_method!(
+        claim_code_index_task(request: CodeIndexTaskClaimRequest) -> Option<CodeIndexTaskRecord>
+    );
+    unsupported_code_repository_method!(
+        complete_code_index_task(request: CodeIndexTaskCompletion) -> CodeIndexTaskRecord
+    );
+    unsupported_code_repository_method!(
+        fail_code_index_task(request: CodeIndexTaskFailure) -> CodeIndexTaskRecord
+    );
+    unsupported_code_repository_method!(
+        code_index_task(task_id: String) -> Option<CodeIndexTaskRecord>
+    );
     fn active_code_index_task(
         &self,
         _repository_id: String,
@@ -598,6 +624,12 @@ impl CodeRepositoryStore for CandidatePathUnavailableStore {
         Box::pin(async { Ok(None) })
     }
 
+    fn code_index_task_queue_status(&self) -> StorageFuture<'_, CodeIndexTaskQueueStatus> {
+        Box::pin(async { Ok(CodeIndexTaskQueueStatus::default()) })
+    }
+}
+
+impl CodeIndexPublicationStore for CandidatePathUnavailableStore {
     fn code_index_checkpoint(
         &self,
         _source_scope: String,
@@ -605,6 +637,14 @@ impl CodeRepositoryStore for CandidatePathUnavailableStore {
         Box::pin(async { Ok(None) })
     }
 
+    unsupported_code_repository_method!(
+        apply_code_index_snapshot(
+            snapshot: relay_knowledge::domain::CodeIndexSnapshot,
+        ) -> CodeIndexSummary
+    );
+}
+
+impl CodeScopeRetentionStore for CandidatePathUnavailableStore {
     fn code_scope_retention(
         &self,
         _repository_id: String,
@@ -612,10 +652,20 @@ impl CodeRepositoryStore for CandidatePathUnavailableStore {
         Box::pin(async { Ok(CodeScopeRetentionSummary::default()) })
     }
 
-    unsupported_code_repository_method!(prune_code_repository_scopes(request: CodeScopeRetentionRequest) -> CodeScopeRetentionSummary);
-    unsupported_code_repository_method!(code_file_fingerprints(repository_id: String) -> Vec<CodeFileFingerprint>);
-    unsupported_code_repository_method!(apply_code_index_snapshot(snapshot: relay_knowledge::domain::CodeIndexSnapshot) -> CodeIndexSummary);
+    unsupported_code_repository_method!(
+        prune_code_repository_scopes(
+            request: CodeScopeRetentionRequest,
+        ) -> CodeScopeRetentionSummary
+    );
+}
 
+impl CodeIndexSourceStore for CandidatePathUnavailableStore {
+    unsupported_code_repository_method!(
+        code_file_fingerprints(repository_id: String) -> Vec<CodeFileFingerprint>
+    );
+}
+
+impl CodeQueryReadStore for CandidatePathUnavailableStore {
     fn search_code(
         &self,
         _request: CodeRetrievalRequest,
@@ -633,11 +683,20 @@ impl CodeRepositoryStore for CandidatePathUnavailableStore {
         Box::pin(async move { Ok(vec![structured_hit(&status)]) })
     }
 
-    unsupported_code_repository_method!(analyze_code_impact(request: CodeImpactRequest, changes: CodeImpactChanges) -> Vec<CodeRetrievalHit>);
+    unsupported_code_repository_method!(
+        analyze_code_impact(
+            request: CodeImpactRequest,
+            changes: CodeImpactChanges,
+        ) -> Vec<CodeRetrievalHit>
+    );
 }
+
+impl SoftwareProjectionStore for CandidatePathUnavailableStore {}
+impl CodeRepositorySetStore for CandidatePathUnavailableStore {}
 
 fn structured_hit(status: &CodeRepositoryStatus) -> CodeRetrievalHit {
     CodeRetrievalHit {
+        query_degraded: false,
         repository_id: status.repository_id.clone(),
         scope_id: status.last_indexed_scope_id.clone().unwrap_or_default(),
         resolved_commit_sha: status.last_indexed_commit.clone().unwrap_or_default(),

@@ -11,14 +11,21 @@ use crate::{
 };
 
 use super::{
+    BoundedFacts,
     document::{IndexedDocument, IndexedLine},
     syntax::{
-        clean_scalar, design_heading_kind, file_name, json_string_value, markdown_heading,
-        next_markdown_summary, toml_value,
+        clean_scalar, design_heading_kind, file_name, json_string_value, key_value,
+        markdown_heading, next_markdown_summary, toml_value,
     },
 };
 
 const MEDIUM_CONFIDENCE: u16 = 7_500;
+const MAX_DESIGN_ELEMENTS_PER_SCOPE: usize = 65_536;
+type DesignElements = BoundedFacts<SoftwareDesignElement>;
+
+pub(super) fn new_elements() -> DesignElements {
+    DesignElements::new(MAX_DESIGN_ELEMENTS_PER_SCOPE, "design elements")
+}
 
 pub(super) fn initialize_schema(connection: &Connection) -> Result<(), StorageError> {
     connection.execute_batch(
@@ -60,20 +67,40 @@ pub(super) fn delete_scope(
     Ok(())
 }
 
-pub(super) fn refresh(
+pub(super) fn persist(
     connection: &Connection,
-    graph_version: GraphVersion,
-    documents: &[IndexedDocument],
-) -> Result<Vec<SoftwareDesignElement>, StorageError> {
-    let mut elements = Vec::new();
-    for document in documents {
-        collect(document, graph_version, &mut elements)?;
-    }
-    for element in &elements {
-        insert_design_element(connection, element)?;
+    elements: &[SoftwareDesignElement],
+) -> Result<(), StorageError> {
+    let mut statement = connection.prepare(
+        "
+        INSERT OR REPLACE INTO software_design_elements (
+            element_id, repository_id, source_scope, language_id, element_kind, name,
+            parent, summary, source_kind, evidence_path, evidence_line_start,
+            evidence_line_end, confidence_basis_points, created_graph_version
+        )
+        VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)
+        ",
+    )?;
+    for element in elements {
+        statement.execute(params![
+            element.element_id,
+            element.repository_id,
+            element.source_scope,
+            element.language_id,
+            element.element_kind,
+            element.name,
+            element.parent,
+            element.summary,
+            element.source_kind,
+            element.evidence_path,
+            element.evidence_line_range.start,
+            element.evidence_line_range.end,
+            element.confidence_basis_points,
+            element.created_graph_version.get(),
+        ])?;
     }
 
-    Ok(elements)
+    Ok(())
 }
 
 pub(in super::super) fn design_elements_for_scope(
@@ -97,7 +124,18 @@ pub(in super::super) fn design_elements_for_scope(
         WHERE source_scope = ?1
         {path_filter}
         {language_filter}
-        ORDER BY element_kind ASC, name ASC, evidence_path ASC
+        ORDER BY
+            CASE element_kind
+                WHEN 'architecture' THEN 0
+                WHEN 'capability' THEN 1
+                WHEN 'module' THEN 2
+                WHEN 'api' THEN 3
+                WHEN 'software_system' THEN 4
+                ELSE 5
+            END ASC,
+            confidence_basis_points DESC,
+            name ASC,
+            evidence_path ASC
         LIMIT ?
         ",
     );
@@ -110,39 +148,6 @@ pub(in super::super) fn design_elements_for_scope(
 
     rows.collect::<Result<Vec<_>, _>>()
         .map_err(StorageError::from)
-}
-
-fn insert_design_element(
-    connection: &Connection,
-    element: &SoftwareDesignElement,
-) -> Result<(), StorageError> {
-    connection.execute(
-        "
-        INSERT OR REPLACE INTO software_design_elements (
-            element_id, repository_id, source_scope, language_id, element_kind, name,
-            parent, summary, source_kind, evidence_path, evidence_line_start,
-            evidence_line_end, confidence_basis_points, created_graph_version
-        )
-        VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)
-        ",
-        params![
-            element.element_id,
-            element.repository_id,
-            element.source_scope,
-            element.language_id,
-            element.element_kind,
-            element.name,
-            element.parent,
-            element.summary,
-            element.source_kind,
-            element.evidence_path,
-            element.evidence_line_range.start,
-            element.evidence_line_range.end,
-            element.confidence_basis_points,
-            element.created_graph_version.get(),
-        ],
-    )?;
-    Ok(())
 }
 
 fn design_element_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<SoftwareDesignElement> {
@@ -167,18 +172,12 @@ fn design_element_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Software
 }
 
 fn push_design_element(
-    elements: &mut Vec<SoftwareDesignElement>,
+    elements: &mut DesignElements,
     input: SoftwareDesignElementInput,
 ) -> Result<(), StorageError> {
     let element = SoftwareDesignElement::new(input)
         .map_err(|error| StorageError::InvalidInput(error.to_string()))?;
-    if !elements
-        .iter()
-        .any(|existing| existing.element_id == element.element_id)
-    {
-        elements.push(element);
-    }
-    Ok(())
+    elements.insert(element.element_id.clone(), element)
 }
 
 fn design_input(
@@ -208,10 +207,10 @@ fn design_input(
     }
 }
 
-fn collect(
+pub(super) fn collect(
     document: &IndexedDocument,
     graph_version: GraphVersion,
-    elements: &mut Vec<SoftwareDesignElement>,
+    elements: &mut DesignElements,
 ) -> Result<(), StorageError> {
     let lower_path = document.path.to_ascii_lowercase();
     if lower_path.ends_with(".md") || lower_path.ends_with(".mdx") {
@@ -230,8 +229,9 @@ fn collect(
 fn collect_markdown(
     document: &IndexedDocument,
     graph_version: GraphVersion,
-    elements: &mut Vec<SoftwareDesignElement>,
+    elements: &mut DesignElements,
 ) -> Result<(), StorageError> {
+    collect_markdown_metadata(document, graph_version, elements)?;
     for (index, line) in document.lines.iter().enumerate() {
         let trimmed = line.text.trim();
         let Some(title) = markdown_heading(trimmed) else {
@@ -247,11 +247,60 @@ fn collect_markdown(
     Ok(())
 }
 
+fn collect_markdown_metadata(
+    document: &IndexedDocument,
+    graph_version: GraphVersion,
+    elements: &mut DesignElements,
+) -> Result<(), StorageError> {
+    let Some(metadata_start) = document
+        .lines
+        .iter()
+        .position(|line| !line.text.trim().is_empty())
+    else {
+        return Ok(());
+    };
+    if document.lines[metadata_start].text.trim() != "---" {
+        return Ok(());
+    }
+    for line in document.lines.iter().skip(metadata_start + 1).take(64) {
+        let trimmed = line.text.trim();
+        if trimmed == "---" {
+            break;
+        }
+        let Some((key, value)) = key_value(trimmed, ':') else {
+            continue;
+        };
+        let element_kind = match key {
+            "software-system" | "software_system" | "system" => "software_system",
+            "component" => "component",
+            "api" => "api",
+            "resource" => "resource",
+            _ => continue,
+        };
+        let name = clean_scalar(value);
+        if name.is_empty() {
+            continue;
+        }
+        push_design_element(
+            elements,
+            design_input(
+                document,
+                graph_version,
+                element_kind,
+                &name,
+                "markdown-metadata",
+                line,
+            ),
+        )?;
+    }
+    Ok(())
+}
+
 fn collect_manifest(
     document: &IndexedDocument,
     graph_version: GraphVersion,
     ecosystem: &str,
-    elements: &mut Vec<SoftwareDesignElement>,
+    elements: &mut DesignElements,
 ) -> Result<(), StorageError> {
     for line in &document.lines {
         let trimmed = line.text.trim();

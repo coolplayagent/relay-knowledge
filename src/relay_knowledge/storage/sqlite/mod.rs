@@ -4,6 +4,7 @@
 //! owners while keeping concrete connection lifecycle and transactions in
 //! responsibility-named modules.
 
+mod business;
 mod canvas;
 pub(in crate::storage) mod code;
 mod code_graph;
@@ -24,8 +25,9 @@ mod table_stats;
 
 pub(in crate::storage) use code::{preserve_existing_scope_commit, record_commit_scope};
 pub(in crate::storage) use connection_runtime::maintenance::{
-    configure_connection, read_only_database_diagnostics,
+    MAX_SQLITE_DIAGNOSTIC_SHARDS, configure_connection, read_only_shard_diagnostics,
 };
+pub(in crate::storage) use connection_runtime::path_access::validate_new_database_access;
 pub use store::SqliteGraphStore;
 
 #[cfg(test)]

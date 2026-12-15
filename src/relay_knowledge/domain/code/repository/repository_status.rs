@@ -6,6 +6,8 @@ use super::CodeQueryKind;
 /// Repository index status and diagnostics summary.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CodeRepositoryStatus {
+    #[serde(default)]
+    pub content_integrity: super::CodeContentIntegrity,
     pub repository_id: String,
     pub alias: String,
     pub root_path: String,
@@ -58,6 +60,13 @@ pub struct CodeRepositoryExcludedPath {
     pub reason: String,
 }
 
+/// Parser diagnostic for one selected file in a repository scope preview.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CodeRepositoryDegradedFile {
+    pub path: String,
+    pub reason: String,
+}
+
 /// Non-mutating preview of the effective repository indexing scope.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CodeRepositoryScopePreview {
@@ -70,10 +79,20 @@ pub struct CodeRepositoryScopePreview {
     pub selected_byte_count: usize,
     pub unsupported_file_count: usize,
     pub generated_or_heavy_file_count: usize,
-    pub expected_degraded_file_count: usize,
+    /// First parser-diagnosed files, in snapshot traversal order, with at most 50 entries.
+    pub expected_degraded_files: Vec<CodeRepositoryDegradedFile>,
+    /// More diagnosed files were observed; later parser batches may not have been checked.
+    pub expected_degraded_files_truncated: bool,
     pub language_distribution: Vec<CodeRepositoryLanguagePreview>,
     pub largest_files: Vec<CodeRepositoryLargestFile>,
     pub excluded_paths: Vec<CodeRepositoryExcludedPath>,
+    /// More excluded paths were observed than the returned list contains.
+    pub excluded_paths_truncated: bool,
+}
+
+impl CodeRepositoryScopePreview {
+    /// Maximum entries returned in each preview diagnostic or exclusion list.
+    pub const MAX_DETAIL_FILES: usize = 50;
 }
 
 /// Aggregated totals for repository indexes separate from graph-evidence code rows.
@@ -113,6 +132,8 @@ pub struct CodeRepositoryLatencySample {
 /// Reusable repository operations report.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct CodeRepositoryReport {
+    #[serde(default)]
+    pub content_integrity: super::CodeContentIntegrity,
     pub repository_id: String,
     pub alias: String,
     pub root_path: String,
@@ -133,6 +154,10 @@ pub struct CodeRepositoryReport {
     pub ambiguous_edge_count: usize,
     pub unresolved_edge_count: usize,
     pub degradation_summary: Vec<String>,
+    #[serde(default)]
+    pub degradation_summary_truncated: bool,
+    #[serde(default)]
+    pub diagnostics_command: String,
     pub representative_queries: Vec<String>,
     pub latency_samples: Vec<CodeRepositoryLatencySample>,
     pub freshness_state: String,

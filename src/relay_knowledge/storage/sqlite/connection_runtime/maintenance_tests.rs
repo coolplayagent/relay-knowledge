@@ -1,9 +1,16 @@
+use std::time::{SystemTime, UNIX_EPOCH};
+
 use super::*;
 use crate::{
     domain::{
-        CodeIndexResourceBudget, CodeIndexSession, CodeIndexSnapshot, CodeRepositoryRegistration,
+        CodeIndexMode, CodeIndexPublicationFence, CodeIndexResourceBudget, CodeIndexSession,
+        CodeIndexSnapshot, CodeRepositoryRegistration,
     },
-    storage::{CodeRepositoryStore, GraphStore, SqliteGraphStore},
+    storage::{
+        CodeIndexPublicationStore as _, CodeIndexTaskClaimRequest, CodeIndexTaskCompletion,
+        CodeIndexTaskSeed, CodeIndexTaskStore as _, GraphStore, RepositoryCatalogStore as _,
+        SoftwareProjectionStore as _, SqliteGraphStore,
+    },
 };
 use rusqlite::OpenFlags;
 
@@ -208,6 +215,117 @@ async fn finalized_code_index_session_records_post_index_maintenance_diagnostics
     cleanup_database_path(&path);
 }
 
+#[tokio::test]
+async fn code_index_task_fenced_finalization_defers_maintenance_until_terminal_completion() {
+    let (store, path) = registered_file_store("fenced-finalize").await;
+    let source_scope = "git_snapshot:maintenance-fenced-finalize";
+    let session = empty_session(source_scope);
+    let observed_now_ms = epoch_millis();
+    let queued = store
+        .queue_code_index_task(CodeIndexTaskSeed {
+            repository_id: "repo".to_owned(),
+            alias: "fixture".to_owned(),
+            ref_selector: "HEAD".to_owned(),
+            resolved_commit_sha: session.resolved_commit_sha.clone(),
+            tree_hash: session.tree_hash.clone(),
+            source_scope: source_scope.to_owned(),
+            path_filters: Vec::new(),
+            language_filters: Vec::new(),
+            mode: CodeIndexMode::Full,
+            input_fingerprint: "maintenance-fenced-finalize".to_owned(),
+            resource_budget: session.resource_budget,
+            payload_json: "{}".to_owned(),
+            now_ms: observed_now_ms,
+        })
+        .await
+        .expect("task should queue");
+    let claimed = store
+        .claim_code_index_task(CodeIndexTaskClaimRequest {
+            task_id: Some(queued.task_id),
+            lease_owner: "maintenance-worker".to_owned(),
+            lease_duration_ms: 60_000,
+            max_attempts: 3,
+            now_ms: epoch_millis(),
+        })
+        .await
+        .expect("task claim should run")
+        .expect("task should claim");
+    let fence = CodeIndexPublicationFence {
+        repository_id: claimed.repository_id.clone(),
+        task_id: claimed.task_id.clone(),
+        lease_owner: "maintenance-worker".to_owned(),
+        attempt_count: claimed.attempt_count,
+        generation: claimed.publication_generation,
+    };
+
+    store
+        .begin_code_index_session_with_fence(session.clone(), fence.clone())
+        .await
+        .expect("fenced session should begin");
+    store
+        .finalize_code_index_session_with_fence(session, fence.clone())
+        .await
+        .expect("fenced session should finalize without maintenance");
+    assert_eq!(
+        store
+            .inspect_graph()
+            .await
+            .expect("prepublication diagnostics should load")
+            .sqlite
+            .last_maintenance_at_ms,
+        None
+    );
+
+    crate::storage::stage_empty_business_projection_with_fence_for_test(
+        &store,
+        claimed.repository_id.clone(),
+        source_scope.to_owned(),
+        claimed.resolved_commit_sha.clone(),
+        fence.clone(),
+    )
+    .await
+    .expect("business projection should stage before publication");
+    store
+        .refresh_software_global_projection_with_fence(source_scope.to_owned(), fence)
+        .await
+        .expect("fenced publication should complete");
+    store
+        .complete_code_index_task(CodeIndexTaskCompletion {
+            task_id: claimed.task_id,
+            lease_owner: "maintenance-worker".to_owned(),
+            attempt_count: claimed.attempt_count,
+            publication_generation: claimed.publication_generation,
+            now_ms: epoch_millis(),
+        })
+        .await
+        .expect("task should become terminal");
+    assert_eq!(
+        store
+            .inspect_graph()
+            .await
+            .expect("terminal diagnostics should load")
+            .sqlite
+            .last_maintenance_at_ms,
+        None,
+        "terminal task transition itself must not hold the maintenance writer"
+    );
+
+    store
+        .run_code_index_post_maintenance("repo".to_owned(), source_scope.to_owned())
+        .await
+        .expect("post-terminal maintenance should run");
+    assert!(
+        store
+            .inspect_graph()
+            .await
+            .expect("maintained diagnostics should load")
+            .sqlite
+            .last_maintenance_at_ms
+            .is_some()
+    );
+    cleanup_database_path(&path);
+}
+
 async fn registered_file_store(label: &str) -> (SqliteGraphStore, PathBuf) {
     let path = unique_database_path(label);
     let store = SqliteGraphStore::open(&path).expect("store should open");
@@ -240,6 +358,8 @@ fn empty_snapshot(source_scope: &str) -> CodeIndexSnapshot {
         files: Vec::new(),
         symbols: Vec::new(),
         references: Vec::new(),
+        framework_nodes: Vec::new(),
+        framework_edges: Vec::new(),
         routes: Vec::new(),
         imports: Vec::new(),
         calls: Vec::new(),
@@ -265,6 +385,7 @@ fn empty_session(source_scope: &str) -> CodeIndexSession {
         changed_path_count: 0,
         skipped_unchanged_count: 0,
         deleted_paths: Vec::new(),
+        changed_paths: Vec::new(),
         tombstones: Vec::new(),
         resource_budget: CodeIndexResourceBudget::default(),
     }
@@ -280,6 +401,16 @@ fn query_string(connection: &Connection, sql: &str) -> Result<String, StorageErr
     connection
         .query_row(sql, [], |row| row.get::<_, String>(0))
         .map_err(StorageError::from)
+}
+
+fn epoch_millis() -> u64 {
+    u64::try_from(
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .expect("test clock should follow Unix epoch")
+            .as_millis(),
+    )
+    .expect("epoch milliseconds should fit u64")
 }
 
 fn unique_database_path(label: &str) -> PathBuf {
@@ -304,4 +435,106 @@ fn cleanup_database_path(path: &Path) {
     let mut shm_path = path.as_os_str().to_owned();
     shm_path.push("-shm");
     let _ = std::fs::remove_file(PathBuf::from(shm_path));
+}
+
+#[tokio::test]
+async fn inspection_batch_reads_multiple_shards_without_initializing_missing_databases() {
+    let root = unique_database_path("diagnostic-batch").with_extension("root");
+    let environment = crate::env::EnvironmentConfig::from_pairs(
+        crate::env::PlatformKind::current(),
+        [("RELAY_KNOWLEDGE_HOME", root.to_str().unwrap())],
+    )
+    .unwrap();
+    let paths =
+        crate::paths::RuntimePaths::resolve(&environment.platform, &environment.paths).unwrap();
+    std::fs::create_dir_all(&paths.data_dir).unwrap();
+    drop(Connection::open(paths.database_file()).unwrap());
+    for id in ["first", "second"] {
+        let path = paths.repository_shard_database_file(id);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let connection = Connection::open(path).unwrap();
+        initialize_schema(&connection).unwrap();
+        persist_maintenance_result(&connection, 42, None).unwrap();
+    }
+    let results = read_only_shard_diagnostics(
+        paths.clone(),
+        vec![
+            "first".to_owned(),
+            "second".to_owned(),
+            "missing".to_owned(),
+        ],
+    )
+    .await
+    .unwrap();
+    assert_eq!(results.len(), 3);
+    for (_, result) in &results[..2] {
+        assert_eq!(result.as_ref().unwrap().last_maintenance_at_ms, Some(42));
+    }
+    assert!(
+        results[2]
+            .1
+            .as_ref()
+            .unwrap_err()
+            .to_string()
+            .contains("missing")
+    );
+    assert!(!paths.repository_shard_database_file("missing").exists());
+    for id in ["first", "second"] {
+        let connection = Connection::open_with_flags(
+            paths.repository_shard_database_file(id),
+            OpenFlags::SQLITE_OPEN_READ_ONLY,
+        )
+        .unwrap();
+        let tables: i64 = connection.query_row("SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%'", [], |row| row.get(0)).unwrap();
+        assert_eq!(tables, 1, "inspection must not initialize the graph schema");
+    }
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[tokio::test]
+async fn inspection_batch_enforces_policy_capacity_and_cancellation() {
+    let root = unique_database_path("diagnostic-admission").with_extension("root");
+    let environment = crate::env::EnvironmentConfig::from_pairs(
+        crate::env::PlatformKind::current(),
+        [("RELAY_KNOWLEDGE_HOME", root.to_str().unwrap())],
+    )
+    .unwrap();
+    let mut paths =
+        crate::paths::RuntimePaths::resolve(&environment.platform, &environment.paths).unwrap();
+    let (sender, receiver) = tokio::sync::oneshot::channel();
+    drop(receiver);
+    assert!(
+        matches!(inspect_shards(&paths, vec!["unopened".to_owned()], sender), Err(StorageError::Io(error)) if error.kind() == std::io::ErrorKind::Interrupted)
+    );
+    paths.windows_data_sid = Some("S-1-5-18".to_owned());
+    assert!(
+        read_only_shard_diagnostics(paths.clone(), Vec::new())
+            .await
+            .unwrap_err()
+            .to_string()
+            .contains("account policy")
+    );
+    assert!(
+        read_only_shard_diagnostics(
+            paths.clone(),
+            vec!["unused".to_owned(); MAX_SQLITE_DIAGNOSTIC_SHARDS + 1]
+        )
+        .await
+        .unwrap_err()
+        .to_string()
+        .contains("exceeds")
+    );
+    paths.windows_data_sid = None;
+    paths.data_dir = PathBuf::from("D:/relay-knowledge/users/S-1-invalid/data");
+    assert!(
+        read_only_shard_diagnostics(paths, Vec::new())
+            .await
+            .unwrap_err()
+            .to_string()
+            .contains("invalid account SID")
+    );
+    assert!(
+        !root.exists(),
+        "failed admission must not create runtime state"
+    );
 }

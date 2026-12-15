@@ -1,7 +1,4 @@
-use std::{
-    sync::Arc,
-    time::{SystemTime, UNIX_EPOCH},
-};
+use std::sync::Arc;
 
 use serde_json::json;
 
@@ -14,6 +11,7 @@ use crate::{
         ServicePlanResponse, WorkerRunRequest, WorkerRunResponse, WorkerStatusRequest,
         WorkerStatusResponse,
     },
+    clock::system_now_millis_or_zero as now_millis,
     domain::{
         AuditStatus, EvidenceModality, EvidenceRecord, GraphVersion, ProposalState,
         ServiceManagerAction, ServiceOperatorState, WorkerBackendState, WorkerKind, WorkerStatus,
@@ -357,11 +355,19 @@ impl RelayKnowledgeService {
         request: ServicePlanRequest,
         context: RequestContext,
     ) -> Result<ServicePlanResponse, ApiError> {
-        let store = self.storage.get().await.map_err(storage_api_error)?;
-        let graph_version = store
-            .current_graph_version()
+        // Inspect an existing catalog without opening/provisioning graph storage;
+        // a missing path still permits planning and removal.
+        self.storage
+            .validate_lifecycle_storage()
             .await
             .map_err(storage_api_error)?;
+        let graph_version = match self.storage.ready_store() {
+            Some(store) => store
+                .current_graph_version()
+                .await
+                .map_err(storage_api_error)?,
+            None => crate::domain::GraphVersion::ZERO,
+        };
         let plan = self
             .render_service_plan_for_request(&request)
             .map_err(ApiError::invalid_argument)?;
@@ -489,9 +495,15 @@ impl RelayKnowledgeService {
         let Some(endpoint) = self.runtime.workers.endpoint_for(task.kind) else {
             return Ok((fallback, None));
         };
-        let network = self.runtime.network.current();
-        let timeout_ms =
-            u64::try_from(network.http.request_timeout.as_millis()).unwrap_or(u64::MAX);
+        let timeout_ms = u64::try_from(
+            self.runtime
+                .network
+                .current()
+                .http
+                .request_timeout
+                .as_millis(),
+        )
+        .unwrap_or(u64::MAX);
         let payload = worker_request_payload(
             task,
             timeout_ms,
@@ -499,14 +511,12 @@ impl RelayKnowledgeService {
             WORKER_MAX_ATTEMPTS,
             self.runtime.workers.max_in_flight,
         );
-        let response = crate::net::http::post_json_with_qos(
-            &network.http,
-            &self.runtime.network.qos_runtime(),
-            &network.qos,
-            endpoint,
-            &payload,
-        )
-        .await;
+        let response = match &self.worker_outbound {
+            Some(outbound) => outbound.post_json(endpoint, &payload).await,
+            None => Err(crate::ports::worker_outbound::WorkerOutboundError {
+                message: "external worker adapter is unavailable".to_owned(),
+            }),
+        };
         match response {
             Ok(value) => match proposal_from_worker_response(
                 task,
@@ -649,12 +659,4 @@ fn interface_label(interface: InterfaceKind) -> &'static str {
         InterfaceKind::Mcp => "mcp",
         InterfaceKind::Acp => "acp",
     }
-}
-
-fn now_millis() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_or(0, |duration| {
-            u64::try_from(duration.as_millis()).unwrap_or(u64::MAX)
-        })
 }

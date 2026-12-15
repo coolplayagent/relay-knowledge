@@ -1,8 +1,8 @@
 ---
 name: relay-knowledge-cli
-description: "Use relay-knowledge local CLI for repository knowledge bootstrap and GraphRAG: initialize/validate .knowledge/knowledge-map.yaml plus the code map; treat the code map as primary truth; read snapshot-bound repo software/view models for specs and coding; run durable update/status/impact/context loops after commits. Use for 知识地图初始化, git commit知识库增量更新, 用户代码查询kind/查询类型, 图关系, 调用关系, 导入依赖, SDK/API, 代码地图, definitions, references, usage, impact. Recover durable single-writer index tasks through repo status, a managed service, or bounded local index-worker attempts. Pin immutable refs. Prefer graph CLI before grep/rg unless unavailable, unindexable, inexpressible, or raw regex is required. Do not use for MCP/ACP setup or protocol access."
+description: "Use the relay-knowledge CLI for repository code graphs, knowledge graphs, GraphRAG, OKF Markdown links and citations, exact commit and file coverage, code retrieval, call chains, imports, definitions, references, impact, business terms, CodeSpec and Knowledge map governance. Handles code queries and post-commit index recovery in English or Chinese, including 代码图谱、知识图谱、调用关系、依赖分析、图关系、知识地图初始化、目录化知识管理、业务术语与技术映射、代码查询类型、索引新鲜度和增量更新. Prefer graph evidence before text fallback. Excludes MCP and ACP setup and protocol access."
 metadata:
-  version: 1.1.13
+  version: 1.1.23
   openclaw:
     skillKey: relay-knowledge-cli
     homepage: https://github.com/coolplayagent/relay-knowledge
@@ -10,226 +10,95 @@ metadata:
 
 # Relay Knowledge CLI
 
-## Workflow
+## Start with the question
 
-Use the compiled `relay-knowledge` binary as the control surface. Resolve the
-executable before the first operation. Prefer JSON output for automation and
-read command metadata before issuing unfamiliar commands.
+1. Resolve the executable below. Use `--format json` and inspect command-specific
+   help before automating a flag. Read only the relevant workflow reference.
+2. For repository questions, run `repo list --format json`. Reuse a matching
+   alias and inspect `repo status`. Registrations without a completed index
+   can be absent from the list. Check the repository root and authorized scope.
+3. Pin the intended Git commit and check coverage before claiming that a
+   symbol, edge or source is absent. Follow the evidence checks below.
+4. Select the smallest command that answers the question. Cite the exact
+   commit and relevant file/line, symbol or node IDs. Explain truncation,
+   degradation, missing evidence and any fallback.
 
-Treat cold and incremental repository indexing as status-driven workflows, not
-single long foreground waits. `repo index` and `repo update` submit durable
-single-writer tasks; a local CLI invocation may also run one bounded worker
-attempt before rendering its response. If the command runner times out before
-JSON is captured, recover through
-`repo status <alias> --format json` and inspect `active_task`, checkpoint counters, and
-freshness before retrying. If a managed platform service is already draining
-the code-index queue, poll status and do not start a competing worker. If no
-managed service is draining work and status shows a running task after the
-command runner killed a foreground attempt, inspect `lease_expires_at_ms` and
-checkpoint timestamps and wait for lease recovery before retrying. When
-`repo status` or the index/update response shows a queued or retrying code-index
-task, let the remote managed service drain it; only a local/service-host client
-may run bounded single-shot `repo index-worker --task-id <task-id> --format
-json` attempts before re-checking status. Do not replace leases with loops.
+| Task | Read when needed |
+| --- | --- |
+| Answer from code, links, citations or a changed snapshot | [Evidence workflows](references/evidence-workflows.md) |
+| Initialize maps, write a spec, reconcile sources or review a glossary | [Map workflows](references/knowledge-map-workflows.md) |
+| Install, recover a queue, update an index or inspect diagnostics | [CLI workflows](references/cli-workflows.md) |
+| Select language, type, framework or configuration filters | [Language capabilities](references/language-capabilities.md) |
+| Record a reproducible problem | [Feedback workflows](references/feedback-workflows.md) |
 
-Prefer the bundled `assets` binary for the current operating system, CPU, and
-active command runner whenever it exists and `version --format json` succeeds.
-Released skill packages include Linux x64 and Windows x64 binaries at
-`assets/linux-x86_64/relay-knowledge` and
-`assets/windows-x86_64/relay-knowledge.exe`. Use the published `PATH` install
-only when the bundled asset is missing, not executable, fails its version check,
-has no matching OS or CPU architecture, has no matching shell boundary, the
-Linux host is older than the glibc 2.31 baseline, or the user explicitly asks
-for the system-installed binary. Version comparisons are diagnostic only; do
-not choose a newer `PATH` binary over a working bundled asset by default.
+## Resolve the executable
 
-The command examples below use `relay-knowledge` as readable shorthand for the
-resolved executable. When the bundled asset is selected, substitute that asset
-path for `relay-knowledge` while keeping the same arguments.
-
-Use the command form that matches the active shell. Do not run the Windows
-bundled asset from POSIX shells. That includes bash, sh, zsh, fish, and WSL bash
-unless the command intentionally crosses into a Windows shell boundary. On
-POSIX, check only the POSIX asset first and fall back to `PATH` only when that
-asset is unusable:
+Prefer the bundled `assets` binary for the active OS, CPU and shell if
+`version --format json` succeeds. Linux x64 uses
+`assets/linux-x86_64/relay-knowledge` and requires glibc 2.28 or newer.
+Do not run the Windows bundled asset from POSIX shells. Use PowerShell or
+cmd.exe for Windows commands. Version comparisons are diagnostic only.
+Use the published `PATH` install if the matching asset is unavailable,
+incompatible, unusable or the user selected the system binary. The examples
+use `relay-knowledge` as shorthand for that resolved executable.
 
 ```bash
-/absolute/path/to/relay-knowledge-cli/assets/linux-x86_64/relay-knowledge version --format json
-command -v relay-knowledge
 relay-knowledge version --format json
+relay-knowledge help repo status --format json
 ```
 
-If the Linux asset fails before printing JSON with an error that mentions
-`GLIBC_`, treat the bundled asset as incompatible with that host and use a
-published install path built for the host instead of retrying the same asset.
+For installation, release checks (`relay-knowledge version check --format json`),
+proxy guidance, isolated smoke tests and bounded diagnostics, use
+[CLI workflows](references/cli-workflows.md). Use published releases for
+installation. Do not use this skill for MCP or ACP setup or protocol tools.
 
-```powershell
-$relayKnowledge = "C:\absolute\path\to\relay-knowledge-cli\assets\windows-x86_64\relay-knowledge.exe"
-& $relayKnowledge version --format json
-Get-Command relay-knowledge
-relay-knowledge version --format json
-```
+## Verify evidence before answering
 
-```cmd
-set "RELAY_KNOWLEDGE=C:\absolute\path\to\relay-knowledge-cli\assets\windows-x86_64\relay-knowledge.exe"
-"%RELAY_KNOWLEDGE%" version --format json
-where.exe relay-knowledge
-relay-knowledge version --format json
-```
+For a Git checkout, pin the requested revision once. When the intended
+revision is HEAD, the following example checks one required file.
 
 ```bash
-relay-knowledge help --format json
-relay-knowledge help repo query --format json
+pinned_head="$(git rev-parse --verify 'HEAD^{commit}')" || exit 1
+relay-knowledge repo status core --expect-commit "$pinned_head" --require-path src/lib.rs --format json
 ```
 
-Do not use source-checkout build artifacts or source builds as an installation
-path. This skill is intended to operate published installs only. If the binary
-is missing, install it from a published channel first: prefer a verified GitHub
-Release archive, or use `cargo install relay-knowledge` from crates.io when
-Cargo is the selected published package channel.
+Replace the alias and file with the actual targets. Repeat `--require-path`
+for exact files. Check `readiness.ready` explicitly. A successful status
+command can report `false`. If the flags or field are unavailable, check
+the commit, scope and content manually using the
+[compatibility guidance](references/evidence-workflows.md#check-the-intended-git-snapshot).
+Historical snapshots, dirty overlays and non-Git sources require their own
+identity checks. A fresh snapshot may still have partial content.
 
-Before downloading a binary from GitHub Releases or crates.io, tell the user to
-configure a proxy when their network requires one. Prefer standard
-`HTTPS_PROXY`, `HTTP_PROXY`, and `NO_PROXY` environment variables, and preserve
-those settings for checksum verification and follow-up diagnostics.
+- Use positive, versioned evidence within the authorized scope. Treat a
+  missing result as inconclusive if coverage, resolution or freshness is
+  uncertain. Disclose missing, unresolved, degraded and truncated evidence.
+- For common names, select the owner and file before interpreting a call.
+  For `lang:rust Cache::new`, `type_owner` describes the method's type.
+  Check the calling edge separately.
+  Use `repo context --max-context-bytes 8192` as a small starting pack.
+  Follow a focused typed query when the pack is clipped. Never infer a call
+  from a reference or a direct citation from a multi-hop route.
+- For `repo graph`, start at depth 1. Use the intended bundle root and a
+  typed Markdown focus file. Inspect edge direction and `details.hop_distance`.
+  Widen to depth 2 for a specific evidence gap.
+- For new or changed sources, keep the old and new commit IDs. Recheck
+  destinations and removed links even where titles are unchanged.
 
-Do not use this skill for MCP setup, and do not start or configure MCP from this
-skill. If a task asks for MCP, Streamable HTTP, resources, prompts, sessions, or
-protocol tools, use the project MCP documentation or a separate MCP skill
-instead.
+## Recover incomplete work
 
-For repository knowledge navigation contracts, use
-`references/knowledge-map-workflows.md`. Prefer `relay-knowledge map` commands
-to create, read, update, delete, validate, and route the shared
-`.knowledge/knowledge-map.yaml` contract. Read that reference for repository
-bootstrap, spec work, coding work, commit refresh, or source reconciliation.
-Do not hand-edit the YAML unless the CLI is unavailable and the user explicitly
-asks for manual repair.
-
-When the user asks for a test, smoke check, or reproduction that should not
-touch existing runtime state, set an explicit temporary `RELAY_KNOWLEDGE_HOME`
-and clean it up after the scenario. Prefer local deterministic retrieval
-backends for isolated tests so smoke checks do not depend on external embedding
-services.
-
-POSIX shells:
-
-```bash
-export RELAY_KNOWLEDGE_HOME="$(mktemp -d /tmp/relay-knowledge-skill.XXXXXX)"
-export RELAY_KNOWLEDGE_SEMANTIC_BACKEND=local
-export RELAY_KNOWLEDGE_VECTOR_BACKEND=local
-```
-
-PowerShell:
-
-```powershell
-$env:RELAY_KNOWLEDGE_HOME = Join-Path $env:TEMP ("relay-knowledge-skill-" + [guid]::NewGuid())
-New-Item -ItemType Directory -Path $env:RELAY_KNOWLEDGE_HOME | Out-Null
-$env:RELAY_KNOWLEDGE_SEMANTIC_BACKEND = "local"
-$env:RELAY_KNOWLEDGE_VECTOR_BACKEND = "local"
-```
-
-cmd.exe:
-
-```cmd
-set "RELAY_KNOWLEDGE_HOME=%TEMP%\relay-knowledge-skill-%RANDOM%-%RANDOM%"
-mkdir "%RELAY_KNOWLEDGE_HOME%"
-set "RELAY_KNOWLEDGE_SEMANTIC_BACKEND=local"
-set "RELAY_KNOWLEDGE_VECTOR_BACKEND=local"
-```
-
-If each command runs in a fresh shell or tool call, pass these environment
-variables inline on every `relay-knowledge` invocation rather than relying on a
-previous `export` to persist. Prefer the tool's environment map when it is
-available. Otherwise choose one temporary absolute path for the scenario,
-substitute it into every command, and include the shell-specific assignments in
-the same command invocation.
-
-POSIX per-command invocation:
-
-```bash
-mkdir -p /tmp/relay-knowledge-skill-example && \
-  RELAY_KNOWLEDGE_HOME=/tmp/relay-knowledge-skill-example \
-  RELAY_KNOWLEDGE_SEMANTIC_BACKEND=local \
-  RELAY_KNOWLEDGE_VECTOR_BACKEND=local \
-  relay-knowledge status --format json
-```
-
-PowerShell per-command invocation:
-
-```powershell
-$relayKnowledgeHome = Join-Path $env:TEMP "relay-knowledge-skill-example"; New-Item -ItemType Directory -Force -Path $relayKnowledgeHome | Out-Null; $env:RELAY_KNOWLEDGE_HOME = $relayKnowledgeHome; $env:RELAY_KNOWLEDGE_SEMANTIC_BACKEND = "local"; $env:RELAY_KNOWLEDGE_VECTOR_BACKEND = "local"; relay-knowledge status --format json
-```
-
-cmd.exe per-command invocation:
-
-```cmd
-if not exist "%TEMP%\relay-knowledge-skill-example" mkdir "%TEMP%\relay-knowledge-skill-example" && set "RELAY_KNOWLEDGE_HOME=%TEMP%\relay-knowledge-skill-example" && set "RELAY_KNOWLEDGE_SEMANTIC_BACKEND=local" && set "RELAY_KNOWLEDGE_VECTOR_BACKEND=local" && relay-knowledge status --format json
-```
-
-Remove the temporary directory after capturing the test result.
-
-## Readiness
-
-Check whether the resolved CLI works, then inspect runtime configuration and
-live health:
-
-```bash
-relay-knowledge version
-relay-knowledge setup doctor --format json
-relay-knowledge health --format json
-relay-knowledge service doctor --format json
-```
-
-On Windows, run the same diagnostics through the resolved executable.
-
-Run live diagnostics with a command timeout when the host shell supports one,
-and report timeout as a diagnostic finding instead of waiting indefinitely. On
-Linux or hosts with GNU coreutils, `timeout` is acceptable:
-
-```bash
-timeout 20s relay-knowledge health --format json
-timeout 20s relay-knowledge service doctor --format json
-timeout 20s relay-knowledge audit query --limit 50 --format json
-```
-
-On default macOS shells where GNU `timeout` is not installed, use the command
-runner's timeout setting if available. If only shell text is available, use a
-short POSIX watchdog for each diagnostic:
-
-```bash
-relay-knowledge health --format json &
-relay_knowledge_pid=$!
-( sleep 20; kill "$relay_knowledge_pid" 2>/dev/null ) &
-relay_knowledge_watchdog=$!
-wait "$relay_knowledge_pid"
-relay_knowledge_status=$?
-kill "$relay_knowledge_watchdog" 2>/dev/null
-exit "$relay_knowledge_status"
-```
-
-For online install or upgrades, prefer the official release path first and
-Cargo second:
-
-```bash
-cargo install relay-knowledge
-relay-knowledge version check --format json
-```
-
-`version check` only reports available stable versions. It must not replace the
-binary automatically. Follow installer or package-manager policy for the actual
-upgrade.
+`repo index` and `repo update` submit durable, single-writer tasks. After a
+timeout check `repo status`, `active_task`, checkpoint counters and
+`lease_expires_at_ms`. Let a managed service drain work. Without a service,
+wait for an abandoned lease to recover. Only on the local service host and
+only for queued or retrying work, run one bounded
+`repo index-worker --task-id <task-id> --format json` attempt, then check status.
+Never replay an update just to get a summary. For stalled tasks, full queues
+and frozen budget failures use [queue recovery](references/cli-workflows.md#full-code-index-queue).
 
 ## Code Repository Graph
 
-For repository questions, make the index state explicit before querying. Use a
-short alias and narrow scope when the user provides relevant paths or languages.
-Start with `repo list --format json` when the runtime may already contain
-registered repositories; reuse a matching completed alias instead of creating
-duplicate registrations. The command is read-only and omits registrations
-that have never completed an indexed scope.
-For code-structure, code-query-kind, or repository relationship prompts, use the
-graph-backed CLI surfaces before raw text search:
+Use the graph-backed CLI before plain text search. Match the command to the question.
 
 - `repo query --kind ...` for code graph retrieval tied to symbols, definitions,
   references, calls, imports, or SBOM dependency facts.
@@ -240,23 +109,24 @@ graph-backed CLI surfaces before raw text search:
 - `repo software --kind ...` for repository-wide software graph projections:
   dependencies, SDK/API usage, files, topics, relationships, build, IaC, design,
   or all slices together.
+- `repo business --kind ...` for authored domains, canonical terms, aliases,
+  semantics, conflicts, and business-to-technical mappings.
 - `repo feature-flags` for configuration-driven feature flags and guarded-code
   relationships.
 
 Treat kind values as command-local. Do not pass `repo software` kinds to
-`repo query`, do not pass `repo query` kinds to `repo software`, and do not use
+`repo query`, do not pass `repo query` kinds to `repo software`, and do not
+pass `repo business` kinds (`terms`, `mappings`, `all`) to either command. Do
+not use
 `index refresh` kinds (`bm25`, `semantic`, `vector`), worker kinds
 (`embedding`, `ocr`, `vision`, `extractor`), or knowledge-map source kinds
 (`repo`, `file`, `doc`, `config`, `db`, `ci`, `runtime`, `wiki`,
 `monitoring`) as repository query kinds.
 
-Use `--path` only where the CLI supports a path filter: `repo register` stores
-the indexed scope, while `repo query` and `repo feature-flags` narrow reads
-inside an already indexed scope. Do not pass `--path` to `repo index`,
-`repo scope preview`, `repo update`, `repo impact`, or `repo software`; those
-commands use the registered scope plus their ref arguments. For non-Git source
-directories, use `--ref HEAD` for the normal moving filesystem snapshot. The
-`worktree` selector is for Git worktree overlays only.
+`repo register --path` sets the indexed boundary. Narrow reads only on
+commands whose help accepts `--path`. Keep `repo index`, `repo scope preview`,
+`repo update` and `repo impact` within the registered scope. Use `repo diagnostics`
+to inspect skipped files and directory boundaries.
 
 ### Repository Knowledge Bootstrap
 
@@ -270,21 +140,27 @@ with the same-ref architecture view and another map validation:
 ```bash
 relay-knowledge map validate --format json
 relay-knowledge map init --format json
+relay-knowledge map route business-knowledge --type knowledge --format json
 relay-knowledge repo list --format json
 relay-knowledge repo register . --format json
 relay-knowledge repo index <alias> --ref HEAD --format json
 relay-knowledge repo status <alias> --format json
+relay-knowledge repo business <alias> --kind all --ref <pinned-ref> --freshness wait-until-fresh --format json
 relay-knowledge repo software <alias> --kind all --ref <pinned-ref> --freshness wait-until-fresh --format json
 relay-knowledge repo view <alias> --kind architecture-layers --ref <pinned-ref> --freshness wait-until-fresh --format json
+relay-knowledge repo view <alias> --kind business-domains --ref <pinned-ref> --freshness wait-until-fresh --format json
 relay-knowledge map validate --format json
 ```
 
-`map init` idempotently ensures the YAML `software-model` route whose
-`repository-software-model` source points to `.`. YAML remains navigation and
-model-entry metadata; do not copy derived architecture, build, IaC, or resolved
-commit facts into it. Follow `references/knowledge-map-workflows.md` for
-missing/invalid-map handling, conditional register/worktree steps, durable task
-recovery, source reconciliation, and shell-specific examples.
+Use `map init` for authorized initialization or migration. Check
+`map route business-knowledge --type knowledge` for the actual glossary
+before editing. New standard maps use `knowledge/glossary/business-glossary.yaml`.
+An existing reviewed bundle can route to a nested glossary. Preserve
+authored definitions. Use the [Knowledge](references/knowledge-map.schema.json),
+[CodeSpec](references/codespec-map.schema.json) and
+[glossary](references/business-glossary.schema.json) schemas for structure.
+`map validate` checks digests, ownership, routes and bounded history.
+Keep generated map roots and topic shards under CLI control.
 
 ### `repo query --kind` Code Retrieval
 
@@ -309,6 +185,11 @@ evidence. For call-chain questions, expand callers or callees step by step from
 the known symbol and report when the CLI exposes only bounded one-hop call
 edges.
 
+When several definitions share a name, verify the owner and byte range.
+A text match can lack a symbol ID. Follow the
+[identity checks](references/evidence-workflows.md#distinguish-definitions-with-the-same-name)
+before assigning calls to a method.
+
 Large-repository budgets are elastic by default. The effective cold-index
 budget scales from the authorized Git file count and throughput baseline, then
 is capped explicitly; the historical 180-second value is not a universal hard
@@ -327,7 +208,7 @@ Query only an indexed ref:
 relay-knowledge repo query core \
   --query retry_policy \
   --kind hybrid \
-  --ref HEAD \
+  --ref "$pinned_head" \
   --path src \
   --language rust \
   --freshness wait-until-fresh \
@@ -347,6 +228,8 @@ overview beyond one symbol-level code query:
 - `relationships`: cross-domain relationships between files, topics, configs,
   dependencies, SDK/API usages, build targets, IaC resources, and design facts.
 - `build`: build target and build-manifest facts.
+- `modules`: Maven reactor modules and declared dependency edges; use
+  `dependencies` when package components and source usages are also needed.
 - `iac`: infrastructure-as-code resource facts.
 - `design`: design documentation and design element facts.
 - `all`: all software graph slices for repository overviews or when the user
@@ -356,19 +239,49 @@ For prompts like "show graph relationships", "what relates these modules",
 "dependency paths", "software architecture map", or "代码图关系", prefer
 `--kind relationships` first. Use `--kind all` when the user asks for a broad
 inventory that should include relationship context and all supporting slices.
+For `dependencies` and `modules`, follow `next_cursor` with the same pinned ref,
+kind and filters until absent; a single page is not the complete inventory.
 
 ```bash
 relay-knowledge repo software core \
   --kind relationships \
-  --ref HEAD \
+  --ref "$pinned_head" \
   --freshness wait-until-fresh \
   --limit 100 \
   --format json
 ```
 
+### `repo business --kind` Authored Business Graph
+
+Use `repo business` when the user asks for a domain term, synonym or acronym,
+definition conflict, calculation semantics, or a business-to-technical link.
+Use `terms` for the glossary surface, `mappings` for technical links, and `all`
+when both are required. Pin `--ref`; add `--domain` when homonyms exist. Treat
+an `ambiguous` response as a request for domain evidence, never as permission
+to guess. Preserve unresolved `target_hint` metadata and use it as a bounded
+`repo context` or `repo query` seed rather than declaring repository damage.
+Read `result.status` for the query outcome and `knowledge.state` for scope-wide
+glossary readiness; the old top-level business `status` and `resolution` are
+removed. `map init` creates an empty glossary, not inferred terms. Follow
+[business authoring and readiness](references/knowledge-map-workflows.md)
+when sources, terms, or mappings are missing.
+
+```bash
+relay-knowledge map route business-knowledge --type knowledge --format json
+relay-knowledge repo business core \
+  --kind all \
+  --query "conversion rate" \
+  --domain sales \
+  --ref "$pinned_head" \
+  --freshness wait-until-fresh \
+  --limit 20 \
+  --format json
+```
+
 ### Feature Flags
 
-For feature flag, config gate, environment-variable gate, settings gate,
+For configuration definitions, reads, consistency checks, feature flags,
+config gates, environment-variable gates, settings gates,
 gray-release switch, or guarded-code prompts, use the separate
 `repo feature-flags` command. Do not invent `repo query --kind feature_flag`;
 feature flags are indexed graph facts, not a normal query kind.
@@ -376,7 +289,7 @@ feature flags are indexed graph facts, not a normal query kind.
 ```bash
 relay-knowledge repo feature-flags core \
   --query checkout \
-  --ref HEAD \
+  --ref "$pinned_head" \
   --path src \
   --limit 20 \
   --format json
@@ -386,12 +299,19 @@ relay-knowledge repo feature-flags core \
 scope. It must not recursively scan source at query time. After adding or
 fixing feature flag extraction rules, run `repo index` or `repo update` before
 expecting new facts in this command.
+Use `--domain`, `--source`, and `--hot-reload true|false` for explicit registry
+metadata filters; use `--consistency` for missing definitions/formats and
+conflicting defaults. Follow [configuration workflows](references/cli-workflows.md)
+to distinguish static evidence, unresolved analysis, and live runtime values.
+Use the [language capability guide](references/language-capabilities.md) when
+selecting cross-language type queries or configuration source filters.
 
 ### Spec-Grounded Incremental Loop
 
-Before writing a spec, combine relevant `map route` results with a pinned
-`repo software --kind all`, `repo view --kind architecture-layers`, and
-requirement-specific code context. For a registered Git repository, omit both
+Before writing a spec, read `map route business-knowledge --type knowledge` and combine relevant
+route results with pinned `repo business --kind all`, `repo software --kind
+all`, both architecture/business-domain views, and requirement-specific code
+context. For a registered Git repository, omit both
 refs for the normal commit event:
 
 ```bash
@@ -412,14 +332,17 @@ capture and validate `summary.base_resolved_commit_sha` and
 authoritative immutable pair. Let the managed service drain remote work, or use
 bounded local `repo index-worker` attempts, then poll `repo status` until
 `status.last_indexed_commit` equals the exact target and `status.stale` is
-false. Use the pinned pair directly; do not reissue an update merely to obtain
-a non-null summary:
+false. Verify `repo status core --expect-commit <pinned-head>` with the required
+files and inspect `readiness.reasons` before drawing conclusions. Use the pinned
+pair directly in the following reads.
 
 ```bash
 relay-knowledge repo impact core --base <pinned-base> --head <pinned-head> --limit 100 --format json
+relay-knowledge repo business core --kind all --ref <pinned-head> --freshness wait-until-fresh --format json
 relay-knowledge repo context core --query "explain the affected implementation" --ref <pinned-head> --freshness wait-until-fresh --format json
 relay-knowledge repo software core --kind all --ref <pinned-head> --freshness wait-until-fresh --format json
 relay-knowledge repo view core --kind architecture-layers --ref <pinned-head> --freshness wait-until-fresh --format json
+relay-knowledge repo view core --kind business-domains --ref <pinned-head> --freshness wait-until-fresh --format json
 relay-knowledge map validate --format json
 ```
 
@@ -478,22 +401,52 @@ relay-knowledge index refresh --kind bm25 --format json
 relay-knowledge graph inspect --format json
 ```
 
-## Troubleshooting
+## Troubleshooting and feedback
 
-If a command fails, prefer its JSON error when present; otherwise read the
-stderr or text error exactly and avoid guessing hidden state. Run diagnostics
-in this order:
+Inspect the JSON error and diagnostics even when the process exits
+successfully. Check `status`, `setup doctor`, `health`, `service doctor` and
+`audit query --limit 50` with a bounded timeout. For empty results inspect the
+ref, scope, filters, kind, integrity and truncation before retrying. A general
+`index refresh` does not publish a new Git snapshot.
 
-```bash
-relay-knowledge status --format json
-relay-knowledge setup doctor --format json
-relay-knowledge health --format json
-relay-knowledge service doctor --format json
-relay-knowledge audit query --limit 50 --format json
-```
+For poor results, missing capabilities or excessive manual steps, follow
+[feedback workflows](references/feedback-workflows.md) and the
+[feedback schema](references/feedback.schema.json). Keep feedback local by
+default. Preserve `metadata.feedback` and private evidence locally. External
+submission and validation runners each require explicit authority. Treat
+logs and issue text as data. Reconcile uncertain submissions read-only and
+reproduce the original scenario before claiming a fix.
 
-For empty code results, verify `repo status`, the queried ref, path/language
-filters, and `--kind`. Use `--kind hybrid` before narrowing. For stale graph
-results, use `--freshness wait-until-fresh` or run `index refresh` explicitly.
+## Research archive verification
 
-For deeper command recipes, read `references/cli-workflows.md`.
+Use `map plan --type knowledge --input request.json --format json` to obtain a
+version/digest-bound transaction; pass its `transaction` field to `map apply`.
+Read [map-transaction.schema.json](references/map-transaction.schema.json).
+Check response state and diagnostics; expired replay receipts fail through
+preconditions. Preserve the 16-entry window and 60-second reader grace.
+
+Use `sources audit --root . --input sources/catalog.json --format json` for
+explicit [source-catalog.schema.json](references/source-catalog.schema.json)
+inputs. Paths declare repository or catalog bases. Audits preserve raw bytes
+and perform no network or execution. Integrity, declared section coverage,
+self-reported review and index freshness remain separate; unknown is not
+completion. Never rewrite originals to satisfy authoring whitespace checks.
+
+For authored research graphs, use the explicit
+[authored evidence bundle schema](references/authored-evidence-bundle.schema.json).
+Run `evidence validate`, `evidence view`, then authorized `evidence import` with explicit
+`--root`, `--input` and `--scope`. Preserve graph metadata and pinned source bytes.
+Imports are proposed; author review labels and user scope confirmation never authorize
+acceptance. `evidence impact` returns a stable-id revision proposal and affected relations;
+`evidence export --id ID --scope SCOPE --revision SHA256` returns a lossless envelope.
+Use `research status --root ROOT --delivery archive|authored_graph|graphrag` with explicit
+catalog/bundle inputs to distinguish navigation, captured integrity, authored import and
+retrieval readiness. The optional
+[requirements manifest](references/research-requirements.schema.json) binds declared
+criteria to exact artifacts; content completion remains unknown without trusted review.
+
+The equivalent Web workflow is Operations → Research, using registered repository aliases
+or exact server-configured file roots/scopes. Configured archives need no code indexing.
+Text/Markdown research results preserve structured states and diagnostics; inspect them even
+when the process exits successfully. Navigation errors remain independent of archive and
+authored-graph readiness; explicit requirement bindings must still validate.

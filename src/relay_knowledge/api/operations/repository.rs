@@ -3,14 +3,17 @@ use serde::{Deserialize, Serialize};
 use crate::{
     api::{ApiMetadata, CodeRepositoryFreshnessDiagnostics, CodeRepositoryScopeMetadata},
     domain::{
-        CodeFeatureFlagGraph, CodeFeatureFlagRequest, CodeImpactPathGroups, CodeImpactRequest,
-        CodeIndexCheckpoint, CodeIndexSummary, CodeIndexTaskRecord, CodeRepositoryRegistration,
-        CodeRepositoryRemovalSummary, CodeRepositoryReport, CodeRepositoryScopePreview,
-        CodeRepositoryStatus, CodeRetrievalHit, CodeRetrievalRequest, CodeScopeRetentionSummary,
+        BusinessDomain, BusinessKnowledgeQueryRequest, BusinessKnowledgeResult,
+        BusinessKnowledgeSummary, BusinessTerm, CodeFeatureFlagGraph, CodeFeatureFlagRequest,
+        CodeImpactPathGroups, CodeImpactRequest, CodeIndexCheckpoint, CodeIndexSummary,
+        CodeIndexTaskRecord, CodeRepositoryRegistration, CodeRepositoryRemovalSummary,
+        CodeRepositoryReport, CodeRepositoryScopePreview, CodeRepositoryStatus, CodeRetrievalHit,
+        CodeRetrievalRequest, CodeScopeRetentionSummary, FrameworkGraph, FrameworkGraphRequest,
         RepositoryGraphEdge, RepositoryGraphNeighborhoodRequest, RepositoryGraphNode,
         SoftwareBuildTarget, SoftwareComponent, SoftwareDependencyUsage, SoftwareDesignElement,
-        SoftwareFile, SoftwareGlobalRequest, SoftwareGlobalStatus, SoftwareIacResource,
-        SoftwareRelationship, SoftwareSdkUsage, SoftwareTopic,
+        SoftwareEntity, SoftwareExportProfile, SoftwareFile, SoftwareGlobalRequest,
+        SoftwareGlobalStatus, SoftwareIacResource, SoftwareRelationship, SoftwareSdkUsage,
+        SoftwareShapeDiagnostic, SoftwareStatement, SoftwareTopic,
     },
 };
 
@@ -129,6 +132,12 @@ pub struct RepositoryGraphNeighborhoodResponseV1 {
     pub metadata: ApiMetadata,
     pub scope: CodeRepositoryScopeMetadata,
     pub request: RepositoryGraphNeighborhoodRequest,
+    #[serde(default)]
+    pub content_integrity: crate::domain::CodeContentIntegrity,
+    #[serde(default)]
+    pub projection_source: String,
+    #[serde(default)]
+    pub documents_examined: usize,
     pub nodes: Vec<RepositoryGraphNode>,
     pub edges: Vec<RepositoryGraphEdge>,
     pub truncated: bool,
@@ -147,6 +156,19 @@ pub struct CodeRepositoryFeatureFlagsResponse {
     pub degraded_reason: Option<String>,
 }
 
+/// Framework-aware component and template graph response.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CodeRepositoryFrameworkGraphResponse {
+    pub metadata: ApiMetadata,
+    pub scope: CodeRepositoryScopeMetadata,
+    #[serde(default = "CodeRepositoryFreshnessDiagnostics::legacy_unknown")]
+    pub freshness: CodeRepositoryFreshnessDiagnostics,
+    pub request: FrameworkGraphRequest,
+    pub graph: FrameworkGraph,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub degraded_reason: Option<String>,
+}
+
 /// Code repository impact response.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct CodeRepositoryImpactResponse {
@@ -161,6 +183,8 @@ pub struct CodeRepositoryImpactResponse {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CodeRepositoryStatusResponse {
     pub metadata: ApiMetadata,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub readiness: Option<crate::domain::CodeSnapshotReadiness>,
     pub status: CodeRepositoryStatus,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub active_task: Option<CodeIndexTaskRecord>,
@@ -180,6 +204,9 @@ pub struct CodeRepositoryReportResponse {
 /// Repository-scoped software global model projection response.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SoftwareGlobalResponse {
+    /// Pass back as cursor with the same ref, kind and filters to continue this page.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub next_cursor: Option<String>,
     pub metadata: ApiMetadata,
     pub scope: CodeRepositoryScopeMetadata,
     pub request: SoftwareGlobalRequest,
@@ -193,4 +220,47 @@ pub struct SoftwareGlobalResponse {
     pub build_targets: Vec<SoftwareBuildTarget>,
     pub iac_resources: Vec<SoftwareIacResource>,
     pub design_elements: Vec<SoftwareDesignElement>,
+    #[serde(default)]
+    pub entities: Vec<SoftwareEntity>,
+    #[serde(default)]
+    pub statements: Vec<SoftwareStatement>,
+    #[serde(default)]
+    pub diagnostics: Vec<SoftwareShapeDiagnostic>,
+}
+
+/// A standard-profile export produced from the same snapshot-bound software read model.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SoftwareGlobalExportResponse {
+    pub metadata: ApiMetadata,
+    pub scope: CodeRepositoryScopeMetadata,
+    pub status: SoftwareGlobalStatus,
+    pub profile: SoftwareExportProfile,
+    pub media_type: String,
+    pub document: serde_json::Value,
+}
+
+/// Repository-scoped authored business knowledge projection response.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BusinessKnowledgeQueryResponse {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub diagnostics: Option<crate::api::BusinessKnowledgeDiagnostics>,
+    pub metadata: ApiMetadata,
+    pub scope: CodeRepositoryScopeMetadata,
+    pub request: BusinessKnowledgeQueryRequest,
+    pub knowledge: BusinessKnowledgeSummary,
+    pub result: BusinessKnowledgeResult,
+    pub domains: Vec<BusinessDomain>,
+    pub terms: Vec<BusinessTerm>,
+}
+
+/// One bounded page of diagnostics tied to an immutable published code scope.
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub struct CodeRepositoryDiagnosticsResponse {
+    #[serde(default)]
+    pub content_integrity: crate::domain::CodeContentIntegrity,
+    pub metadata: crate::api::ApiMetadata,
+    pub scope: crate::api::CodeRepositoryScopeMetadata,
+    pub degraded_file_count: usize,
+    pub diagnostics: Vec<crate::domain::CodeFileDiagnostic>,
+    pub next_cursor: Option<String>,
 }

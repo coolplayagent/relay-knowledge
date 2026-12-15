@@ -134,6 +134,7 @@ async fn register_and_index_fixture(service: &RelayKnowledgeService, repo: &Fixt
                 mode: CodeIndexMode::Full,
                 workspace_detection: Default::default(),
                 freshness_policy: FreshnessPolicy::WaitUntilFresh,
+                reuse_historical: false,
             },
             RequestContext::with_ids(InterfaceKind::Cli, "req-index", "trace-index"),
         )
@@ -191,3 +192,6 @@ fn git_command<const N: usize>(path: &Path, args: [&str; N]) -> Command {
     command.current_dir(path).args(args);
     command
 }
+
+#[path = "diagnostics_tool_tests.rs"]
+mod diagnostics_tool_tests;

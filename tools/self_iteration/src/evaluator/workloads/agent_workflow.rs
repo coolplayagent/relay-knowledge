@@ -1,3 +1,6 @@
+#[path = "context_contract.rs"]
+mod context_contract;
+
 use std::{
     collections::{BTreeMap, BTreeSet},
     path::Path,
@@ -290,6 +293,14 @@ impl AgentWorkflowMetrics {
     }
 }
 
+/// Agent limits express absolute maxima, including a strict zero. The
+/// runtime's positive-only timing budgets use different semantics.
+fn agent_maximum(case: &Value, field: &str) -> Option<f64> {
+    case.get(field)
+        .and_then(Value::as_f64)
+        .filter(|v| *v >= 0.0)
+}
+
 fn lower_metric(
     case_id: &str,
     suffix: &str,
@@ -300,7 +311,7 @@ fn lower_metric(
     MetricObservation {
         name: format!("agent_{case_id}_{suffix}"),
         value,
-        budget: budget(case, budget_field),
+        budget: agent_maximum(case, budget_field),
         lower_is_better: true,
         key: true,
     }
@@ -378,6 +389,11 @@ fn run_agent_workflow_case(
             continue;
         };
         let hits = agent_step_hits(&payload, step);
+        if string_or(step, "command", "query") == "context" {
+            if let Err(reason) = context_contract::check_context(&payload, step, &hits) {
+                failures.push(format!("step[{index}] {step_id} {reason}"));
+            }
+        }
         let expected = score_array_field(step, "expected");
         let forbidden = score_array_field(step, "forbidden");
         let assessment = assess_ranked_hits(step, &hits, expected, forbidden);
@@ -555,7 +571,7 @@ fn agent_budget_failures(case: &Value, metrics: &AgentWorkflowMetrics) -> Vec<St
 }
 
 fn push_max_budget_failure(failures: &mut Vec<String>, case: &Value, field: &str, actual: f64) {
-    if let Some(maximum) = budget(case, field) {
+    if let Some(maximum) = agent_maximum(case, field) {
         if actual > maximum {
             failures.push(format!("{field} actual={actual:.3} budget={maximum:.3}"));
         }

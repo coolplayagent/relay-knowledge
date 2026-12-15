@@ -1,11 +1,19 @@
+mod diagnostics;
 #[cfg(test)]
 #[path = "mod_tests.rs"]
 mod mod_tests;
+#[cfg(test)]
+#[path = "query_freshness_tests.rs"]
+mod query_freshness_tests;
+mod research_status;
 mod staleness;
 mod status;
 #[cfg(test)]
 #[path = "test_support.rs"]
 pub(super) mod test_support;
+#[cfg(test)]
+#[path = "workspace_scope_tests.rs"]
+mod workspace_scope_tests;
 mod worktree;
 #[cfg(test)]
 #[path = "worktree_review_tests.rs"]
@@ -20,6 +28,7 @@ use crate::{
     code::{REGISTRATION_LANGUAGE_FILTER_ERROR, register_repository},
     domain::CodeRepositorySelector,
 };
+use std::path::PathBuf;
 
 use crate::application::service::RelayKnowledgeService;
 
@@ -35,6 +44,17 @@ pub(super) use status::{
 pub(super) use worktree::ensure_worktree_overlay_matches_current_worktree;
 
 impl RelayKnowledgeService {
+    /// Resolves a repository root only through persisted managed-repository identity.
+    pub(crate) async fn registered_code_repository_root(
+        &self,
+        repository: &str,
+    ) -> Result<PathBuf, ApiError> {
+        let store = self.store().await.map_err(storage_api_error)?;
+        let status = required_code_repository(store.as_ref(), repository).await?;
+
+        Ok(PathBuf::from(status.root_path))
+    }
+
     /// Lists repositories that have at least one completed indexed scope.
     pub async fn list_indexed_code_repositories(
         &self,
@@ -106,7 +126,7 @@ impl RelayKnowledgeService {
         let store = self.store().await.map_err(storage_api_error)?;
         let now_ms = now_millis();
         recover_code_index_task_leases(&store, now_ms).await?;
-        let removed_status = required_code_repository(&store, &repository).await?;
+        let removed_status = required_code_repository(store.as_ref(), &repository).await?;
         let summary = store
             .remove_code_repository(removed_status.repository_id.clone(), now_ms)
             .await
@@ -131,17 +151,30 @@ impl RelayKnowledgeService {
 
     pub async fn code_repository_status(
         &self,
-        selector: CodeRepositorySelector,
+        request: impl Into<crate::domain::CodeRepositoryStatusRequest>,
         context: RequestContext,
     ) -> Result<CodeRepositoryStatusResponse, ApiError> {
+        let request = request.into();
         let store = self.store().await.map_err(storage_api_error)?;
-        let status = required_code_repository(&store, &selector.repository).await?;
+        let status = required_code_repository(store.as_ref(), &request.repository).await?;
+        let mut readiness = request.readiness(&status);
+        if let Some(check) = &mut readiness
+            && check.needs_path_lookup()
+            && let Some(scope) = &status.last_indexed_scope_id
+        {
+            let files = store
+                .indexed_code_paths_for_scope(scope.clone(), check.unverified_paths.clone())
+                .await
+                .map_err(storage_api_error)?;
+            check.record_indexed_paths(&files);
+        }
         recover_code_index_task_leases(&store, now_millis()).await?;
         let active_task = store
             .active_code_index_task(status.repository_id.clone())
             .await
             .map_err(storage_api_error)?;
-        let checkpoint = code_status_checkpoint(&store, &status, active_task.as_ref()).await?;
+        let checkpoint =
+            code_status_checkpoint(store.as_ref(), &status, active_task.as_ref()).await?;
         let retention = store
             .code_scope_retention(status.repository_id.clone())
             .await
@@ -152,6 +185,7 @@ impl RelayKnowledgeService {
             .map_err(storage_api_error)?;
 
         Ok(CodeRepositoryStatusResponse {
+            readiness,
             metadata: ApiMetadata::graph_only(&context, graph_version),
             status,
             active_task,
@@ -181,7 +215,7 @@ impl RelayKnowledgeService {
         context: RequestContext,
     ) -> Result<CodeRepositoryReportResponse, ApiError> {
         let store = self.store().await.map_err(storage_api_error)?;
-        let status = required_code_repository(&store, &selector.repository).await?;
+        let status = required_code_repository(store.as_ref(), &selector.repository).await?;
         let report = store
             .code_repository_report(status.repository_id.clone())
             .await

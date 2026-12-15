@@ -44,6 +44,8 @@ async fn incremental_call_search_uses_cloned_symbol_signatures() {
         calls: Vec::new(),
         dependencies: Vec::new(),
         feature_flags: Vec::new(),
+        framework_nodes: Vec::new(),
+        framework_edges: Vec::new(),
         routes: Vec::new(),
         chunks: Vec::new(),
         workspaces: Vec::new(),
@@ -124,6 +126,8 @@ async fn incremental_call_search_batches_cloned_symbol_signature_lookups() {
         calls: Vec::new(),
         dependencies: Vec::new(),
         feature_flags: Vec::new(),
+        framework_nodes: Vec::new(),
+        framework_edges: Vec::new(),
         routes: Vec::new(),
         chunks: Vec::new(),
         workspaces: Vec::new(),
@@ -196,6 +200,8 @@ async fn incremental_path_cleanup_deletes_cloned_search_rows() {
         calls: Vec::new(),
         dependencies: Vec::new(),
         feature_flags: Vec::new(),
+        framework_nodes: Vec::new(),
+        framework_edges: Vec::new(),
         routes: Vec::new(),
         chunks: vec![chunk(
             BASE_SCOPE,
@@ -276,6 +282,8 @@ fn incremental_snapshot() -> CodeIndexSnapshot {
         calls: Vec::new(),
         dependencies: Vec::new(),
         feature_flags: Vec::new(),
+        framework_nodes: Vec::new(),
+        framework_edges: Vec::new(),
         routes: Vec::new(),
         chunks: Vec::new(),
         workspaces: Vec::new(),
@@ -309,6 +317,7 @@ fn chunk(
 
 fn file(source_scope: &str, file_id: &str, path: &str) -> RepositoryCodeFileRecord {
     RepositoryCodeFileRecord {
+        okf_projection_v1: None,
         repository_id: "repo".to_owned(),
         source_scope: source_scope.to_owned(),
         file_id: file_id.to_owned(),
@@ -331,6 +340,7 @@ fn symbol(
     name: &str,
 ) -> RepositoryCodeSymbolRecord {
     RepositoryCodeSymbolRecord {
+        type_owner: None,
         repository_id: "repo".to_owned(),
         source_scope: source_scope.to_owned(),
         symbol_snapshot_id: symbol_snapshot_id.to_owned(),
@@ -357,6 +367,7 @@ fn call(
     callee_symbol_snapshot_id: Option<&str>,
 ) -> CodeCallRecord {
     CodeCallRecord {
+        byte_range: None,
         repository_id: "repo".to_owned(),
         source_scope: source_scope.to_owned(),
         call_id: call_id.to_owned(),

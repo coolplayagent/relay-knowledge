@@ -1,12 +1,16 @@
 use crate::{
     code::{
-        SourceGrepKind, SourceGrepMatch, simple_source_identifier, source_line_defines_identity,
+        SourceGrepKind, SourceGrepMatch, simple_source_identifier,
+        source_fallback_reference_language_is_code, source_line_defines_identity,
     },
-    domain::{CodeRetrievalHit, CodeRetrievalRequest},
+    domain::{CodeRepositoryStatus, CodeRetrievalHit, CodeRetrievalRequest},
 };
 
 use super::{
-    identity::{exact_file_filter, source_identifier_char, source_identifier_ranges},
+    identity::{
+        exact_definition_score, exact_file_filter, has_qualified_definition,
+        source_identifier_char, source_identifier_ranges,
+    },
     imports::{quoted_import_specifier, relative_path_import_specifier},
     plan::CodeGrepFallbackPlan,
     surface::{exact_path_hybrid_source_line_score, source_type_declaration_line_matches_query},
@@ -16,7 +20,41 @@ const DYNAMIC_IMPORT_SOURCE_FALLBACK_BONUS: f64 = 1.1;
 const HYBRID_EXACT_TYPE_DECLARATION_BONUS: f64 = 6.0;
 const REFERENCE_DECLARATION_INTENT_BONUS: f64 = 2.2;
 const REFERENCE_SOURCE_DECLARATION_PENALTY: f64 = -1.9;
+const REFERENCE_SOURCE_COMMENT_PENALTY: f64 = -2.0;
+const REFERENCE_DOCUMENT_SURFACE_PENALTY: f64 = -3.0;
 const GENERATED_FILE_SCORE_MULTIPLIER: f64 = 0.35;
+const FALLBACK_RANK_GAP: f64 = 0.25;
+
+/// Apply only to new text hits. Merged evidence may boost a verified declaration.
+pub(super) enum DefinitionRanking {
+    Unrestricted,
+    Below(f64),
+    Qualified,
+}
+
+impl DefinitionRanking {
+    pub(super) fn from_results(
+        status: &CodeRepositoryStatus,
+        results: &[CodeRetrievalHit],
+        query: &str,
+    ) -> Self {
+        if let Some(score) = exact_definition_score(status, results, query) {
+            Self::Below(score)
+        } else if has_qualified_definition(status, results, query) {
+            Self::Qualified
+        } else {
+            Self::Unrestricted
+        }
+    }
+
+    pub(super) fn standalone_score(&self, score: f64) -> Option<f64> {
+        match self {
+            Self::Unrestricted => Some(score),
+            Self::Below(verified) => Some(score.min(verified - FALLBACK_RANK_GAP)),
+            Self::Qualified => None,
+        }
+    }
+}
 
 #[derive(Clone, Copy)]
 pub(super) struct ScoreBounds {
@@ -47,9 +85,10 @@ pub(super) fn grep_score(kind: SourceGrepKind, score_bounds: ScoreBounds) -> f64
     match kind {
         SourceGrepKind::Definition => score_bounds.best.unwrap_or(0.0) + 3.5,
         SourceGrepKind::References => score_bounds.best.unwrap_or(0.0) + 2.0,
-        SourceGrepKind::Imports | SourceGrepKind::Hybrid => {
-            score_bounds.lowest.map(|score| score - 0.25).unwrap_or(1.0)
-        }
+        SourceGrepKind::Imports | SourceGrepKind::Hybrid => score_bounds
+            .lowest
+            .map(|score| score - FALLBACK_RANK_GAP)
+            .unwrap_or(1.0),
     }
 }
 
@@ -79,7 +118,18 @@ pub(super) fn source_grep_match_score(
 
     let adjustment = match plan.kind {
         SourceGrepKind::References => {
-            reference_source_grep_score_adjustment(&request.query, &plan.query, &matched.excerpt)
+            let language_adjustment =
+                if source_fallback_reference_language_is_code(&matched.language_id) {
+                    0.0
+                } else {
+                    REFERENCE_DOCUMENT_SURFACE_PENALTY
+                };
+            language_adjustment
+                + reference_source_grep_score_adjustment(
+                    &request.query,
+                    &plan.query,
+                    &matched.excerpt,
+                )
         }
         SourceGrepKind::Imports => {
             import_source_grep_score_adjustment(&request.query, &plan.query, &matched.excerpt)
@@ -144,8 +194,11 @@ pub(super) fn reference_source_grep_score_adjustment(
         return 0.0;
     }
     let line = excerpt.trim();
-    if line.is_empty() || line.starts_with("//") || line.starts_with('*') {
+    if line.is_empty() {
         return 0.0;
+    }
+    if source_line_starts_with_comment(line) {
+        return REFERENCE_SOURCE_COMMENT_PENALTY;
     }
 
     if source_reference_line_declares_identity(line, identity) {
@@ -173,7 +226,10 @@ fn source_reference_line_declares_identity(line: &str, identity: &str) -> bool {
     source_identifier_ranges(line, identity).any(|(start, end)| {
         let before = line.get(..start).unwrap_or_default().trim_end();
         let after = line.get(end..).unwrap_or_default().trim_start();
-        if before.ends_with('.') || before.ends_with("->") || identifier_is_assignment_value(before)
+        if before.ends_with('.')
+            || before.ends_with("->")
+            || before.ends_with(':')
+            || identifier_is_assignment_value(before)
         {
             return false;
         }

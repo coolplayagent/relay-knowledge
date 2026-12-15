@@ -1,3 +1,4 @@
+import { researchActions, researchState } from "./research_operations.js";
 import type { HealthResponse, ProjectStatusResponse, ServiceStatusResponse } from "./api/contracts";
 import {
   executeWebOperation,
@@ -114,6 +115,22 @@ function operationForm(callbacks: OperationsCallbacks): HTMLElement {
           appState.graph.sourceScope = value;
         })
       );
+      break;
+    case "map":
+      form.append(
+        inputControl("Repository alias", appState.map.repository, (value) => {
+          appState.map.repository = value;
+        }),
+        numberControl("From version", appState.map.fromVersion, (value) => {
+          appState.map.fromVersion = value.trim() === "" ? null : positiveInt(value, 1);
+        }),
+        numberControl("Limit", appState.map.limit, (value) => {
+          appState.map.limit = Math.min(16, positiveInt(value, 16));
+        }, 16)
+      );
+      break;
+    case "research":
+      form.append(researchControls(callbacks));
       break;
     case "code":
       form.append(codeActionControls(callbacks));
@@ -516,9 +533,11 @@ function operationResultPanel(): HTMLElement {
 
 function isExecutableWebOperation(operation: unknown): boolean {
   return (
+    researchActions.some(([action]) => action === operation) ||
     operation === "retrieve.context" ||
     operation === "graph.ingest" ||
     operation === "graph.inspect" ||
+    operation === "knowledge.map.history" ||
     operation === "index.refresh" ||
     operation === "provider.embedding.probe" ||
     operation === "worker.status" ||
@@ -557,6 +576,49 @@ function stagedOperations(): HTMLElement {
   return panel;
 }
 
+function researchControls(callbacks: OperationsCallbacks): HTMLElement {
+  const controls = element("div", "research-controls");
+  const state = researchState;
+  controls.append(selectControl("Research action", state.action, researchActions, (value) => {
+    state.action = value;
+    callbacks.rerender();
+  }));
+  if (state.action !== "evidence.export") {
+    controls.append(selectControl("Root authority", state.targetKind,
+      [["repository", "Registered repository"], ["configured", "Configured archive root"]], (value) => {
+        state.targetKind = value; callbacks.rerender();
+      }), inputControl(state.targetKind === "repository" ? "Repository alias" : "Configured root path",
+        state.reference, (value) => { state.reference = value; }));
+  }
+  if (state.targetKind === "configured" || state.action.startsWith("evidence.") || state.action === "research.status") {
+    controls.append(inputControl("Source scope", state.scope, (value) => { state.scope = value; }));
+  }
+  if (state.action.startsWith("knowledge.map.")) {
+    controls.append(textareaControl("Transaction JSON", state.transaction, (value) => { state.transaction = value; }),
+      textElement("p", "muted-line", "Plan first, then paste the returned transaction with its version and digest before applying."));
+  } else if (state.action === "evidence.export") {
+    controls.append(inputControl("Bundle id", state.id, (value) => { state.id = value; }),
+      inputControl("Revision SHA-256", state.revision, (value) => { state.revision = value; }));
+  } else if (state.action === "research.status") {
+    controls.append(selectControl("Delivery", state.delivery,
+      [["archive", "Archive"], ["authored_graph", "Authored graph"], ["graphrag", "GraphRAG"]], (value) => { state.delivery = value; }),
+      inputControl("Catalog path", state.catalog, (value) => { state.catalog = value; }),
+      inputControl("Bundle path", state.bundle, (value) => { state.bundle = value; }),
+      inputControl("Requirements path", state.requirements, (value) => { state.requirements = value; }));
+  } else {
+    controls.append(inputControl("Input path", state.input, (value) => { state.input = value; }));
+    if (state.action === "evidence.view") {
+      controls.append(inputControl("Focus node", state.focus, (value) => { state.focus = value; }));
+    }
+    if (state.action === "evidence.impact") {
+      controls.append(inputControl("Stable node id", state.node, (value) => { state.node = value; }),
+        inputControl("New label", state.label, (value) => { state.label = value; }));
+    }
+  }
+  controls.append(textElement("p", "muted-line", "Paths refer to the selected server root. Archive roots need no code indexing. Imported claims remain proposed."));
+  return controls;
+}
+
 function inputControl(
   label: string,
   value: string,
@@ -577,15 +639,19 @@ function inputControl(
 
 function numberControl(
   label: string,
-  value: number,
-  onInput: (value: string) => void
+  value: number | null,
+  onInput: (value: string) => void,
+  max?: number
 ): HTMLElement {
   const control = fieldShell(label);
   const input = document.createElement("input");
   input.type = "number";
   input.min = "1";
+  if (max !== undefined) {
+    input.max = String(max);
+  }
   input.name = fieldName(label);
-  input.value = String(value);
+  input.value = value === null ? "" : String(value);
   input.addEventListener("input", () => {
     onInput(input.value);
     updatePreview();

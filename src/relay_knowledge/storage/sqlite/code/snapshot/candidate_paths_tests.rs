@@ -4,7 +4,10 @@ use crate::{
         CodeRepositorySelector, CodeRetrievalRequest, FreshnessPolicy, RepositoryCodeChunkRecord,
         RepositoryCodeFileRecord, RepositoryCodeRange,
     },
-    storage::{CodeRepositoryStore, SqliteGraphStore, StorageError},
+    storage::{
+        CodeIndexPublicationStore as _, CodeIndexSourceStore as _, CodeQueryReadStore as _,
+        RepositoryCatalogStore as _, SqliteGraphStore, StorageError,
+    },
 };
 use std::{
     fs,
@@ -13,6 +16,40 @@ use std::{
 };
 
 const TEST_SOURCE_SCOPE: &str = "git_snapshot:test";
+
+#[tokio::test]
+async fn excluded_progress_rows_are_never_source_fallback_candidates() {
+    let mut snapshot =
+        snapshot_with_chunk_status("repo", "src/lib.rs", "body", CodeParseStatus::Parsed, None);
+    snapshot.files.push(file(
+        "excluded",
+        "src/foreign",
+        "python",
+        CodeParseStatus::Excluded,
+        None,
+    ));
+    let store = store_with_repository_snapshot(snapshot).await;
+    let paths = store
+        .code_file_candidate_paths_for_scope(
+            TEST_SOURCE_SCOPE.into(),
+            vec!["src/foreign".into()],
+            vec![],
+            false,
+            10,
+        )
+        .await
+        .unwrap();
+    assert!(paths.is_empty());
+    let fingerprints = store
+        .code_file_fingerprints_for_paths(TEST_SOURCE_SCOPE.into(), vec!["src/foreign".into()])
+        .await
+        .unwrap();
+    assert_eq!(
+        fingerprints.len(),
+        1,
+        "excluded paths still participate in recovery and incremental deletion"
+    );
+}
 
 #[tokio::test]
 async fn candidate_paths_for_scope_apply_filters_before_limit() {
@@ -553,6 +590,8 @@ fn snapshot_with_chunk_status(
         calls: Vec::new(),
         dependencies: Vec::new(),
         feature_flags: Vec::new(),
+        framework_nodes: Vec::new(),
+        framework_edges: Vec::new(),
         routes: Vec::new(),
         chunks: vec![chunk("chunk", "file", path, content, None)],
         workspaces: Vec::new(),
@@ -568,6 +607,7 @@ fn file(
     degraded_reason: Option<String>,
 ) -> RepositoryCodeFileRecord {
     RepositoryCodeFileRecord {
+        okf_projection_v1: None,
         repository_id: "repo".to_owned(),
         source_scope: TEST_SOURCE_SCOPE.to_owned(),
         file_id: file_id.to_owned(),

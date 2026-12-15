@@ -3,6 +3,7 @@
 use super::*;
 use crate::domain::{ServiceLifecycleStep, ServiceLifecycleStepResult};
 use crate::env::{EnvironmentConfig, PlatformKind};
+#[cfg(unix)]
 use std::time::Duration;
 
 #[test]
@@ -220,6 +221,42 @@ fn macos_service_definition_preserves_runtime_data_dir() {
         plan.definition
             .contains(&paths.data_dir.display().to_string())
     );
+}
+
+#[test]
+fn service_plans_preserve_environment_selected_sqlite_and_shard_directories() {
+    let root = std::env::temp_dir().join("relay-knowledge-service-data-override");
+    let data_dir = root.join("custom data");
+    let environment = EnvironmentConfig::from_pairs(
+        PlatformKind::current(),
+        [
+            ("RELAY_KNOWLEDGE_HOME", &root),
+            ("RELAY_KNOWLEDGE_DATA_DIR", &data_dir),
+        ],
+    )
+    .expect("environment should parse");
+    let paths = RuntimePaths::resolve(&environment.platform, &environment.paths)
+        .expect("runtime should resolve");
+    for platform in ["windows", "macos", "linux"] {
+        let plan = render_service_plan_for_platform(
+            &paths,
+            StorageTopology::PartitionedSqlite,
+            &request(ServiceManagerAction::Install),
+            platform,
+            root.join("bin/relay-knowledge"),
+        )
+        .expect("service plan should render");
+        assert!(plan.definition.contains("RELAY_KNOWLEDGE_DATA_DIR"));
+        assert!(plan.definition.contains(data_dir.to_str().unwrap()));
+        assert!(
+            plan.runtime_state_paths
+                .contains(&paths.database_file().display().to_string())
+        );
+        assert!(
+            plan.runtime_state_paths
+                .contains(&paths.repository_shards_dir().display().to_string())
+        );
+    }
 }
 
 #[test]
@@ -451,7 +488,7 @@ fn failed_install_target_verification_preserves_existing_binary() {
     .expect("plan should render");
     plan.lifecycle_steps
         .retain(|step| step.id == "verify-install-target");
-    let mut runner = ProcessStepRunner;
+    let mut runner = process_step_runner();
 
     let report = execute_service_plan_blocking(&plan, &mut runner);
 
@@ -671,7 +708,7 @@ fn explicit_rollback_validates_checkpoint_before_stopping_service() {
         .iter()
         .map(|step| step.id.as_str())
         .collect();
-    let mut runner = ProcessStepRunner;
+    let mut runner = process_step_runner();
 
     let report = execute_service_plan_blocking(&plan, &mut runner);
 
@@ -730,7 +767,7 @@ fn explicit_rollback_fails_when_checkpoint_backup_is_missing() {
     .expect("plan should render");
     plan.lifecycle_steps
         .retain(|step| step.id == "restore-service-definition");
-    let mut runner = ProcessStepRunner;
+    let mut runner = process_step_runner();
 
     let report = execute_service_plan_blocking(&plan, &mut runner);
 
@@ -771,7 +808,7 @@ fn capture_checkpoint_uses_distinct_backup_names_for_definition_and_binary() {
     .expect("plan should render");
     plan.lifecycle_steps
         .retain(|step| step.id == "capture-rollback-checkpoint");
-    let mut runner = ProcessStepRunner;
+    let mut runner = process_step_runner();
 
     let report = execute_service_plan_blocking(&plan, &mut runner);
 
@@ -861,7 +898,7 @@ fn upgrade_rollback_removes_copied_binary_when_checkpoint_has_no_backup() {
     .expect("plan should render");
     plan.lifecycle_steps
         .retain(|step| step.id == "restore-binary");
-    let mut runner = ProcessStepRunner;
+    let mut runner = process_step_runner();
 
     let report = execute_service_plan_blocking(&plan, &mut runner);
 
@@ -898,6 +935,10 @@ fn runtime_paths_at(root: &Path) -> RuntimePaths {
     )
     .expect("environment should parse");
     RuntimePaths::resolve(&environment.platform, &environment.paths).expect("paths should resolve")
+}
+
+fn process_step_runner() -> ProcessStepRunner {
+    ProcessStepRunner::new(std::env::current_exe().expect("test executable should resolve"))
 }
 
 fn unique_root(name: &str) -> PathBuf {

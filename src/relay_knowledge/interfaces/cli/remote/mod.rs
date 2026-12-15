@@ -5,17 +5,20 @@ use serde::{Serialize, de::DeserializeOwned};
 
 use crate::{
     api::{
-        ApiError, CodeGraphContextResponse, CodeRepositoryFeatureFlagsResponse,
+        ApiError, BusinessKnowledgeQueryResponse, CodeGraphContextResponse,
+        CodeRepositoryFeatureFlagsResponse, CodeRepositoryFrameworkGraphResponse,
         CodeRepositoryImpactResponse, CodeRepositoryIndexStartResponse, CodeRepositoryListResponse,
         CodeRepositoryQueryResponse, CodeRepositoryReportResponse,
         CodeRepositoryScopePreviewResponse, CodeRepositoryStatusResponse,
         CodeRepositoryUpdateRequest, CodebaseViewResponse, ErrorKind,
-        RepositoryGraphNeighborhoodResponseV1, RequestContext, SoftwareGlobalResponse,
+        RepositoryGraphNeighborhoodResponseV1, RequestContext, SoftwareGlobalExportResponse,
+        SoftwareGlobalResponse,
     },
     domain::{
-        CodeFeatureFlagRequest, CodeGraphContextRequest, CodeImpactRequest, CodeIndexMode,
-        CodeIndexRequest, CodeRetrievalRequest, FreshnessPolicy,
-        RepositoryGraphNeighborhoodRequest, SoftwareGlobalRequest,
+        BusinessKnowledgeQueryRequest, CodeFeatureFlagRequest, CodeGraphContextRequest,
+        CodeImpactRequest, CodeIndexMode, CodeIndexRequest, CodeRetrievalRequest,
+        FrameworkGraphRequest, FreshnessPolicy, RepositoryGraphNeighborhoodRequest,
+        SoftwareGlobalRequest,
     },
     env::NetworkEnvOverrides,
     net::{
@@ -26,7 +29,7 @@ use crate::{
 
 use super::{
     CliAction, CliError, OutputFormat,
-    render::render_response,
+    render::{render_response, serialize_line},
     repo::{self, RepoCommand},
 };
 use crate::interfaces::code_index_mode::{mode_for_index_ref, selector_for_index_request};
@@ -43,11 +46,15 @@ pub(super) fn supports(action: &CliAction) -> bool {
                 | RepoCommand::Graph { .. }
                 | RepoCommand::Context { .. }
                 | RepoCommand::FeatureFlags { .. }
+                | RepoCommand::FrameworkGraph { .. }
                 | RepoCommand::Impact { .. }
+                | RepoCommand::Diagnostics(_)
                 | RepoCommand::Report { .. }
                 | RepoCommand::Software { .. }
+                | RepoCommand::SoftwareExport { .. }
+                | RepoCommand::Business { .. }
                 | RepoCommand::View(_)
-                | RepoCommand::Status { .. }
+                | RepoCommand::Status(_)
         )
     )
 }
@@ -93,26 +100,15 @@ pub(super) async fn run_remote(
             alias,
             ref_selector,
             dry_run,
+            reuse_historical,
         } => {
-            let selected_mode = mode_for_index_ref(ref_selector);
-            let mode = if *dry_run {
-                CodeIndexMode::Full
-            } else {
-                selected_mode.clone()
-            };
-            let selector = repo::selector(
-                alias.clone(),
-                ref_selector.clone(),
-                Vec::new(),
-                Vec::new(),
+            let request = remote_index_request(
+                alias,
+                ref_selector,
+                *dry_run,
+                *reuse_historical,
                 format,
             )?;
-            let request = CodeIndexRequest {
-                repository: selector_for_index_request(selector, &selected_mode),
-                mode,
-                workspace_detection: Default::default(),
-                freshness_policy: FreshnessPolicy::AllowStale,
-            };
             if *dry_run {
                 let response = client
                     .post_repository::<_, CodeRepositoryScopePreviewResponse>(
@@ -158,6 +154,7 @@ pub(super) async fn run_remote(
                 mode: CodeIndexMode::Full,
                 workspace_detection: Default::default(),
                 freshness_policy: FreshnessPolicy::AllowStale,
+                reuse_historical: false,
             };
             let response = client
                 .post_repository::<_, CodeRepositoryScopePreviewResponse>(
@@ -225,6 +222,9 @@ pub(super) async fn run_remote(
                 *freshness,
             )
             .map_err(|error| CliError::invalid_api_argument(error.to_string(), format))?;
+            // Older servers rebuild filters from the query text. Keep that
+            // text alongside the validated fields so both forms agree.
+            request.query.clone_from(query);
             request.exclude_generated = *exclude_generated;
             let response = client
                 .post_repository::<_, CodeRepositoryQueryResponse>(alias, "query", &request)
@@ -318,6 +318,7 @@ pub(super) async fn run_remote(
             .map(Some)
         }
         RepoCommand::FeatureFlags {
+            filters,
             alias,
             query,
             limit,
@@ -338,6 +339,7 @@ pub(super) async fn run_remote(
                 *limit,
                 *freshness,
             )
+            .and_then(|request|request.with_filters(filters.clone()))
             .map_err(|error| CliError::invalid_api_argument(error.to_string(), format))?;
             let response = client
                 .post_repository::<_, CodeRepositoryFeatureFlagsResponse>(
@@ -349,6 +351,47 @@ pub(super) async fn run_remote(
 
             render_response(
                 "code.repo.feature_flags",
+                response.metadata.clone(),
+                &response,
+                format,
+            )
+            .map(Some)
+        }
+        RepoCommand::FrameworkGraph {
+            alias,
+            query,
+            frameworks,
+            kinds,
+            limit,
+            ref_selector,
+            path_filters,
+            freshness,
+        } => {
+            let request = FrameworkGraphRequest::new(
+                query.clone(),
+                repo::selector(
+                    alias.clone(),
+                    ref_selector.clone(),
+                    path_filters.clone(),
+                    Vec::new(),
+                    format,
+                )?,
+                frameworks.clone(),
+                kinds.clone(),
+                *limit,
+                *freshness,
+            )
+            .map_err(|error| CliError::invalid_api_argument(error.to_string(), format))?;
+            let response = client
+                .post_repository::<_, CodeRepositoryFrameworkGraphResponse>(
+                    alias,
+                    "framework-graph",
+                    &request,
+                )
+                .await?;
+
+            render_response(
+                "code.repo.framework_graph",
                 response.metadata.clone(),
                 &response,
                 format,
@@ -386,6 +429,10 @@ pub(super) async fn run_remote(
             )
             .map(Some)
         }
+        RepoCommand::Diagnostics(request) => {
+            let response = client.get_diagnostics(request).await?;
+            render_response("code.repo.diagnostics",response.metadata.clone(),&response,format).map(Some)
+        }
         RepoCommand::Report { alias } => {
             let response = client
                 .get_repository::<CodeRepositoryReportResponse>(alias, "report")
@@ -394,9 +441,44 @@ pub(super) async fn run_remote(
             repo::render_report_response(&response, format).map(Some)
         }
         RepoCommand::Software {
+            cursor,
+            path_filters,
             alias,
             ref_selector,
             kind,
+            freshness,
+            limit,
+        } => {
+            let request = SoftwareGlobalRequest::new(
+                repo::selector(
+                    alias.clone(),
+                    ref_selector.clone(),
+                    path_filters.clone(),
+                    Vec::new(),
+                    format,
+                )?,
+                *kind,
+                *freshness,
+                *limit,
+            )
+            .and_then(|request| request.with_cursor(cursor.clone()))
+            .map_err(|error| CliError::invalid_api_argument(error.to_string(), format))?;
+            let response = client
+                .post_repository::<_, SoftwareGlobalResponse>(alias, "software", &request)
+                .await?;
+
+            render_response(
+                "code.repo.software",
+                response.metadata.clone(),
+                &response,
+                format,
+            )
+            .map(Some)
+        }
+        RepoCommand::SoftwareExport {
+            alias,
+            ref_selector,
+            profile,
             freshness,
             limit,
         } => {
@@ -408,17 +490,46 @@ pub(super) async fn run_remote(
                     Vec::new(),
                     format,
                 )?,
+                crate::domain::SoftwareGlobalKind::All,
+                *freshness,
+                *limit,
+            )
+            .map_err(|error| CliError::invalid_api_argument(error.to_string(), format))?;
+            let endpoint = format!("software/export/{}", profile.as_str());
+            let response = client
+                .post_repository::<_, SoftwareGlobalExportResponse>(alias, &endpoint, &request)
+                .await?;
+            serialize_line(&response.document).map(Some)
+        }
+        RepoCommand::Business {
+            alias,
+            ref_selector,
+            domain,
+            query,
+            kind,
+            freshness,
+            limit,
+        } => {
+            let request = BusinessKnowledgeQueryRequest::new(
+                repo::selector(
+                    alias.clone(),
+                    ref_selector.clone(),
+                    Vec::new(),
+                    Vec::new(),
+                    format,
+                )?,
+                domain.clone(),
+                query.clone(),
                 *kind,
                 *freshness,
                 *limit,
             )
             .map_err(|error| CliError::invalid_api_argument(error.to_string(), format))?;
             let response = client
-                .post_repository::<_, SoftwareGlobalResponse>(alias, "software", &request)
+                .post_repository::<_, BusinessKnowledgeQueryResponse>(alias, "business", &request)
                 .await?;
-
             render_response(
-                "code.repo.software",
+                "code.repo.business",
                 response.metadata.clone(),
                 &response,
                 format,
@@ -439,10 +550,13 @@ pub(super) async fn run_remote(
             )
             .map(Some)
         }
-        RepoCommand::Status { alias } => {
-            let response = client
-                .get_repository_status::<CodeRepositoryStatusResponse>(alias, "HEAD")
-                .await?;
+        RepoCommand::Status(request) => {
+            let response = client.get_repository_status(request).await?;
+            if !request.matches_response(&response.status, response.readiness.as_ref()) {
+                return Err(CliError::ApiFailed(
+                    "remote service did not return the requested snapshot readiness check".to_owned()
+                ));
+            }
 
             render_response(
                 "code.repo.status",
@@ -460,6 +574,36 @@ pub(super) async fn run_remote(
         }
         _ => Ok(None),
     }
+}
+
+fn remote_index_request(
+    alias: &str,
+    ref_selector: &str,
+    dry_run: bool,
+    reuse_historical: bool,
+    format: OutputFormat,
+) -> Result<CodeIndexRequest, CliError> {
+    let selected_mode = mode_for_index_ref(ref_selector);
+    let mode = if dry_run {
+        CodeIndexMode::Full
+    } else {
+        selected_mode.clone()
+    };
+    let selector = repo::selector(
+        alias.to_owned(),
+        ref_selector.to_owned(),
+        Vec::new(),
+        Vec::new(),
+        format,
+    )?;
+
+    Ok(CodeIndexRequest {
+        repository: selector_for_index_request(selector, &selected_mode),
+        mode,
+        workspace_detection: Default::default(),
+        freshness_policy: FreshnessPolicy::AllowStale,
+        reuse_historical,
+    })
 }
 
 struct RemoteCliClient {
@@ -520,12 +664,51 @@ impl RemoteCliClient {
         decode_response(response, self.format).await
     }
 
-    async fn get_repository_status<R>(&self, alias: &str, ref_selector: &str) -> Result<R, CliError>
-    where
-        R: DeserializeOwned,
-    {
-        let mut url = repository_url(&self.base_url, alias, "status", self.format)?;
-        url.query_pairs_mut().append_pair("ref", ref_selector);
+    async fn get_diagnostics(
+        &self,
+        request: &crate::domain::CodeDiagnosticsRequest,
+    ) -> Result<crate::api::CodeRepositoryDiagnosticsResponse, CliError> {
+        let mut url = repository_url(
+            &self.base_url,
+            &request.repository.repository,
+            "diagnostics",
+            self.format,
+        )?;
+        let paths = serde_json::to_string(&request.repository.path_filters)
+            .map_err(|e| CliError::invalid_api_argument(e.to_string(), self.format))?;
+        url.query_pairs_mut()
+            .append_pair("ref", &request.repository.ref_selector)
+            .append_pair("path_filters", &paths)
+            .append_pair("limit", &request.limit.to_string());
+        if let Some(cursor) = &request.cursor {
+            url.query_pairs_mut().append_pair("cursor", cursor);
+        }
+        let response = http::send_request_with_qos(
+            &self.qos,
+            &self.qos_policy,
+            self.client
+                .get(url)
+                .header("x-relay-request-id", &self.context.request_id)
+                .header("x-relay-trace-id", &self.context.trace_id),
+        )
+        .await
+        .map_err(|e| qos_transport_error(e, self.format))?;
+        decode_response(response, self.format).await
+    }
+
+    async fn get_repository_status(
+        &self,
+        request: &crate::domain::CodeRepositoryStatusRequest,
+    ) -> Result<CodeRepositoryStatusResponse, CliError> {
+        let mut url = repository_url(&self.base_url, &request.repository, "status", self.format)?;
+        url.query_pairs_mut().append_pair("ref", "HEAD");
+        if let Some(commit) = &request.expect_commit {
+            let paths = serde_json::to_string(&request.required_paths)
+                .map_err(|error| CliError::RenderFailed(error.to_string()))?;
+            url.query_pairs_mut()
+                .append_pair("expect_commit", commit)
+                .append_pair("required_paths", &paths);
+        }
         let response = http::send_request_with_qos(
             &self.qos,
             &self.qos_policy,
@@ -727,6 +910,7 @@ fn status_error(status: StatusCode, body: std::borrow::Cow<'_, str>) -> ApiError
     let error_kind = match status {
         StatusCode::BAD_REQUEST => ErrorKind::InvalidArgument,
         StatusCode::TOO_MANY_REQUESTS => ErrorKind::QosRejected,
+        StatusCode::UNPROCESSABLE_ENTITY => ErrorKind::ResourceBudgetExceeded,
         StatusCode::REQUEST_TIMEOUT | StatusCode::GATEWAY_TIMEOUT => ErrorKind::Timeout,
         StatusCode::SERVICE_UNAVAILABLE => ErrorKind::StorageUnavailable,
         _ => ErrorKind::Internal,

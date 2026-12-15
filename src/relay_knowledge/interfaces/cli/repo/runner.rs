@@ -2,9 +2,10 @@ use crate::{
     api::{CodeRepositoryRegisterRequest, CodeRepositoryUpdateRequest, RequestContext},
     application::RelayKnowledgeService,
     domain::{
-        CodeFeatureFlagRequest, CodeGraphContextRequest, CodeImpactRequest, CodeIndexMode,
-        CodeIndexRequest, CodeRetrievalRequest, FreshnessPolicy,
-        RepositoryGraphNeighborhoodRequest, SoftwareGlobalRequest,
+        BusinessKnowledgeQueryRequest, CodeFeatureFlagRequest, CodeGraphContextRequest,
+        CodeImpactRequest, CodeIndexMode, CodeIndexRequest, CodeRetrievalRequest,
+        FrameworkGraphRequest, FreshnessPolicy, RepositoryGraphNeighborhoodRequest,
+        SoftwareGlobalRequest,
     },
     interfaces::code_index_mode::{mode_for_index_ref, selector_for_index_request},
 };
@@ -14,7 +15,7 @@ use super::{
     index::{CodeIndexWorkerRunResponse, finish_started_index_task, render_index_worker_response},
     render_response,
     report::render_report_response,
-    selector,
+    selector, serialize_line,
 };
 
 pub async fn run_repo(
@@ -80,6 +81,7 @@ pub async fn run_repo(
             alias,
             ref_selector,
             dry_run,
+            reuse_historical,
         } => {
             let selected_mode = mode_for_index_ref(&ref_selector);
             let mode = if dry_run {
@@ -93,6 +95,7 @@ pub async fn run_repo(
                 mode,
                 workspace_detection: Default::default(),
                 freshness_policy: FreshnessPolicy::AllowStale,
+                reuse_historical,
             };
             if dry_run {
                 let response = service
@@ -164,6 +167,7 @@ pub async fn run_repo(
                         mode: CodeIndexMode::Full,
                         workspace_detection: Default::default(),
                         freshness_policy: FreshnessPolicy::AllowStale,
+                        reuse_historical: false,
                     },
                     context,
                 )
@@ -320,6 +324,7 @@ pub async fn run_repo(
             )
         }
         RepoCommand::FeatureFlags {
+            filters,
             alias,
             query,
             limit,
@@ -334,6 +339,7 @@ pub async fn run_repo(
                 limit,
                 freshness,
             )
+            .and_then(|request| request.with_filters(filters))
             .map_err(|error| CliError::invalid_api_argument(error.to_string(), format))?;
             let response = service
                 .query_code_repository_feature_flags(request, context)
@@ -342,6 +348,37 @@ pub async fn run_repo(
 
             render_response(
                 "code.repo.feature_flags",
+                response.metadata.clone(),
+                &response,
+                format,
+            )
+        }
+        RepoCommand::FrameworkGraph {
+            alias,
+            query,
+            frameworks,
+            kinds,
+            limit,
+            ref_selector,
+            path_filters,
+            freshness,
+        } => {
+            let request = FrameworkGraphRequest::new(
+                query,
+                selector(alias, ref_selector, path_filters, Vec::new(), format)?,
+                frameworks,
+                kinds,
+                limit,
+                freshness,
+            )
+            .map_err(|error| CliError::invalid_api_argument(error.to_string(), format))?;
+            let response = service
+                .query_code_repository_framework_graph(request, context)
+                .await
+                .map_err(|error| CliError::api_failed(error, format))?;
+
+            render_response(
+                "code.repo.framework_graph",
                 response.metadata.clone(),
                 &response,
                 format,
@@ -372,17 +409,26 @@ pub async fn run_repo(
                 format,
             )
         }
-        RepoCommand::Status { alias } => {
+        RepoCommand::Status(request) => {
             let response = service
-                .code_repository_status(
-                    selector(alias, "HEAD", Vec::new(), Vec::new(), format)?,
-                    context,
-                )
+                .code_repository_status(request, context)
                 .await
                 .map_err(|error| CliError::api_failed(error, format))?;
 
             render_response(
                 "code.repo.status",
+                response.metadata.clone(),
+                &response,
+                format,
+            )
+        }
+        RepoCommand::Diagnostics(request) => {
+            let response = service
+                .code_repository_diagnostics(request, context)
+                .await
+                .map_err(|error| CliError::api_failed(error, format))?;
+            render_response(
+                "code.repo.diagnostics",
                 response.metadata.clone(),
                 &response,
                 format,
@@ -399,6 +445,8 @@ pub async fn run_repo(
             render_report_response(&response, format)
         }
         RepoCommand::Software {
+            cursor,
+            path_filters,
             alias,
             ref_selector,
             kind,
@@ -406,11 +454,12 @@ pub async fn run_repo(
             limit,
         } => {
             let request = SoftwareGlobalRequest::new(
-                selector(alias, ref_selector, Vec::new(), Vec::new(), format)?,
+                selector(alias, ref_selector, path_filters, Vec::new(), format)?,
                 kind,
                 freshness,
                 limit,
             )
+            .and_then(|request| request.with_cursor(cursor))
             .map_err(|error| CliError::invalid_api_argument(error.to_string(), format))?;
             let response = service
                 .software_global_projection(request, context)
@@ -419,6 +468,55 @@ pub async fn run_repo(
 
             render_response(
                 "code.repo.software",
+                response.metadata.clone(),
+                &response,
+                format,
+            )
+        }
+        RepoCommand::SoftwareExport {
+            alias,
+            ref_selector,
+            profile,
+            freshness,
+            limit,
+        } => {
+            let request = SoftwareGlobalRequest::new(
+                selector(alias, ref_selector, Vec::new(), Vec::new(), format)?,
+                crate::domain::SoftwareGlobalKind::All,
+                freshness,
+                limit,
+            )
+            .map_err(|error| CliError::invalid_api_argument(error.to_string(), format))?;
+            let response = service
+                .software_global_export(request, profile, context)
+                .await
+                .map_err(|error| CliError::api_failed(error, format))?;
+            serialize_line(&response.document)
+        }
+        RepoCommand::Business {
+            alias,
+            ref_selector,
+            domain,
+            query,
+            kind,
+            freshness,
+            limit,
+        } => {
+            let request = BusinessKnowledgeQueryRequest::new(
+                selector(alias, ref_selector, Vec::new(), Vec::new(), format)?,
+                domain,
+                query,
+                kind,
+                freshness,
+                limit,
+            )
+            .map_err(|error| CliError::invalid_api_argument(error.to_string(), format))?;
+            let response = service
+                .business_knowledge_query(request, context)
+                .await
+                .map_err(|error| CliError::api_failed(error, format))?;
+            render_response(
+                "code.repo.business",
                 response.metadata.clone(),
                 &response,
                 format,
@@ -433,3 +531,7 @@ pub async fn run_repo(
 #[cfg(test)]
 #[path = "runner_tests.rs"]
 mod runner_tests;
+
+#[cfg(test)]
+#[path = "preview_tests.rs"]
+mod preview_tests;

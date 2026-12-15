@@ -14,6 +14,42 @@ pub(in crate::code::parser) use node_kinds::{definition_kind, is_call_node};
 
 const MAX_TYPEVAR_LOOKBACK_LINES: usize = 4096;
 
+/// Python's soft keyword can start an assignment like `type(x).field = y`.
+/// The grammar can label this as an alias even though a real type alias
+/// requires a name. Require a parenthesized receiver with an assignment
+/// suffix and never borrow a name from its arguments or right-hand side.
+pub(super) fn assignment_call(content: &str, node: Node<'_>) -> Option<(String, SyntaxRange)> {
+    let keyword = node.child(0)?;
+    if keyword.kind() != "type" || keyword.is_missing() || node.has_error() {
+        return None;
+    }
+    let left = node.child_by_field_name("left")?;
+    let mut receiver = left;
+    let mut assigned = false;
+    for _ in 0..16 {
+        receiver = match receiver.kind() {
+            "type" | "constrained_type" => receiver.named_child(0)?,
+            "attribute" => {
+                assigned = true;
+                receiver.child_by_field_name("object")?
+            }
+            "subscript" => {
+                assigned = true;
+                receiver.child_by_field_name("value")?
+            }
+            "parenthesized_expression" | "tuple"
+                if assigned
+                    && receiver.start_byte() == left.start_byte()
+                    && receiver.child(0)?.kind() == "(" =>
+            {
+                return Some((node_text(content, keyword), syntax_range(keyword)));
+            }
+            _ => return None,
+        };
+    }
+    None
+}
+
 pub(in crate::code::parser) fn manual_reference(
     content: &str,
     node: Node<'_>,

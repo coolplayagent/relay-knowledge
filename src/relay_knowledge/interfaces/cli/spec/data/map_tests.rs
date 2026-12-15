@@ -10,11 +10,18 @@ fn map_specs_keep_source_requirements_specific_to_add() {
         paths,
         [
             "map init",
+            "map plan",
+            "map apply",
             "map show",
+            "map history",
             "map route",
             "map source add",
             "map source update",
             "map source remove",
+            "map directory add",
+            "map directory update",
+            "map directory remove",
+            "map migrate",
             "map validate",
             "map agent-snippet",
         ]

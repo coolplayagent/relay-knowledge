@@ -1,41 +1,14 @@
-use std::{collections::BTreeSet, path::PathBuf};
+use std::collections::BTreeSet;
 
 use serde_json::Value;
 
 use crate::{
     cases::{array_field, string_or},
     config::{CategorySet, Config, EvaluationCategory},
-    history::HistoryPaths,
     scoring::{CaseObservation, GateObservation},
 };
 
 use super::{case_scoring::is_guardrail_case, repository_scoring::repository_case_objective};
-
-pub(in crate::evaluator) fn evaluation_home(
-    config: &Config,
-    paths: &HistoryPaths,
-    run_id: &str,
-) -> (PathBuf, bool) {
-    if config.profile == "fast" {
-        return (
-            paths.root.join("cache-v2").join("fast-evaluation-home"),
-            true,
-        );
-    }
-    (paths.work.join(run_id).join("home"), false)
-}
-
-pub(in crate::evaluator) fn relay_knowledge_binary(config: &Config) -> PathBuf {
-    config
-        .workspace
-        .join("target")
-        .join(if config.profile == "fast" {
-            "debug"
-        } else {
-            "release"
-        })
-        .join("relay-knowledge")
-}
 
 #[derive(Debug, Clone)]
 pub(in crate::evaluator) struct WorkloadSelection {
@@ -312,13 +285,17 @@ fn fast_repository_names() -> Vec<String> {
             vec![
                 "grep_budget_fixture".to_owned(),
                 "index_performance_many_files".to_owned(),
+                "index_performance_many_calls".to_owned(),
+                "index_performance_many_topics".to_owned(),
                 "index_performance_c_fragment".to_owned(),
+                "java_class_calls".to_owned(),
                 "c_syntax_fixture".to_owned(),
                 "cpp_syntax_fixture".to_owned(),
                 "cross_language_syntax_fixture".to_owned(),
                 "typescript_syntax_fixture".to_owned(),
                 "nonstandard_layout_fixture".to_owned(),
                 "software_global_fixture".to_owned(),
+                "repository_map_graph_fixture".to_owned(),
                 "project_alias_fixture".to_owned(),
                 "relay_teams".to_owned(),
                 "leveldb_cpp".to_owned(),

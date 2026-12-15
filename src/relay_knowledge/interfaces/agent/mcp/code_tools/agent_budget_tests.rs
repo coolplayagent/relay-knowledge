@@ -511,3 +511,44 @@ fn budget_preserves_repository_request_scope_when_slimming_request() {
     );
     assert_eq!(structured["request"]["fields_omitted_by_agent_budget"], 2);
 }
+
+#[test]
+fn byte_limits_keep_both_ends_of_a_path_or_omit_the_distant_node() {
+    let original = json!({
+        "nodes": [
+            {"id":"focus","details":{"hop_distance":"0"}},
+            {"id":"expensive","label":"界".repeat(250),"details":{"hop_distance":"1"}},
+            {"id":"near","details":{"hop_distance":"1"}},
+            {"id":"far","details":{"hop_distance":"2"}},
+            {"id":"orphan","details":{"hop_distance":"2"}}
+        ],
+        "edges":[
+            {"id":"loop","source":"focus","target":"focus"},
+            {"id":"long","source":"focus","target":"expensive"},
+            {"id":"child","source":"expensive","target":"orphan"},
+            {"id":"second","source":"near","target":"far"},
+            {"id":"backlink","source":"near","target":"focus"}
+        ],
+        "truncated":false
+    });
+    let mut reached_two_hops = false;
+    for limit in (100..700).step_by(7) {
+        let mut graph = original.clone();
+        assert!(apply_repository_graph_budget(&mut graph, limit));
+        assert!(serialized_len(&graph) <= limit);
+        let nodes = graph["nodes"].as_array().unwrap();
+        let edges = graph["edges"].as_array().unwrap();
+        assert_eq!(nodes[0]["id"], "focus");
+        assert!(!nodes.iter().any(|n| n["id"] == "orphan"));
+        for node in &nodes[1..] {
+            assert!(edges.iter().any(|edge| edge["id"]
+                == if node["id"] == "near" {
+                    "backlink"
+                } else {
+                    "second"
+                }));
+            reached_two_hops |= node["id"] == "far";
+        }
+    }
+    assert!(reached_two_hops);
+}

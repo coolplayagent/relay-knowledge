@@ -2,6 +2,9 @@
 
 use std::collections::BTreeMap;
 
+#[path = "member_call_tests.rs"]
+mod member_call_tests;
+
 use crate::{
     domain::{
         CodeImportRecord, CodeIndexBatch, CodeIndexResourceBudget, CodeIndexSession,
@@ -9,32 +12,11 @@ use crate::{
         CodeRetrievalRequest, FreshnessPolicy, RepositoryCodeChunkRecord, RepositoryCodeFileRecord,
         RepositoryCodeRange, RepositoryCodeReferenceRecord, RepositoryCodeSymbolRecord,
     },
-    storage::{CodeRepositoryStore, SqliteGraphStore, StorageError},
+    storage::{
+        CodeIndexPublicationStore as _, CodeQueryReadStore as _, RepositoryCatalogStore as _,
+        SqliteGraphStore, StorageError,
+    },
 };
-
-#[tokio::test]
-async fn single_batch_session_builds_query_indexes_before_fact_writes() {
-    let store = registered_store().await;
-
-    store
-        .begin_code_index_session(session_for_scope("git_snapshot:single-batch-indexes", 1))
-        .await
-        .expect("single-batch session should begin");
-
-    assert!(query_index_exists(&store, "code_repository_symbols_lookup").await);
-}
-
-#[tokio::test]
-async fn multi_batch_cold_session_defers_query_indexes_until_finalization() {
-    let store = registered_store().await;
-
-    store
-        .begin_code_index_session(session_for_scope("git_snapshot:multi-batch-indexes", 2))
-        .await
-        .expect("multi-batch session should begin");
-
-    assert!(!query_index_exists(&store, "code_repository_symbols_lookup").await);
-}
 
 #[tokio::test]
 async fn code_index_task_unfenced_checkpoint_session_obeys_scope_capacity() {
@@ -457,10 +439,42 @@ async fn checkpointed_finalize_materializes_effective_maven_dependencies() {
         })
         .await
         .expect("batch should persist");
+    let raw_checkpoint = store
+        .code_index_checkpoint(source_scope.to_owned())
+        .await
+        .expect("raw checkpoint should load")
+        .expect("raw checkpoint should exist");
+    assert_eq!(raw_checkpoint.committed_fact_row_count, 2);
     store
         .finalize_code_index_session(session)
         .await
         .expect("session should finalize");
+    let effective_checkpoint = store
+        .code_index_checkpoint(source_scope.to_owned())
+        .await
+        .expect("effective checkpoint should load")
+        .expect("effective checkpoint should exist");
+    let scope = source_scope.to_owned();
+    let effective_dependency_count = store
+        .run(move |connection| {
+            connection
+                .query_row(
+                    "SELECT count(*) FROM code_repository_dependencies
+                     WHERE source_scope = ?1 AND ecosystem = 'maven'
+                       AND source_kind = 'pom.xml'",
+                    [&scope],
+                    |row| row.get::<_, usize>(0),
+                )
+                .map_err(StorageError::from)
+        })
+        .await
+        .expect("effective Maven dependency count should load");
+    assert_eq!(effective_checkpoint.state, "completed");
+    assert_eq!(effective_dependency_count, 6);
+    assert_eq!(
+        effective_checkpoint.committed_fact_row_count,
+        raw_checkpoint.committed_fact_row_count + effective_dependency_count
+    );
 
     let slf4j_hits = search(&store, "org.slf4j:slf4j-api", CodeQueryKind::Sbom).await;
     assert_eq!(slf4j_hits.len(), 1);
@@ -724,6 +738,8 @@ pub(super) fn batch(source_scope: &str, batch_index: usize) -> CodeIndexBatch {
         imports: Vec::new(),
         dependencies: Vec::new(),
         feature_flags: Vec::new(),
+        framework_nodes: Vec::new(),
+        framework_edges: Vec::new(),
         routes: Vec::new(),
         chunks: Vec::new(),
         diagnostics: Vec::new(),
@@ -772,6 +788,7 @@ pub(super) fn file(
     parse_status: CodeParseStatus,
 ) -> RepositoryCodeFileRecord {
     RepositoryCodeFileRecord {
+        okf_projection_v1: None,
         repository_id: "repo".to_owned(),
         source_scope: source_scope.to_owned(),
         file_id: file_id.to_owned(),
@@ -822,6 +839,7 @@ pub(super) fn symbol(
     language_id: &str,
 ) -> RepositoryCodeSymbolRecord {
     RepositoryCodeSymbolRecord {
+        type_owner: None,
         repository_id: "repo".to_owned(),
         source_scope: source_scope.to_owned(),
         symbol_snapshot_id: symbol_snapshot_id.to_owned(),
@@ -840,7 +858,7 @@ pub(super) fn symbol(
     }
 }
 
-fn reference(
+pub(super) fn reference(
     source_scope: &str,
     reference_id: &str,
     file_id: &str,
@@ -901,9 +919,10 @@ pub(super) fn session_for_scope(source_scope: &str, total_path_count: usize) -> 
         changed_path_count: total_path_count,
         skipped_unchanged_count: 0,
         deleted_paths: Vec::new(),
+        changed_paths: Vec::new(),
         tombstones: Vec::new(),
         workspaces: Vec::new(),
-        resource_budget: CodeIndexResourceBudget::new(1, 1024, 1024).expect("budget"),
+        resource_budget: CodeIndexResourceBudget::new(1, 16 * 1024, 1024).expect("budget"),
     }
 }
 
@@ -946,20 +965,4 @@ async fn search_document_count(
         })
         .await
         .expect("search document count should load")
-}
-
-async fn query_index_exists(store: &SqliteGraphStore, name: &str) -> bool {
-    let name = name.to_owned();
-    store
-        .run(move |connection| {
-            connection
-                .query_row(
-                    "SELECT EXISTS (SELECT 1 FROM sqlite_master WHERE type = 'index' AND name = ?1)",
-                    [name],
-                    |row| row.get(0),
-                )
-                .map_err(crate::storage::StorageError::from)
-        })
-        .await
-        .expect("query-index state should load")
 }

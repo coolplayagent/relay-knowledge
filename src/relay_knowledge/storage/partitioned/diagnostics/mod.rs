@@ -4,7 +4,7 @@ use std::collections::BTreeSet;
 use std::path::Path;
 
 use crate::paths::RuntimePaths;
-use crate::storage::sqlite::read_only_database_diagnostics;
+use crate::storage::sqlite::read_only_shard_diagnostics;
 use crate::storage::{
     GraphInspection, GraphStore, HealthStorageSnapshot, SqliteStorageDiagnostics, StorageError,
     StorageTopologySnapshot,
@@ -15,7 +15,36 @@ use super::{
     catalog::{catalog_has_active_repositories, catalog_topology_snapshot},
 };
 
+/// Retains an already validated control database handle for short health reads.
+#[derive(Debug)]
+pub struct SqliteTopologyReader {
+    connection: rusqlite::Connection,
+    paths: RuntimePaths,
+}
+
+impl SqliteTopologyReader {
+    /// Opens only at a validated storage boundary, on its blocking worker.
+    pub fn open(path: &Path, paths: RuntimePaths) -> Result<Self, StorageError> {
+        let connection = rusqlite::Connection::open_with_flags(
+            path,
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+        )?;
+        connection.busy_timeout(std::time::Duration::from_millis(50))?;
+        connection.execute_batch("PRAGMA query_only = ON")?;
+        Ok(Self { connection, paths })
+    }
+
+    /// Reads a consistent catalog snapshot without reopening a filesystem path.
+    pub fn snapshot(&mut self) -> Result<StorageTopologySnapshot, StorageError> {
+        let transaction = self.connection.transaction()?;
+        let snapshot = super::catalog::topology_from_connection(&transaction, &self.paths)?;
+        transaction.commit()?;
+        Ok(snapshot)
+    }
+}
+
 impl PartitionedSqliteKnowledgeStore {
+    /// Blocking probe; the async factory runs it on its SQLite worker.
     pub fn has_active_catalog(control_path: impl AsRef<Path>) -> Result<bool, StorageError> {
         catalog_has_active_repositories(control_path.as_ref())
     }
@@ -44,8 +73,28 @@ pub(super) async fn health_snapshot(
     store: &PartitionedSqliteKnowledgeStore,
     now_ms: u64,
 ) -> Result<HealthStorageSnapshot, StorageError> {
+    let shards = store.catalog.cached_health_shards().await?;
     let mut snapshot = store.control.health_snapshot(now_ms).await?;
-    snapshot.graph.sqlite = aggregate_sqlite_diagnostics(store, snapshot.graph.sqlite).await?;
+    snapshot.repository_code_totals = store
+        .control
+        .health_repository_totals(shards.iter().map(|(id, _)| id.clone()).collect())
+        .await?;
+    let mut aggregate = SqliteDiagnosticsAggregate::new();
+    aggregate.push("control", snapshot.graph.sqlite);
+    // Reuse shard handles whose first open enforces the account policy. Health
+    // must not rescan unrelated payloads or open diagnostic paths every poll.
+    for (repository_id, shard) in shards {
+        let label = format!("shard {repository_id}");
+        match shard.sqlite_diagnostics().await {
+            Ok(diagnostics) => aggregate.push(label, diagnostics),
+            Err(error) => aggregate.push_error(label, error),
+        }
+        super::totals::add_code_repository_totals(
+            &mut snapshot.repository_code_totals,
+            shard.health_repository_totals(Vec::new()).await?,
+        );
+    }
+    snapshot.graph.sqlite = aggregate.finish();
     Ok(snapshot)
 }
 
@@ -53,37 +102,25 @@ async fn aggregate_sqlite_diagnostics(
     store: &PartitionedSqliteKnowledgeStore,
     control_sqlite: SqliteStorageDiagnostics,
 ) -> Result<SqliteStorageDiagnostics, StorageError> {
+    let ids = store.catalog.diagnostic_repository_ids().await?;
+    let diagnostics = read_only_shard_diagnostics(store.catalog.paths.clone(), ids).await?;
     let mut aggregate = SqliteDiagnosticsAggregate::new();
     aggregate.push("control", control_sqlite);
-    for (repository_id, shard_path) in store.catalog.active_repository_database_paths().await? {
+    for (repository_id, result) in diagnostics {
         let label = format!("shard {repository_id}");
-        let diagnostics =
-            tokio::task::spawn_blocking(move || shard_sqlite_diagnostics(&shard_path)).await?;
-        match diagnostics {
-            Ok(diagnostics) => aggregate.push(format!("shard {repository_id}"), diagnostics),
+        match result {
+            Ok(diagnostics) => aggregate.push(label, diagnostics),
             Err(error) => aggregate.push_error(label, error),
         }
     }
     Ok(aggregate.finish())
 }
 
-fn shard_sqlite_diagnostics(shard_path: &Path) -> Result<SqliteStorageDiagnostics, StorageError> {
-    match std::fs::metadata(shard_path) {
-        Ok(_) => read_only_database_diagnostics(shard_path),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-            Err(StorageError::InvalidInput(format!(
-                "repository shard '{}' is missing",
-                shard_path.display()
-            )))
-        }
-        Err(error) => Err(error.into()),
-    }
-}
-
 struct SqliteDiagnosticsAggregate {
     journal_modes: BTreeSet<String>,
     wal_size_bytes: Option<u64>,
-    last_maintenance_at_ms: Option<u64>,
+    // Outer None means no databases observed; inner None means missing history.
+    last_maintenance_at_ms: Option<Option<u64>>,
     maintenance_errors: Vec<String>,
 }
 
@@ -105,9 +142,12 @@ impl SqliteDiagnosticsAggregate {
             (Some(left), Some(right)) => Some(left.saturating_add(right)),
             _ => None,
         };
-        self.last_maintenance_at_ms = self
-            .last_maintenance_at_ms
-            .max(diagnostics.last_maintenance_at_ms);
+        self.last_maintenance_at_ms = Some(match self.last_maintenance_at_ms {
+            None => diagnostics.last_maintenance_at_ms,
+            Some(previous) => previous
+                .zip(diagnostics.last_maintenance_at_ms)
+                .map(|(a, b)| a.min(b)),
+        });
         if let Some(error) = diagnostics.last_maintenance_error {
             self.maintenance_errors
                 .push(format!("{}: {error}", label.as_ref()));
@@ -116,6 +156,7 @@ impl SqliteDiagnosticsAggregate {
 
     fn push_error(&mut self, label: impl AsRef<str>, error: StorageError) {
         self.wal_size_bytes = None;
+        self.last_maintenance_at_ms = Some(None);
         self.maintenance_errors
             .push(format!("{}: {error}", label.as_ref()));
     }
@@ -132,7 +173,7 @@ impl SqliteDiagnosticsAggregate {
                 _ => "mixed".to_owned(),
             },
             wal_size_bytes: self.wal_size_bytes,
-            last_maintenance_at_ms: self.last_maintenance_at_ms,
+            last_maintenance_at_ms: self.last_maintenance_at_ms.flatten(),
             last_maintenance_error: (!self.maintenance_errors.is_empty())
                 .then(|| self.maintenance_errors.join("; ")),
         }

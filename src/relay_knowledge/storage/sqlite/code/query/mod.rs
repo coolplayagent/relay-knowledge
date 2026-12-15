@@ -58,19 +58,22 @@ use hybrid::planning::hybrid_query_prefers_chunk_first;
 #[cfg(test)]
 use hybrid::planning::query_language_scoped_workflow_surface_scopes;
 #[cfg(test)]
+use imports::path_context::import_target_symbol_query;
+#[cfg(test)]
 use imports::scoring::{
     import_public_dependency_surface_bonus, import_reexport_surface_penalty,
     import_self_implementation_penalty, import_source_path_query_overlap_bonus,
     import_surface_bonus, import_target_symbol_bonus,
 };
 use imports::search_imports;
-#[cfg(test)]
-use imports::targets::target_symbol_import_query;
 use references::search_references;
 use relevance::*;
 use routes::search_routes;
 use sbom::search_sbom;
-use symbols::{hybrid_symbol_query_can_answer_without_non_symbol_layers, search_symbols};
+use symbols::{
+    hybrid_symbol_query_can_answer_without_non_symbol_layers, search_rust_type_member,
+    search_symbols,
+};
 
 pub(super) fn search_code(
     connection: &mut Connection,
@@ -89,12 +92,11 @@ pub(super) fn search_code_scope(
     source_scope: &str,
     request: CodeRetrievalRequest,
 ) -> Result<Vec<CodeRetrievalHit>, StorageError> {
-    let status = super::status::repository_scope_status_by_source_scope(connection, source_scope)?
-        .ok_or_else(|| {
-            StorageError::InvalidInput(format!(
-                "code repository source scope '{source_scope}' is not indexed"
-            ))
-        })?;
+    let status = super::status::required_query_scope(
+        connection,
+        source_scope,
+        &request.repository.ref_selector,
+    )?;
 
     match retry_code_search_operation(|| search_code_with_status(connection, &status, &request)) {
         Ok(hits) => Ok(hits),
@@ -115,6 +117,9 @@ fn search_code_with_status(
     }
     if request.code_query_kind == CodeQueryKind::Sbom {
         return search_sbom(connection, status, request);
+    }
+    if let Some((owner, member)) = request.rust_type_member() {
+        return search_rust_type_member(connection, status, request, owner, member);
     }
     let mut hits = Vec::new();
     let mut searched_chunks = false;
@@ -235,7 +240,12 @@ fn search_code_with_status(
         hits.extend(search_references(connection, status, request)?);
     }
     if references_query_needs_chunk_fallback(request, &hits) {
-        hits.extend(search_chunks(connection, status, request)?);
+        let chunk_hits = search_chunks(connection, status, request);
+        if let Some(partial_hits) =
+            append_hits_or_return_partial_on_search_outage(&mut hits, request, chunk_hits)?
+        {
+            return Ok(partial_hits);
+        }
     }
     if matches!(
         request.code_query_kind,

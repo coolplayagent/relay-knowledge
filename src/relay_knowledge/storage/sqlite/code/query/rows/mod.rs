@@ -2,7 +2,13 @@
 
 use crate::domain::RepositoryCodeRange;
 
+pub(super) struct SymbolOwner {
+    pub(super) hint: String,
+    pub(super) state: String,
+}
+
 pub(super) struct SymbolRow {
+    pub(super) owner: Option<SymbolOwner>,
     pub(super) symbol_snapshot_id: String,
     pub(super) canonical_symbol_id: String,
     pub(super) file_id: String,
@@ -39,6 +45,7 @@ pub(super) struct ReferenceRow {
 }
 
 pub(super) struct CallRow {
+    pub(super) byte_range: Option<RepositoryCodeRange>,
     pub(super) file_id: String,
     pub(super) path: String,
     pub(super) language_id: String,
@@ -75,6 +82,7 @@ pub(super) struct ImportRow {
     pub(super) confidence_basis_points: u16,
     pub(super) confidence_tier: String,
     pub(super) is_generated: bool,
+    pub(super) source_line_count: usize,
 }
 
 pub(super) struct DependencyRow {

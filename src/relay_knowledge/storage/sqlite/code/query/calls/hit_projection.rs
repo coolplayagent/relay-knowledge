@@ -24,14 +24,22 @@ use super::{
     counts::{caller_target_call_counts, caller_target_call_key},
     display::{call_display_name, inferred_caller_name_from_excerpt},
     execution_order::{callee_execution_order, callee_execution_order_bonus},
+    identity_query::CallIdentityQuery,
     site_scoring::exact_caller_named_receiver_member_call_bonus,
     target_ranking::{exact_local_binding_bonus, high_confidence_inferred_target_bonus},
 };
+
+pub(super) enum CallProjection<'a> {
+    Standard,
+    ClassMember,
+    Supplement(&'a CallIdentityQuery),
+}
 
 pub(super) fn call_rows_to_hits(
     status: &CodeRepositoryStatus,
     request: &CodeRetrievalRequest,
     rows: Vec<CallRow>,
+    projection: CallProjection<'_>,
 ) -> Vec<CodeRetrievalHit> {
     let query = request.query.as_str();
     let score_query = ScoreQuery::new(query);
@@ -106,6 +114,13 @@ pub(super) fn call_rows_to_hits(
                     ),
                 ),
             };
+            // A structured class/member match remains evidence even when the
+            // method's name or display signature does not repeat its owner.
+            let base_score = if matches!(projection, CallProjection::ClassMember) {
+                base_score.max(4.0)
+            } else {
+                base_score
+            };
             let source_path_bonus = call_site_source_path_bonus(
                 base_score,
                 &row.path,
@@ -121,12 +136,30 @@ pub(super) fn call_rows_to_hits(
                 request,
                 query_has_example_intent,
             );
-            let repeated_site_bonus =
-                if test_path_penalty >= 0.0 && (source_path_bonus > 0.0 || query_has_test_intent) {
-                    repeated_call_site_bonus(base_score, caller_target_call_count, request)
-                } else {
-                    0.0
-                };
+            let caller_has_test_context = caller_test_context_penalty(
+                base_score,
+                row.caller_name.as_deref(),
+                row.caller_canonical_symbol_id.as_deref(),
+                request,
+                query_has_test_intent,
+            ) < 0.0;
+            let repeated_site_bonus = if test_path_penalty >= 0.0
+                && !caller_has_test_context
+                && (source_path_bonus > 0.0 || query_has_test_intent)
+            {
+                repeated_call_site_bonus(base_score, caller_target_call_count, request)
+            } else {
+                0.0
+            };
+            let inferred_target_bonus = high_confidence_inferred_target_bonus(
+                base_score,
+                query,
+                &row.callee_name,
+                target_hint,
+                &row.resolution_state,
+                row.confidence_basis_points,
+                request,
+            );
             let score = base_score
                 + scoped_identity_bonus
                 + directional_call_context_bonus(
@@ -160,15 +193,7 @@ pub(super) fn call_rows_to_hits(
                     request,
                     call_site_query_intent,
                 )
-                + high_confidence_inferred_target_bonus(
-                    base_score,
-                    query,
-                    &row.callee_name,
-                    target_hint,
-                    &row.resolution_state,
-                    row.confidence_basis_points,
-                    request,
-                )
+                + inferred_target_bonus
                 + exact_local_binding_bonus(base_score, &row.confidence_tier, request)
                 + same_named_caller_penalty(row.caller_name.as_deref(), &row.callee_name, request)
                 + caller_context_density_bonus(
@@ -190,14 +215,39 @@ pub(super) fn call_rows_to_hits(
                 + repeated_site_bonus
                 + callee_related_name_bonus(query, &row.callee_name, request);
             let score = score + source_path_bonus + test_path_penalty + example_path_penalty;
+            let score = score
+                + caller_test_context_penalty(
+                    score,
+                    row.caller_name.as_deref(),
+                    row.caller_canonical_symbol_id.as_deref(),
+                    request,
+                    query_has_test_intent,
+                );
             (score > 0.0).then(|| {
-                let line_range = call_result_line_range(request.code_query_kind, &row);
+                let mut score =
+                    score + 1.25 + call_edge_confidence_bonus(row.confidence_basis_points);
+                // An edge can be reliable and still name a different endpoint.
+                // Keep lexical recall for signature and name fragments without
+                // letting the unrelated edge's bonuses displace a direct match.
+                if let CallProjection::Supplement(identity) = projection
+                    && !identity.matches_row(&row)
+                    && inferred_target_bonus == 0.0
+                    && base_score > 0.0
+                {
+                    score = score.min(base_score);
+                }
+                let line_range = if matches!(projection, CallProjection::ClassMember) {
+                    row.line_range.clone()
+                } else {
+                    call_result_line_range(request.code_query_kind, &row)
+                };
                 let caller = call_display_name(
                     row.caller_name.as_deref(),
                     row.caller_canonical_symbol_id.as_deref(),
                 )
                 .or_else(|| inferred_caller_name_from_excerpt(row.caller_excerpt.as_deref()))
                 .unwrap_or_else(|| "<module>".to_owned());
+                let resolved_callee = row.callee_symbol_snapshot_id.is_some();
                 let (symbol_snapshot_id, canonical_symbol_id) =
                     if request.code_query_kind == CodeQueryKind::Callees {
                         (
@@ -210,31 +260,37 @@ pub(super) fn call_rows_to_hits(
                             row.caller_canonical_symbol_id,
                         )
                     };
+                let display_callee = if resolved_callee {
+                    row.callee_name.as_str()
+                } else {
+                    row.target_hint.as_deref().unwrap_or(&row.callee_name)
+                };
+                let excerpt = if request.code_query_kind == CodeQueryKind::Callees {
+                    callee_excerpt(
+                        row.caller_excerpt.as_deref(),
+                        row.callee_excerpt.as_deref(),
+                        &caller,
+                        display_callee,
+                    )
+                } else {
+                    call_excerpt(row.caller_excerpt.as_deref(), &caller, display_callee)
+                };
                 hit_from_parts(
                     status,
                     HitParts {
                         path: row.path,
                         language_id: row.language_id,
-                        byte_range: RepositoryCodeRange { start: 0, end: 0 },
+                        byte_range: row
+                            .byte_range
+                            .unwrap_or(RepositoryCodeRange { start: 0, end: 0 }),
                         line_range,
                         symbol_snapshot_id,
                         canonical_symbol_id,
                         file_id: Some(row.file_id),
                         retrieval_layers: vec![CodeRetrievalLayer::CallGraph],
-                        score: score
-                            + 1.25
-                            + call_edge_confidence_bonus(row.confidence_basis_points),
+                        score,
                         is_generated: row.is_generated,
-                        excerpt: if request.code_query_kind == CodeQueryKind::Callees {
-                            callee_excerpt(
-                                row.caller_excerpt.as_deref(),
-                                row.callee_excerpt.as_deref(),
-                                &caller,
-                                &row.callee_name,
-                            )
-                        } else {
-                            call_excerpt(row.caller_excerpt.as_deref(), &caller, &row.callee_name)
-                        },
+                        excerpt,
                         degraded_reason: None,
                         edge_kind: Some("call".to_owned()),
                         edge_resolution_state: Some(row.resolution_state),

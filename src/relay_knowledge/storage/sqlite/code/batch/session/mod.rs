@@ -2,15 +2,20 @@
 
 use rusqlite::{Connection, OptionalExtension, Transaction, params};
 
-use super::super::{
-    cleanup::{count_code_rows, delete_scope_index},
-    lifecycle::commit_scope,
-    report, status, workspace,
-};
+use super::super::{cleanup::delete_scope_index, lifecycle::commit_scope};
 use super::{checkpoint, finalize};
 use crate::{
-    domain::{CodeIndexCheckpoint, CodeIndexProgressSummary, CodeIndexSession, CodeIndexSummary},
+    domain::{CodeIndexCheckpoint, CodeIndexResumeStage, CodeIndexSession},
     storage::StorageError,
+};
+
+mod finalization;
+mod reference_resolution;
+
+#[cfg(test)]
+use finalization::finalization_phase_pending;
+pub(in crate::storage::sqlite::code) use finalization::{
+    CodeIndexFinalizationAdvance, advance_session, advance_session_with_fence,
 };
 
 #[cfg(test)]
@@ -21,11 +26,27 @@ mod tests;
 #[path = "checkpoint_batch_tests.rs"]
 mod checkpoint_batch_tests;
 
+#[cfg(test)]
+#[path = "publication_barrier_tests.rs"]
+mod publication_barrier_tests;
+
+#[cfg(test)]
+#[path = "phase_resume_tests.rs"]
+mod phase_resume_tests;
+
+#[cfg(test)]
+#[path = "query_index_policy_tests.rs"]
+mod query_index_policy_tests;
+
+#[cfg(test)]
+#[path = "reference_resolution_page_tests.rs"]
+mod reference_resolution_page_tests;
+
 pub(in super::super) fn begin_session(
     connection: &mut Connection,
     session: CodeIndexSession,
 ) -> Result<CodeIndexCheckpoint, StorageError> {
-    begin_session_with_fence(connection, session, None)
+    begin_session_with_policy(connection, session, CheckpointExpectation::Unchecked, None)
 }
 
 pub(in super::super) fn begin_session_with_fence(
@@ -33,37 +54,174 @@ pub(in super::super) fn begin_session_with_fence(
     session: CodeIndexSession,
     fence: Option<&super::super::lifecycle::publication_fence::PublicationFenceGuard>,
 ) -> Result<CodeIndexCheckpoint, StorageError> {
+    begin_session_with_policy(connection, session, CheckpointExpectation::Unchecked, fence)
+}
+
+pub(in super::super) fn begin_session_at_checkpoint(
+    connection: &mut Connection,
+    session: CodeIndexSession,
+    expected_checkpoint: Option<CodeIndexCheckpoint>,
+) -> Result<CodeIndexCheckpoint, StorageError> {
+    begin_session_with_policy(
+        connection,
+        session,
+        CheckpointExpectation::Exact(Box::new(expected_checkpoint)),
+        None,
+    )
+}
+
+pub(in super::super) fn begin_session_at_checkpoint_with_fence(
+    connection: &mut Connection,
+    session: CodeIndexSession,
+    expected_checkpoint: Option<CodeIndexCheckpoint>,
+    fence: Option<&super::super::lifecycle::publication_fence::PublicationFenceGuard>,
+) -> Result<CodeIndexCheckpoint, StorageError> {
+    begin_session_with_policy(
+        connection,
+        session,
+        CheckpointExpectation::Exact(Box::new(expected_checkpoint)),
+        fence,
+    )
+}
+
+pub(in crate::storage::sqlite::code) fn materialize_partitioned_completed_checkpoint(
+    connection: &mut Connection,
+    expected: CodeIndexCheckpoint,
+    fence: Option<&super::super::lifecycle::publication_fence::PublicationFenceGuard>,
+) -> Result<CodeIndexCheckpoint, StorageError> {
+    if expected.state != finalize::phases::PARTITIONED_PUBLISH {
+        return Err(StorageError::Invariant(format!(
+            "partitioned checkpoint '{}' is not awaiting catalog publication",
+            expected.source_scope
+        )));
+    }
     if let Some(fence) = fence {
-        fence.validate_repository(&session.repository_id)?;
+        fence.validate_repository(&expected.repository_id)?;
     }
     super::super::super::connection_runtime::retry::retry_sqlite_transient(|| {
-        begin_session_once(connection, &session, fence)
+        materialize_partitioned_completed_checkpoint_once(connection, &expected, fence)
     })
 }
 
-pub(in super::super) fn finalize_session(
+pub(in crate::storage::sqlite::code) fn reopen_completed_checkpoint_for_partitioned_repair(
     connection: &mut Connection,
-    session: CodeIndexSession,
-) -> Result<CodeIndexSummary, StorageError> {
-    finalize_session_with_fence(connection, session, None)
+    expected: CodeIndexCheckpoint,
+    fence: &super::super::lifecycle::publication_fence::PublicationFenceGuard,
+) -> Result<CodeIndexCheckpoint, StorageError> {
+    if expected.state != "completed" {
+        return Err(StorageError::Invariant(format!(
+            "partitioned checkpoint '{}' is not a completed repair candidate",
+            expected.source_scope
+        )));
+    }
+    fence.validate_repository(&expected.repository_id)?;
+    super::super::super::connection_runtime::retry::retry_sqlite_transient(|| {
+        let transaction = connection.transaction()?;
+        let actual = checkpoint::load_optional(&transaction, &expected.source_scope)?;
+        if actual.as_ref() != Some(&expected) {
+            return Err(StorageError::Invariant(format!(
+                "partitioned checkpoint for scope '{}' changed before repair reopening",
+                expected.source_scope
+            )));
+        }
+        fence.validate_target_scope(&transaction, &expected.source_scope)?;
+        fence.validate(&transaction)?;
+        fence.validate_partitioned_staged_scope(
+            &transaction,
+            &expected.repository_id,
+            &expected.source_scope,
+        )?;
+        let retain_incremental_receipt = expected
+            .incremental_summary
+            .as_ref()
+            .is_some_and(|receipt| receipt.task_id == fence.task_id());
+        let changed = transaction.execute(
+            "UPDATE code_repository_index_checkpoints
+             SET state = ?2,
+                 incremental_summary_json = CASE
+                     WHEN ?3 THEN incremental_summary_json ELSE NULL
+                 END
+             WHERE source_scope = ?1 AND state = 'completed'",
+            params![
+                expected.source_scope,
+                finalize::phases::PARTITIONED_PUBLISH,
+                retain_incremental_receipt,
+            ],
+        )?;
+        if changed != 1 {
+            return Err(StorageError::Invariant(format!(
+                "partitioned checkpoint for scope '{}' was not reopened exactly once",
+                expected.source_scope
+            )));
+        }
+        fence.validate_target_scope(&transaction, &expected.source_scope)?;
+        fence.validate(&transaction)?;
+        transaction.commit()?;
+        checkpoint::load(connection, &expected.source_scope)
+    })
 }
 
-pub(in super::super) fn finalize_session_with_fence(
+fn materialize_partitioned_completed_checkpoint_once(
+    connection: &mut Connection,
+    expected: &CodeIndexCheckpoint,
+    fence: Option<&super::super::lifecycle::publication_fence::PublicationFenceGuard>,
+) -> Result<CodeIndexCheckpoint, StorageError> {
+    let transaction = connection.transaction()?;
+    let actual = checkpoint::load_optional(&transaction, &expected.source_scope)?;
+    if actual.as_ref() != Some(expected) {
+        return Err(StorageError::Invariant(format!(
+            "partitioned checkpoint for scope '{}' changed before completed-state materialization",
+            expected.source_scope
+        )));
+    }
+    if let Some(fence) = fence {
+        fence.validate_target_scope(&transaction, &expected.source_scope)?;
+        fence.validate(&transaction)?;
+    }
+    let changed = transaction.execute(
+        "UPDATE code_repository_index_checkpoints
+         SET state = 'completed'
+         WHERE source_scope = ?1 AND state = ?2",
+        params![expected.source_scope, finalize::phases::PARTITIONED_PUBLISH],
+    )?;
+    if changed != 1 {
+        return Err(StorageError::Invariant(format!(
+            "partitioned checkpoint for scope '{}' was not materialized exactly once",
+            expected.source_scope
+        )));
+    }
+    if let Some(fence) = fence {
+        fence.validate_target_scope(&transaction, &expected.source_scope)?;
+        fence.validate(&transaction)?;
+    }
+    transaction.commit()?;
+
+    checkpoint::load(connection, &expected.source_scope)
+}
+
+enum CheckpointExpectation {
+    Unchecked,
+    Exact(Box<Option<CodeIndexCheckpoint>>),
+}
+
+fn begin_session_with_policy(
     connection: &mut Connection,
     session: CodeIndexSession,
+    checkpoint_expectation: CheckpointExpectation,
     fence: Option<&super::super::lifecycle::publication_fence::PublicationFenceGuard>,
-) -> Result<CodeIndexSummary, StorageError> {
+) -> Result<CodeIndexCheckpoint, StorageError> {
     if let Some(fence) = fence {
         fence.validate_repository(&session.repository_id)?;
     }
     super::super::super::connection_runtime::retry::retry_sqlite_transient(|| {
-        finalize_session_once(connection, &session, fence)
+        begin_session_once(connection, &session, &checkpoint_expectation, fence)
     })
 }
 
 fn begin_session_once(
     connection: &mut Connection,
     session: &CodeIndexSession,
+    checkpoint_expectation: &CheckpointExpectation,
     fence: Option<&super::super::lifecycle::publication_fence::PublicationFenceGuard>,
 ) -> Result<CodeIndexCheckpoint, StorageError> {
     if !session.full_replace {
@@ -74,25 +232,30 @@ fn begin_session_once(
 
     let transaction = connection.transaction()?;
     super::super::tasks::retention_gc::reject_retiring_scope(&transaction, &session.source_scope)?;
-    if fence.is_none() {
+    validate_checkpoint_expectation(&transaction, session, checkpoint_expectation)?;
+    let resume = checkpoint_resume(&transaction, session)?;
+    if let Some(fence) = fence {
+        fence.bind_local_source_session(&transaction, session)?;
+        fence.validate_target_scope(&transaction, &session.source_scope)?;
+        fence.validate(&transaction)?;
+        if matches!(
+            resume,
+            CodeIndexResumeStage::Restart | CodeIndexResumeStage::Batches
+        ) {
+            super::super::publication::reject_fenced_active_scope_rebuild(
+                &transaction,
+                &session.repository_id,
+                &session.source_scope,
+            )?;
+        }
+    } else {
         super::super::tasks::enforce_unfenced_target(
             &transaction,
             &session.repository_id,
             &session.source_scope,
         )?;
     }
-    let resumable = transaction
-        .query_row(
-            "SELECT committed_file_count FROM code_repository_index_checkpoints WHERE source_scope = ?1 AND state = 'indexing'",
-            params![session.source_scope],
-            |row| row.get::<_, u64>(0),
-        )
-        .optional()?
-        .is_some_and(|committed_file_count| committed_file_count > 0);
-    if session.total_path_count <= session.resource_budget.max_files_per_batch {
-        super::super::schema::ensure_code_query_indexes(&transaction)?;
-    }
-    if !resumable {
+    if resume == CodeIndexResumeStage::Restart {
         delete_scope_index(&transaction, &session.source_scope)?;
         transaction.execute(
             "DELETE FROM code_repository_index_batch_staging WHERE source_scope = ?1",
@@ -102,21 +265,29 @@ fn begin_session_once(
             "DELETE FROM code_repository_index_checkpoints WHERE source_scope = ?1",
             params![session.source_scope],
         )?;
+        super::super::schema::prepare_restart_query_indexes(&transaction)?;
     }
-    commit_scope::preserve_existing_scope_commit(
-        &transaction,
-        &session.repository_id,
-        &session.source_scope,
-    )?;
-    transaction.execute(
-        "
-        UPDATE code_repositories
-        SET state = 'indexing', stale = 1, degraded_reason = NULL
-        WHERE repository_id = ?1
-        ",
-        params![session.repository_id],
-    )?;
-    if !resumable {
+    if resume == CodeIndexResumeStage::Restart {
+        commit_scope::preserve_existing_scope_commit(
+            &transaction,
+            &session.repository_id,
+            &session.source_scope,
+        )?;
+    }
+    if matches!(
+        resume,
+        CodeIndexResumeStage::Restart | CodeIndexResumeStage::Batches
+    ) {
+        transaction.execute(
+            "
+            UPDATE code_repositories
+            SET state = 'indexing', stale = 1, degraded_reason = NULL
+            WHERE repository_id = ?1
+            ",
+            params![session.repository_id],
+        )?;
+    }
+    if resume == CodeIndexResumeStage::Restart {
         checkpoint::insert(&transaction, session, "indexing", None)?;
     }
     if let Some(fence) = fence {
@@ -128,279 +299,219 @@ fn begin_session_once(
     checkpoint::load(connection, &session.source_scope)
 }
 
-fn finalize_session_once(
-    connection: &mut Connection,
-    session: &CodeIndexSession,
-    fence: Option<&super::super::lifecycle::publication_fence::PublicationFenceGuard>,
-) -> Result<CodeIndexSummary, StorageError> {
-    run_finalize_phase(
-        connection,
-        &session.source_scope,
-        finalize::phases::BUILD_QUERY_INDEXES,
-        fence,
-        |transaction| super::super::schema::ensure_code_query_indexes(transaction),
-    )?;
-    run_finalize_phase(
-        connection,
-        &session.source_scope,
-        finalize::phases::RESOLVE_REFERENCES,
-        fence,
-        |transaction| finalize::phases::resolve_references(transaction, &session.source_scope),
-    )?;
-    let mut symbol_cache = finalize::phases::FinalizeSymbolCache::default();
-    run_finalize_phase(
-        connection,
-        &session.source_scope,
-        finalize::phases::RESOLVE_IMPORTS,
-        fence,
-        |transaction| {
-            finalize::phases::resolve_imports(transaction, &session.source_scope, &mut symbol_cache)
-        },
-    )?;
-    run_finalize_phase(
-        connection,
-        &session.source_scope,
-        finalize::phases::RESOLVE_CALL_TARGETS,
-        fence,
-        |transaction| finalize::phases::resolve_call_targets(transaction, &session.source_scope),
-    )?;
-    run_finalize_phase(
-        connection,
-        &session.source_scope,
-        finalize::phases::REFRESH_DEPENDENCIES,
-        fence,
-        |transaction| {
-            finalize::phases::refresh_dependencies(
-                transaction,
-                &session.source_scope,
-                &session.language_filters,
-            )
-        },
-    )?;
-    run_finalize_phase(
-        connection,
-        &session.source_scope,
-        finalize::phases::REBUILD_REFERENCE_SEARCH,
-        fence,
-        |transaction| {
-            finalize::phases::rebuild_reference_search(transaction, &session.source_scope)
-        },
-    )?;
-    run_finalize_phase(
-        connection,
-        &session.source_scope,
-        finalize::phases::REBUILD_CALLS,
-        fence,
-        |transaction| {
-            finalize::phases::rebuild_calls(
-                transaction,
-                &session.source_scope,
-                &session.repository_id,
-                &mut symbol_cache,
-            )
-        },
-    )?;
-    let transaction = connection.transaction()?;
-    checkpoint::mark_state_in_transaction(
-        &transaction,
-        &session.source_scope,
-        finalize::phases::PUBLISH_SCOPE,
-    )?;
-    publish_repository_scope(&transaction, session)?;
-    checkpoint::mark_state_in_transaction(
-        &transaction,
-        &session.source_scope,
-        finalize::phases::RESOLVE_WORKSPACE_IMPORTS,
-    )?;
-    workspace::resolve_workspace_imports(
-        &transaction,
-        &session.workspaces,
-        &session.repository_id,
-        &session.source_scope,
-    )?;
-    checkpoint::mark_completed(&transaction, &session.source_scope)?;
-    if let Some(fence) = fence {
-        fence.validate_target_scope(&transaction, &session.source_scope)?;
-        fence.validate(&transaction)?;
-    }
-    transaction.commit()?;
-
-    build_summary(connection, session)
-}
-
-fn run_finalize_phase(
-    connection: &mut Connection,
-    source_scope: &str,
-    state: &str,
-    fence: Option<&super::super::lifecycle::publication_fence::PublicationFenceGuard>,
-    operation: impl FnOnce(&Transaction<'_>) -> Result<(), StorageError>,
-) -> Result<(), StorageError> {
-    let transaction = connection.transaction()?;
-    checkpoint::mark_state_in_transaction(&transaction, source_scope, state)?;
-    operation(&transaction)?;
-    if let Some(fence) = fence {
-        fence.validate_target_scope(&transaction, source_scope)?;
-        fence.validate(&transaction)?;
-    }
-    transaction.commit()?;
-
-    Ok(())
-}
-
-fn publish_repository_scope(
+fn validate_checkpoint_expectation(
     transaction: &Transaction<'_>,
     session: &CodeIndexSession,
+    expectation: &CheckpointExpectation,
 ) -> Result<(), StorageError> {
-    for tombstone in &session.tombstones {
-        transaction.execute(
-            "
-            INSERT OR REPLACE INTO code_repository_path_tombstones
-                (repository_id, source_scope, old_path, new_path, base_ref, head_ref)
-            VALUES (?1, ?2, ?3, ?4, ?5, ?6)
-            ",
-            params![
-                tombstone.repository_id,
-                tombstone.source_scope,
-                tombstone.old_path,
-                tombstone.new_path,
-                tombstone.base_ref,
-                tombstone.head_ref,
-            ],
-        )?;
+    let CheckpointExpectation::Exact(expected) = expectation else {
+        return Ok(());
+    };
+    let actual = checkpoint::load_optional(transaction, &session.source_scope)?;
+    if actual.as_ref() == expected.as_ref().as_ref() {
+        return Ok(());
     }
-    let file_count = count_code_rows(transaction, "code_repository_files", &session.source_scope)?;
-    let symbol_count = count_code_rows(
-        transaction,
-        "code_repository_symbols",
-        &session.source_scope,
-    )?;
-    let reference_count = count_code_rows(
-        transaction,
-        "code_repository_references",
-        &session.source_scope,
-    )?;
-    let chunk_count =
-        count_code_rows(transaction, "code_repository_chunks", &session.source_scope)?;
-    let degraded_file_count = count_code_rows(
-        transaction,
-        "code_repository_file_diagnostics",
-        &session.source_scope,
-    )?;
-    let degraded_reason = (degraded_file_count > 0)
-        .then(|| format!("{degraded_file_count} file(s) degraded during code indexing"));
-    transaction.execute(
-        "
-        INSERT INTO code_repository_scopes (
-            source_scope, repository_id, resolved_commit_sha, tree_hash,
-            path_filters_json, language_filters_json, indexed_file_count,
-            symbol_count, reference_count, chunk_count, stale, degraded_reason
-        )
-        VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, 0, ?11)
-        ON CONFLICT(source_scope) DO UPDATE SET
-            repository_id = excluded.repository_id,
-            resolved_commit_sha = excluded.resolved_commit_sha,
-            tree_hash = excluded.tree_hash,
-            path_filters_json = excluded.path_filters_json,
-            language_filters_json = excluded.language_filters_json,
-            indexed_file_count = excluded.indexed_file_count,
-            symbol_count = excluded.symbol_count,
-            reference_count = excluded.reference_count,
-            chunk_count = excluded.chunk_count,
-            stale = 0,
-            degraded_reason = excluded.degraded_reason
-        ",
-        params![
-            session.source_scope,
-            session.repository_id,
-            session.resolved_commit_sha,
-            session.tree_hash,
-            checkpoint::serialize_json(&session.path_filters)?,
-            checkpoint::serialize_json(&session.language_filters)?,
-            file_count,
-            symbol_count,
-            reference_count,
-            chunk_count,
-            degraded_reason,
-        ],
-    )?;
-    commit_scope::record(
-        transaction,
-        &session.repository_id,
-        &session.resolved_commit_sha,
-        &session.source_scope,
-    )?;
-    transaction.execute(
-        "
-        UPDATE code_repositories
-        SET last_indexed_scope_id = ?2,
-            last_indexed_commit = ?3,
-            tree_hash = ?4,
-            state = 'fresh',
-            indexed_file_count = ?5,
-            symbol_count = ?6,
-            reference_count = ?7,
-            chunk_count = ?8,
-            stale = 0,
-            degraded_reason = ?9
-        WHERE repository_id = ?1
-        ",
-        params![
-            session.repository_id,
-            session.source_scope,
-            session.resolved_commit_sha,
-            session.tree_hash,
-            file_count,
-            symbol_count,
-            reference_count,
-            chunk_count,
-            degraded_reason,
-        ],
-    )?;
 
-    Ok(())
+    Err(StorageError::Invariant(format!(
+        "checkpoint for scope '{}' changed after read-only plan validation",
+        session.source_scope
+    )))
 }
 
-fn build_summary(
-    connection: &mut Connection,
-    session: &CodeIndexSession,
-) -> Result<CodeIndexSummary, StorageError> {
-    let status =
-        status::repository_status(connection, &session.repository_id)?.ok_or_else(|| {
-            StorageError::InvalidInput("code repository status is missing after index".to_owned())
-        })?;
-    let checkpoint = checkpoint::load(connection, &session.source_scope)?;
-    let sqlite_write_count = checkpoint::count_scope_rows(connection, &session.source_scope)?;
-    let symbol_generation_counts =
-        report::scope_symbol_generation_counts(connection, &session.source_scope)?;
-    let degraded_file_count =
-        checkpoint::count_scope_diagnostics(connection, status.last_indexed_scope_id.as_deref())?;
+struct CheckpointResumeRecord {
+    processed_path_count: usize,
+    state: String,
+    total_path_count: usize,
+    parsed_file_count: usize,
+    committed_file_count: usize,
+    committed_reference_count: usize,
+    batch_count: usize,
+    last_path: Option<String>,
+    resource_budget: crate::domain::CodeIndexResourceBudget,
+    incremental_summary: Option<crate::domain::CodeIncrementalSummaryReceipt>,
+    content_identity_matches: bool,
+    identity_matches: bool,
+}
 
-    Ok(CodeIndexSummary {
-        repository_id: session.repository_id.clone(),
-        source_scope: session.source_scope.clone(),
-        base_resolved_commit_sha: session.base_resolved_commit_sha.clone(),
-        resolved_commit_sha: session.resolved_commit_sha.clone(),
-        tree_hash: session.tree_hash.clone(),
-        indexed_file_count: status.indexed_file_count,
-        changed_path_count: session.changed_path_count,
-        skipped_unchanged_count: session.skipped_unchanged_count,
-        deleted_path_count: session.deleted_paths.len(),
-        symbol_count: status.symbol_count,
-        handwritten_symbol_count: symbol_generation_counts.handwritten,
-        generated_symbol_count: symbol_generation_counts.generated,
-        reference_count: status.reference_count,
-        chunk_count: status.chunk_count,
-        degraded_file_count,
-        progress: CodeIndexProgressSummary {
-            git_file_count: session.total_path_count,
-            blob_read_count: checkpoint.committed_file_count,
-            parsed_file_count: checkpoint.parsed_file_count,
-            sqlite_write_count,
-            skipped_file_count: session.skipped_unchanged_count,
-            degraded_file_count,
-            batch_count: checkpoint.batch_count,
-            checkpoint_file_count: checkpoint.committed_file_count,
-            resource_budget: session.resource_budget,
-        },
-    })
+fn checkpoint_resume(
+    connection: &Connection,
+    session: &CodeIndexSession,
+) -> Result<CodeIndexResumeStage, StorageError> {
+    let Some(persisted) = load_checkpoint_resume_record(connection, session)? else {
+        return Ok(CodeIndexResumeStage::Restart);
+    };
+    let completed_commit_alias_restart = persisted.state == "completed"
+        && persisted.content_identity_matches
+        && !persisted.identity_matches;
+    if !persisted.identity_matches && !completed_commit_alias_restart {
+        return Err(checkpoint_identity_error(session));
+    }
+    let stage = validate_checkpoint_resume_record(&persisted, session)?;
+    if completed_commit_alias_restart {
+        return Ok(CodeIndexResumeStage::Restart);
+    }
+    Ok(stage)
+}
+
+fn load_checkpoint_resume_record(
+    connection: &Connection,
+    session: &CodeIndexSession,
+) -> Result<Option<CheckpointResumeRecord>, StorageError> {
+    let persisted = connection
+        .query_row(
+            "
+            SELECT repository_id, state, resolved_commit_sha, tree_hash,
+                   path_filters_json, language_filters_json, total_path_count,
+                   parsed_file_count, committed_file_count, committed_reference_count,
+                   batch_count, last_path,
+                   resource_budget_json, incremental_summary_json, processed_path_count
+            FROM code_repository_index_checkpoints
+            WHERE source_scope = ?1
+            ",
+            params![session.source_scope],
+            |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, String>(2)?,
+                    row.get::<_, String>(3)?,
+                    row.get::<_, String>(4)?,
+                    row.get::<_, String>(5)?,
+                    row.get::<_, usize>(6)?,
+                    row.get::<_, usize>(7)?,
+                    row.get::<_, usize>(8)?,
+                    row.get::<_, usize>(9)?,
+                    row.get::<_, usize>(10)?,
+                    row.get::<_, Option<String>>(11)?,
+                    row.get::<_, String>(12)?,
+                    row.get::<_, Option<String>>(13)?,
+                    row.get::<_, usize>(14)?,
+                ))
+            },
+        )
+        .optional()?;
+    let Some((
+        repository_id,
+        state,
+        commit,
+        tree,
+        paths,
+        languages,
+        total,
+        parsed,
+        committed,
+        committed_references,
+        batches,
+        last_path,
+        resource_budget_json,
+        incremental_summary_json,
+        processed_path_count,
+    )) = persisted
+    else {
+        return Ok(None);
+    };
+    let resource_budget = serde_json::from_str(&resource_budget_json).map_err(|error| {
+        StorageError::Invariant(format!(
+            "code index checkpoint '{}' has an invalid resource budget: {error}",
+            session.source_scope
+        ))
+    })?;
+    let incremental_summary =
+        super::super::checkpoint_receipt::decode(incremental_summary_json, 13, resource_budget)
+            .map_err(|error| {
+                StorageError::Invariant(format!(
+                    "code index checkpoint '{}' has an invalid incremental receipt: {error}",
+                    session.source_scope
+                ))
+            })?;
+    let content_identity_matches = repository_id == session.repository_id
+        && tree == session.tree_hash
+        && paths == checkpoint::serialize_json(&session.path_filters)?
+        && languages == checkpoint::serialize_json(&session.language_filters)?
+        && total == session.total_path_count;
+    let identity_matches = content_identity_matches && commit == session.resolved_commit_sha;
+    Ok(Some(CheckpointResumeRecord {
+        processed_path_count,
+        state,
+        total_path_count: total,
+        parsed_file_count: parsed,
+        committed_file_count: committed,
+        committed_reference_count: committed_references,
+        batch_count: batches,
+        last_path,
+        resource_budget,
+        incremental_summary,
+        content_identity_matches,
+        identity_matches,
+    }))
+}
+
+fn validate_checkpoint_resume_record(
+    checkpoint: &CheckpointResumeRecord,
+    session: &CodeIndexSession,
+) -> Result<CodeIndexResumeStage, StorageError> {
+    let stage = CodeIndexResumeStage::decode(&checkpoint.state)
+        .ok_or_else(|| checkpoint_invariant_error(session, "checkpoint state is not recognized"))?;
+    if checkpoint.resource_budget != session.resource_budget {
+        return Err(checkpoint_invariant_error(
+            session,
+            "resource budget does not match the durable task",
+        ));
+    }
+    if checkpoint.parsed_file_count != checkpoint.committed_file_count {
+        return Err(checkpoint_invariant_error(
+            session,
+            "parsed and committed file counts differ",
+        ));
+    }
+    let committed = checkpoint
+        .processed_path_count
+        .max(checkpoint.committed_file_count);
+    if committed > checkpoint.total_path_count {
+        return Err(checkpoint_invariant_error(
+            session,
+            "committed file count exceeds total path count",
+        ));
+    }
+    if stage != CodeIndexResumeStage::Batches && committed != checkpoint.total_path_count {
+        return Err(checkpoint_invariant_error(
+            session,
+            "finalizing or completed checkpoint has an incomplete file prefix",
+        ));
+    }
+    if committed == 0 {
+        if checkpoint.batch_count != 0 || checkpoint.last_path.is_some() {
+            return Err(checkpoint_invariant_error(
+                session,
+                "empty committed prefix has batch or last-path progress",
+            ));
+        }
+    } else if checkpoint.batch_count == 0
+        || checkpoint.batch_count > committed
+        || checkpoint
+            .last_path
+            .as_deref()
+            .is_none_or(|path| path.trim().is_empty())
+    {
+        return Err(checkpoint_invariant_error(
+            session,
+            "committed prefix has invalid batch or last-path progress",
+        ));
+    }
+
+    Ok(stage)
+}
+
+fn checkpoint_identity_error(session: &CodeIndexSession) -> StorageError {
+    StorageError::Invariant(format!(
+        "checkpoint identity for scope '{}' does not match the requested index session",
+        session.source_scope
+    ))
+}
+
+fn checkpoint_invariant_error(session: &CodeIndexSession, message: &str) -> StorageError {
+    StorageError::Invariant(format!(
+        "checkpoint invariant for scope '{}': {message}",
+        session.source_scope
+    ))
 }

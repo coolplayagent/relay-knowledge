@@ -4,7 +4,10 @@ use crate::{
         CodeRepositorySelector, FreshnessPolicy, RepositoryCodeChunkRecord,
         RepositoryCodeFileRecord, RepositoryCodeRange,
     },
-    storage::{CodeRepositoryStore, SqliteGraphStore},
+    storage::{
+        CodeIndexPublicationStore as _, CodeQueryReadStore as _, RepositoryCatalogStore as _,
+        SqliteGraphStore,
+    },
 };
 
 const TEST_SOURCE_SCOPE: &str = "code:test:chunk-generated:commit:tree";
@@ -51,6 +54,8 @@ async fn chunk_queries_prefer_handwritten_fts_rows_before_candidate_limit() {
         calls: Vec::new(),
         dependencies: Vec::new(),
         feature_flags: Vec::new(),
+        framework_nodes: Vec::new(),
+        framework_edges: Vec::new(),
         routes: Vec::new(),
         chunks,
         workspaces: Vec::new(),
@@ -82,16 +87,15 @@ async fn chunk_queries_prefer_handwritten_fts_rows_before_candidate_limit() {
 
 #[tokio::test]
 async fn chunk_queries_apply_inline_path_before_candidate_limit() {
-    let mut files = Vec::new();
+    let noise_file_id = "noise-file";
+    let noise_path = "src/noise/chunk.rs";
+    let mut files = vec![file(noise_file_id, noise_path)];
     let mut chunks = Vec::new();
     for index in 0..901 {
-        let file_id = format!("noise-file-{index:03}");
-        let path = format!("src/noise/chunk_{index:03}.rs");
-        files.push(file(&file_id, &path));
         chunks.push(chunk(
             &format!("aaa-noise-chunk-{index:03}"),
-            &file_id,
-            &path,
+            noise_file_id,
+            noise_path,
         ));
     }
     files.push(file("storage-file", "src/storage/query.rs"));
@@ -120,6 +124,8 @@ async fn chunk_queries_apply_inline_path_before_candidate_limit() {
         calls: Vec::new(),
         dependencies: Vec::new(),
         feature_flags: Vec::new(),
+        framework_nodes: Vec::new(),
+        framework_edges: Vec::new(),
         routes: Vec::new(),
         chunks,
         workspaces: Vec::new(),
@@ -149,6 +155,7 @@ async fn chunk_queries_apply_inline_path_before_candidate_limit() {
 
 fn file(file_id: &str, path: &str) -> RepositoryCodeFileRecord {
     RepositoryCodeFileRecord {
+        okf_projection_v1: None,
         repository_id: "repo".to_owned(),
         source_scope: TEST_SOURCE_SCOPE.to_owned(),
         file_id: file_id.to_owned(),

@@ -9,8 +9,9 @@ use crate::{
     },
     env::{EnvironmentConfig, PlatformKind},
     storage::{
-        CodeIndexTaskClaimRequest, CodeIndexTaskSeed, CodeRepositorySetMemberSeed,
-        CodeRepositorySetSeed, CodeRepositoryStore, SqliteGraphStore,
+        CodeIndexPublicationStore as _, CodeIndexTaskClaimRequest, CodeIndexTaskSeed,
+        CodeIndexTaskStore as _, CodeRepositorySetMemberSeed, CodeRepositorySetSeed,
+        CodeRepositorySetStore as _, RepositoryCatalogStore as _, SqliteGraphStore,
     },
 };
 
@@ -286,6 +287,7 @@ fn snapshot(repository_id: &str, source_scope: &str) -> CodeIndexSnapshot {
         deleted_paths: Vec::new(),
         tombstones: Vec::new(),
         files: vec![RepositoryCodeFileRecord {
+            okf_projection_v1: None,
             repository_id: repository_id.to_owned(),
             source_scope: source_scope.to_owned(),
             file_id: format!("file-{source_scope}"),
@@ -304,6 +306,8 @@ fn snapshot(repository_id: &str, source_scope: &str) -> CodeIndexSnapshot {
         calls: Vec::new(),
         dependencies: Vec::new(),
         feature_flags: Vec::new(),
+        framework_nodes: Vec::new(),
+        framework_edges: Vec::new(),
         routes: Vec::new(),
         chunks: Vec::new(),
         workspaces: Vec::new(),

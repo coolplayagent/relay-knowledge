@@ -5,37 +5,31 @@ use rusqlite::{Connection, OptionalExtension, params};
 use crate::storage::StorageError;
 
 use super::introspection::{
-    TableColumn, index_has_columns, table_column_info, table_column_is_not_null, table_exists,
-    table_has_columns, table_has_exact_columns, table_has_primary_key_columns,
-    table_has_unique_columns,
+    index_has_columns, table_column_is_not_null, table_exists, table_has_columns,
+    table_has_exact_columns, table_has_primary_key_columns, table_has_unique_columns,
 };
+
+mod index_refresh;
 
 struct DerivedTableSchema {
     table: &'static str,
     required_columns: &'static [&'static str],
 }
 
-const INDEX_REFRESH_TASK_COLUMNS: &[&str] = &[
-    "task_id",
-    "kind",
-    "source_scope",
-    "modality",
-    "target_graph_version",
-    "state",
-    "lease_owner",
-    "lease_expires_at_ms",
-    "attempt_count",
-    "next_retry_at_ms",
-    "input_fingerprint",
-    "cursor_before",
-    "cursor_after",
-    "last_error_kind",
-    "last_error_message",
-    "created_at_ms",
-    "updated_at_ms",
-];
-const LEGACY_NEXT_RETRY_AFTER_COLUMN: &str = "next_retry_after_ms";
 const SCHEMA_COMPATIBILITY_RETRY_DELAYS_MS: [u64; 5] = [10, 30, 90, 270, 810];
+const LEGACY_REFERENCE_SEARCH_PROGRESS_COLUMNS: &[&str] = &[
+    "source_scope",
+    "stage",
+    "completed_page_ordinal",
+    "cleanup_cursor_rowid",
+    "build_cursor_reference_id",
+    "cleanup_total_count",
+    "build_total_count",
+    "cleaned_count",
+    "built_count",
+    "page_document_limit",
+    "page_byte_limit",
+];
 
 const GRAPH_BM25_COLUMNS: &[&str] = &[
     "document_id",
@@ -439,9 +433,111 @@ fn prepare_existing_database_in_transaction(connection: &Connection) -> Result<(
         }
     }
     rebuild_incompatible_code_graph_tables(connection)?;
-    rebuild_incompatible_index_refresh_tasks(connection)?;
+    index_refresh::rebuild_incompatible_index_refresh_tasks(connection)?;
     rebuild_incompatible_workspace_package_mappings(connection)?;
+    prepare_reference_search_progress_schema(connection)?;
 
+    Ok(())
+}
+
+fn prepare_reference_search_progress_schema(connection: &Connection) -> Result<(), StorageError> {
+    let table = "code_repository_reference_search_progress";
+    if !table_exists(connection, table)?
+        || super::marker::reference_search_progress_schema_is_current(connection)?
+    {
+        return Ok(());
+    }
+    if reference_search_progress_schema_is_legacy_v1(connection)? {
+        migrate_reference_search_progress_v1(connection)?;
+        return Ok(());
+    }
+    let row_count = connection.query_row(
+        "SELECT COUNT(*) FROM code_repository_reference_search_progress",
+        [],
+        |row| row.get::<_, usize>(0),
+    )?;
+    if row_count != 0 {
+        return Err(StorageError::Invariant(
+            "nonempty reference-search progress has an incompatible schema".to_owned(),
+        ));
+    }
+    connection.execute("DROP TABLE code_repository_reference_search_progress", [])?;
+    Ok(())
+}
+
+fn reference_search_progress_schema_is_legacy_v1(
+    connection: &Connection,
+) -> Result<bool, StorageError> {
+    if !table_has_exact_columns(
+        connection,
+        "code_repository_reference_search_progress",
+        LEGACY_REFERENCE_SEARCH_PROGRESS_COLUMNS,
+    )? || !table_has_primary_key_columns(
+        connection,
+        "code_repository_reference_search_progress",
+        &["source_scope"],
+    )? {
+        return Ok(false);
+    }
+    let definition = connection
+        .query_row(
+            "SELECT sql FROM sqlite_master
+             WHERE type = 'table' AND name = 'code_repository_reference_search_progress'",
+            [],
+            |row| row.get::<_, String>(0),
+        )?
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .to_ascii_lowercase();
+    Ok(
+        definition.contains("stage text not null check (stage in ('cleanup', 'build'))")
+            && definition.contains("completed_page_ordinal integer not null")
+            && definition.contains("page_document_limit integer not null")
+            && definition.contains("page_byte_limit integer not null"),
+    )
+}
+
+fn migrate_reference_search_progress_v1(connection: &Connection) -> Result<(), StorageError> {
+    connection.execute_batch(
+        "ALTER TABLE code_repository_reference_search_progress
+             RENAME TO code_repository_reference_search_progress_v1;
+         CREATE TABLE code_repository_reference_search_progress (
+             source_scope TEXT NOT NULL PRIMARY KEY,
+             projection_version INTEGER NOT NULL CHECK (projection_version > 0),
+             stage TEXT NOT NULL CHECK (stage IN ('cleanup', 'discover', 'build')),
+             completed_page_ordinal INTEGER NOT NULL CHECK (completed_page_ordinal >= 0),
+             cleanup_cursor_rowid INTEGER,
+             cleanup_cursor_record_id TEXT,
+             discovery_cursor_reference_id TEXT,
+             build_cursor_group_id TEXT,
+             expected_reference_count INTEGER NOT NULL CHECK (expected_reference_count >= 0),
+             cleanup_total_count INTEGER NOT NULL CHECK (cleanup_total_count >= 0),
+             discovered_reference_count INTEGER NOT NULL CHECK (discovered_reference_count >= 0),
+             discovered_group_count INTEGER NOT NULL CHECK (discovered_group_count >= 0),
+             build_total_count INTEGER NOT NULL CHECK (build_total_count >= 0),
+             cleaned_count INTEGER NOT NULL CHECK (cleaned_count >= 0),
+             built_count INTEGER NOT NULL CHECK (built_count >= 0),
+             page_document_limit INTEGER NOT NULL CHECK (page_document_limit > 0),
+             page_byte_limit INTEGER NOT NULL CHECK (page_byte_limit > 0),
+             FOREIGN KEY (source_scope) REFERENCES code_repository_index_checkpoints(source_scope)
+                 ON DELETE CASCADE
+         );
+         INSERT INTO code_repository_reference_search_progress (
+             source_scope, projection_version, stage, completed_page_ordinal,
+             cleanup_cursor_rowid, cleanup_cursor_record_id,
+             discovery_cursor_reference_id, build_cursor_group_id,
+             expected_reference_count, cleanup_total_count, discovered_reference_count,
+             discovered_group_count, build_total_count, cleaned_count, built_count,
+             page_document_limit, page_byte_limit
+         )
+         SELECT source_scope, 1, stage, completed_page_ordinal,
+                cleanup_cursor_rowid, NULL, NULL, build_cursor_reference_id,
+                build_total_count, cleanup_total_count, 0, 0, build_total_count,
+                cleaned_count, built_count, page_document_limit, page_byte_limit
+         FROM code_repository_reference_search_progress_v1;
+         DROP TABLE code_repository_reference_search_progress_v1;",
+    )?;
     Ok(())
 }
 
@@ -644,139 +740,6 @@ fn schema_compatibility_error_message_is_retryable(message: &str) -> bool {
     message.contains("vtable constructor failed: graph_bm25")
         || message.contains("database schema is locked")
         || message.contains("database is locked")
-}
-
-fn rebuild_incompatible_index_refresh_tasks(connection: &Connection) -> Result<(), StorageError> {
-    if !table_exists(connection, "index_refresh_tasks")? {
-        return Ok(());
-    }
-    let columns = table_column_info(connection, "index_refresh_tasks")?;
-    if !index_refresh_tasks_needs_rebuild(&columns) {
-        return Ok(());
-    }
-
-    let select_expressions = index_refresh_task_select_expressions(&columns);
-    let insert_columns = INDEX_REFRESH_TASK_COLUMNS.join(", ");
-    let select_columns = select_expressions.join(", ");
-    let migration = format!(
-        "
-        DROP TABLE IF EXISTS index_refresh_tasks_rebuild_legacy;
-        ALTER TABLE index_refresh_tasks RENAME TO index_refresh_tasks_rebuild_legacy;
-        CREATE TABLE index_refresh_tasks (
-            task_id TEXT PRIMARY KEY,
-            kind TEXT NOT NULL,
-            source_scope TEXT NOT NULL,
-            modality TEXT NOT NULL,
-            target_graph_version INTEGER NOT NULL,
-            state TEXT NOT NULL,
-            lease_owner TEXT,
-            lease_expires_at_ms INTEGER,
-            attempt_count INTEGER NOT NULL,
-            next_retry_at_ms INTEGER NOT NULL,
-            input_fingerprint TEXT NOT NULL,
-            cursor_before INTEGER NOT NULL,
-            cursor_after INTEGER,
-            last_error_kind TEXT,
-            last_error_message TEXT,
-            created_at_ms INTEGER NOT NULL,
-            updated_at_ms INTEGER NOT NULL
-        );
-        INSERT INTO index_refresh_tasks ({insert_columns})
-        SELECT {select_columns}
-        FROM index_refresh_tasks_rebuild_legacy;
-        DROP TABLE index_refresh_tasks_rebuild_legacy;
-        ",
-    );
-
-    connection
-        .execute_batch(&migration)
-        .map_err(StorageError::from)
-}
-
-fn index_refresh_tasks_needs_rebuild(columns: &[TableColumn]) -> bool {
-    columns.iter().any(|column| {
-        column.name == LEGACY_NEXT_RETRY_AFTER_COLUMN
-            || (!INDEX_REFRESH_TASK_COLUMNS.contains(&column.name.as_str())
-                && column.not_null
-                && column.default_value.is_none())
-    })
-}
-
-fn index_refresh_task_select_expressions(columns: &[TableColumn]) -> Vec<String> {
-    let now_ms = "CAST(strftime('%s', 'now') AS INTEGER) * 1000";
-    let fingerprint =
-        "kind || ':' || source_scope || ':' || modality || ':' || target_graph_version";
-    let created_at_ms = timestamp_expression(columns, "created_at_ms", now_ms);
-
-    vec![
-        column_or(
-            columns,
-            "task_id",
-            "'legacy-index-refresh:' || lower(hex(randomblob(8)))",
-        ),
-        column_or(columns, "kind", "'bm25'"),
-        column_or(columns, "source_scope", "'graph'"),
-        column_or(columns, "modality", "'text'"),
-        column_or(columns, "target_graph_version", "0"),
-        column_or(columns, "state", "'queued'"),
-        column_or(columns, "lease_owner", "NULL"),
-        column_or(columns, "lease_expires_at_ms", "NULL"),
-        column_or(columns, "attempt_count", "0"),
-        retry_at_expression(columns),
-        if has_column(columns, "input_fingerprint") {
-            format!("COALESCE(NULLIF(input_fingerprint, ''), {fingerprint})")
-        } else {
-            fingerprint.to_owned()
-        },
-        column_or(columns, "cursor_before", "0"),
-        column_or(columns, "cursor_after", "NULL"),
-        column_or(columns, "last_error_kind", "NULL"),
-        column_or(columns, "last_error_message", "NULL"),
-        created_at_ms.clone(),
-        if has_column(columns, "updated_at_ms") {
-            timestamp_expression(columns, "updated_at_ms", now_ms)
-        } else {
-            created_at_ms
-        },
-    ]
-}
-
-fn retry_at_expression(columns: &[TableColumn]) -> String {
-    if has_column(columns, "next_retry_at_ms")
-        && has_column(columns, LEGACY_NEXT_RETRY_AFTER_COLUMN)
-    {
-        format!(
-            "CASE WHEN next_retry_at_ms IS NOT NULL AND next_retry_at_ms != 0 \
-             THEN next_retry_at_ms \
-             ELSE COALESCE({LEGACY_NEXT_RETRY_AFTER_COLUMN}, 0) END"
-        )
-    } else if has_column(columns, "next_retry_at_ms") {
-        "COALESCE(next_retry_at_ms, 0)".to_owned()
-    } else if has_column(columns, LEGACY_NEXT_RETRY_AFTER_COLUMN) {
-        format!("COALESCE({LEGACY_NEXT_RETRY_AFTER_COLUMN}, 0)")
-    } else {
-        "0".to_owned()
-    }
-}
-
-fn timestamp_expression(columns: &[TableColumn], column: &str, now_ms: &str) -> String {
-    if has_column(columns, column) {
-        format!("CASE WHEN {column} IS NULL OR {column} = 0 THEN {now_ms} ELSE {column} END")
-    } else {
-        now_ms.to_owned()
-    }
-}
-
-fn column_or(columns: &[TableColumn], column: &str, fallback: &str) -> String {
-    if has_column(columns, column) {
-        column.to_owned()
-    } else {
-        fallback.to_owned()
-    }
-}
-
-fn has_column(columns: &[TableColumn], expected: &str) -> bool {
-    columns.iter().any(|column| column.name == expected)
 }
 
 fn rebuild_incompatible_code_graph_tables(connection: &Connection) -> Result<(), StorageError> {

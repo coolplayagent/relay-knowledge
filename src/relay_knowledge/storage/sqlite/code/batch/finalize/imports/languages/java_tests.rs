@@ -1,5 +1,6 @@
-use super::{JavaImportRequest, resolve};
+use super::{ImportSymbols, JavaImportRequest, resolve};
 use crate::storage::sqlite::code::batch::finalize::imports::ImportResolution;
+use crate::storage::sqlite::code::batch::finalize::symbols::symbol_fixture;
 
 #[test]
 fn java_import_parser_separates_class_and_static_member_requests() {
@@ -20,12 +21,10 @@ fn java_import_parser_separates_class_and_static_member_requests() {
 
 #[test]
 fn malformed_java_imports_remain_unresolved() {
+    let db = symbol_fixture();
+    let mut symbols = ImportSymbols::new(&db, "scope").unwrap();
     assert_eq!(
-        resolve(
-            "package com.example;",
-            &Default::default(),
-            &Default::default(),
-        ),
+        resolve("package com.example;", &Default::default(), &mut symbols,).unwrap(),
         ImportResolution::Unresolved
     );
 }

@@ -4,7 +4,7 @@ use crate::{
         CodeIndexSnapshot, CodeParseStatus, CodeRepositoryRegistration, CodeRepositorySelector,
         FreshnessPolicy, RepositoryCodeFileRecord, RepositoryCodeRange, RepositoryCodeSymbolRecord,
     },
-    storage::{CodeRepositoryStore, SqliteGraphStore},
+    storage::{CodeIndexPublicationStore as _, RepositoryCatalogStore as _, SqliteGraphStore},
 };
 
 const HYBRID_DIRECT_TEST_SOURCE_SCOPE: &str = "code:test:hybrid-direct-generated:commit:tree";
@@ -81,6 +81,8 @@ fn snapshot_with_generated_symbol_noise() -> CodeIndexSnapshot {
         calls: Vec::new(),
         dependencies: Vec::new(),
         feature_flags: Vec::new(),
+        framework_nodes: Vec::new(),
+        framework_edges: Vec::new(),
         routes: Vec::new(),
         chunks: Vec::new(),
         workspaces: Vec::new(),
@@ -90,6 +92,7 @@ fn snapshot_with_generated_symbol_noise() -> CodeIndexSnapshot {
 
 fn file(file_id: &str, path: &str) -> RepositoryCodeFileRecord {
     RepositoryCodeFileRecord {
+        okf_projection_v1: None,
         repository_id: "repo".to_owned(),
         source_scope: HYBRID_DIRECT_TEST_SOURCE_SCOPE.to_owned(),
         file_id: file_id.to_owned(),
@@ -106,6 +109,7 @@ fn file(file_id: &str, path: &str) -> RepositoryCodeFileRecord {
 
 fn symbol(symbol_snapshot_id: &str, file_id: &str, path: &str) -> RepositoryCodeSymbolRecord {
     RepositoryCodeSymbolRecord {
+        type_owner: None,
         repository_id: "repo".to_owned(),
         source_scope: HYBRID_DIRECT_TEST_SOURCE_SCOPE.to_owned(),
         symbol_snapshot_id: symbol_snapshot_id.to_owned(),

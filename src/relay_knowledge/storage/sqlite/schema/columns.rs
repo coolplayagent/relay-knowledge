@@ -5,6 +5,15 @@ use crate::storage::StorageError;
 use super::super::indexing;
 
 pub(super) fn ensure_core_schema_columns(connection: &Connection) -> Result<(), StorageError> {
+    ensure_column(
+        connection,
+        "entities",
+        "entity_kind",
+        "TEXT NOT NULL DEFAULT 'untyped'",
+    )?;
+    ensure_column(connection, "entities", "ontology_source_scope", "TEXT")?;
+    ensure_column(connection, "entities", "ontology_domain_id", "TEXT")?;
+    ensure_column(connection, "entities", "ontology_entity_id", "TEXT")?;
     ensure_column(connection, "evidence", "source_path", "TEXT")?;
     ensure_column(connection, "evidence", "span_start_byte", "INTEGER")?;
     ensure_column(connection, "evidence", "span_end_byte", "INTEGER")?;
@@ -219,3 +228,18 @@ fn legacy_source_hashes(
 #[cfg(test)]
 #[path = "columns_tests.rs"]
 mod tests;
+
+pub(super) const CODE_REPOSITORY_FILES_COLUMNS: &[&str] = &[
+    "okf_projection_v1",
+    "repository_id",
+    "source_scope",
+    "file_id",
+    "path",
+    "language_id",
+    "blob_hash",
+    "byte_len",
+    "line_count",
+    "parse_status",
+    "is_generated",
+    "degraded_reason",
+];

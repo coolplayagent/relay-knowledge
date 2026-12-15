@@ -47,6 +47,8 @@ async fn feature_flag_query_groups_config_sources_and_guarded_usage() {
     ));
     snapshot.feature_flags.extend(
         extract_feature_flags(FeatureFlagFileInput {
+            line_index: Default::default(),
+            syntax_root: None,
             repository_id: "repo",
             source_scope: code_test_support::TEST_SOURCE_SCOPE,
             file_id: "config-file",
@@ -372,7 +374,7 @@ async fn incremental_update_rejects_unrelated_filter_baselines() {
     assert!(
         error
             .to_string()
-            .contains("no matching indexed scope for incremental filters")
+            .contains("no matching fresh, non-retiring indexed scope for incremental filters")
     );
 }
 

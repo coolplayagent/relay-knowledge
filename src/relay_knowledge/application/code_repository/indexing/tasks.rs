@@ -20,6 +20,17 @@ impl RelayKnowledgeService {
     /// Runs one bounded, restart-safe retention pass for persistent leftovers.
     pub(crate) async fn run_code_scope_retention_once(&self) -> Result<bool, ApiError> {
         let store = self.store().await.map_err(storage_api_error)?;
+        store
+            .schedule_code_repository_retention(
+                self.runtime.workers.code_index_max_indexed_repositories,
+                now_millis(),
+            )
+            .await
+            .map_err(storage_api_error)?;
+        let repository_scan_pending = store
+            .code_repository_retention_scan_pending()
+            .await
+            .map_err(storage_api_error)?;
         let repositories = store
             .list_code_repositories()
             .await
@@ -60,6 +71,9 @@ impl RelayKnowledgeService {
                     repository_id,
                     active_scope,
                     retain_recent_successful_scopes: RETAIN_RECENT_CODE_SCOPES,
+                    repository_retention_cutoff_ms: None,
+                    repository_retention_cutoff_generation: None,
+                    repository_retention_initial_scope: None,
                 })
                 .await
             {
@@ -76,7 +90,7 @@ impl RelayKnowledgeService {
         } else {
             false
         };
-        first_error.map_or(Ok(maintenance_active), Err)
+        first_error.map_or(Ok(repository_scan_pending || maintenance_active), Err)
     }
 
     /// Resets unfinished full index tasks for a registered repository.
@@ -86,7 +100,7 @@ impl RelayKnowledgeService {
         context: RequestContext,
     ) -> Result<CodeRepositoryIndexResetResponse, ApiError> {
         let store = self.store().await.map_err(storage_api_error)?;
-        let status = required_code_repository(&store, &repository).await?;
+        let status = required_code_repository(store.as_ref(), &repository).await?;
         // Reclaim leases whose owner process has exited before applying the
         // operator reset. This keeps reset idempotent while preserving the
         // single-writer invariant for genuinely live workers.
@@ -104,7 +118,8 @@ impl RelayKnowledgeService {
             .active_code_index_task(status.repository_id.clone())
             .await
             .map_err(storage_api_error)?;
-        let checkpoint = code_status_checkpoint(&store, &status, active_task.as_ref()).await?;
+        let checkpoint =
+            code_status_checkpoint(store.as_ref(), &status, active_task.as_ref()).await?;
         let retention = store
             .code_scope_retention(status.repository_id.clone())
             .await

@@ -8,6 +8,20 @@ use crate::storage::StorageError;
 #[path = "mod_tests.rs"]
 mod tests;
 
+mod paged;
+mod paged_sql;
+
+#[cfg(test)]
+#[path = "paged_performance_tests.rs"]
+mod paged_performance_tests;
+#[cfg(test)]
+#[path = "paged_tests.rs"]
+mod paged_tests;
+
+pub(in crate::storage::sqlite::code::batch) use paged::{
+    ReferenceResolutionAdvance, advance as advance_progress, initialize as initialize_progress,
+};
+
 pub(super) fn resolve(
     transaction: &Transaction<'_>,
     source_scope: &str,
@@ -114,6 +128,7 @@ pub(super) fn normalize_unresolved(
             confidence_basis_points = 2500,
             confidence_tier = 'ambiguous'
         WHERE source_scope = ?1
+          AND kind != 'call'
           AND (
               target_symbol_snapshot_id IS NOT NULL
               OR target_hint IS NULL

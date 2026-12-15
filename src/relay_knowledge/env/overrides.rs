@@ -2,6 +2,22 @@
 
 use super::PlatformEnvironment;
 
+/// Explicit publishing credential captured once at process bootstrap.
+#[derive(Clone, PartialEq, Eq)]
+pub struct FeedbackGithubToken(pub(crate) Result<String, ()>);
+
+impl std::fmt::Debug for FeedbackGithubToken {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("FeedbackGithubToken([REDACTED])")
+    }
+}
+
+/// Optional feedback credential; its presence does not authorize publishing.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct FeedbackEnvOverrides {
+    pub github_token: Option<FeedbackGithubToken>,
+}
+
 /// Relay-specific path overrides read from environment variables.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct PathEnvOverrides {
@@ -82,6 +98,7 @@ pub struct WorkerEnvOverrides {
     pub extractor_endpoint: Option<String>,
     pub max_in_flight: Option<usize>,
     pub code_index_max_in_flight: Option<usize>,
+    pub code_index_max_indexed_repositories: Option<usize>,
     pub silent_updates_enabled: Option<bool>,
 }
 
@@ -134,6 +151,7 @@ pub struct EnvironmentConfig {
     pub platform: PlatformEnvironment,
     pub paths: PathEnvOverrides,
     pub network: NetworkEnvOverrides,
+    pub feedback: FeedbackEnvOverrides,
     pub remote_cli: RemoteCliEnvOverrides,
     pub agent: AgentEnvOverrides,
     pub retrieval: RetrievalEnvOverrides,
@@ -143,6 +161,7 @@ pub struct EnvironmentConfig {
     pub telemetry: TelemetryEnvOverrides,
     pub watcher: WatcherEnvOverrides,
     pub storage_topology: Option<String>,
+    pub health_storage_budget_ms: Option<u64>,
 }
 
 /// Environment subset needed before a remote CLI command can dispatch over HTTP.

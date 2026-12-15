@@ -66,6 +66,7 @@ fn run_worker() {
             alias: "fixture".to_owned(),
             ref_selector: "HEAD".to_owned(),
             dry_run: true,
+            reuse_historical: false,
         },
         context("preview"),
         OutputFormat::Json,
@@ -80,6 +81,7 @@ fn run_worker() {
             alias: "fixture".to_owned(),
             ref_selector: "HEAD".to_owned(),
             dry_run: false,
+            reuse_historical: false,
         },
         context("index"),
         OutputFormat::StreamingJson,
@@ -215,6 +217,7 @@ pub fn retry_policy_v2() -> u32 {
             alias: "fixture".to_owned(),
             ref_selector: "HEAD".to_owned(),
             dry_run: true,
+            reuse_historical: false,
         },
         context("preview-new-head"),
         OutputFormat::Json,
@@ -222,8 +225,24 @@ pub fn retry_policy_v2() -> u32 {
     .await
     .expect("dry-run preview should run after head changes");
     let preview_value = json_value(&preview_after_change);
-    assert_eq!(preview_value["scope"]["resolved_commit_sha"], base_ref);
+    assert_eq!(preview_value["scope"]["resolved_commit_sha"], head_ref);
     assert_eq!(preview_value["preview"]["resolved_commit_sha"], head_ref);
+    let status_after_preview = run_repo(
+        &service,
+        RepoCommand::Status(crate::domain::CodeRepositoryStatusRequest {
+            expect_commit: None,
+            required_paths: Vec::new(),
+            repository: "fixture".to_owned(),
+        }),
+        context("status-after-preview"),
+        OutputFormat::Json,
+    )
+    .await
+    .expect("dry-run preview must leave the active repository status unchanged");
+    assert_eq!(
+        json_value(&status_after_preview)["status"]["last_indexed_commit"],
+        base_ref
+    );
 
     let updated = run_repo(
         &service,
@@ -307,9 +326,11 @@ pub fn retry_policy_v2() -> u32 {
 
     let status = run_repo(
         &service,
-        RepoCommand::Status {
-            alias: "fixture".to_owned(),
-        },
+        RepoCommand::Status(crate::domain::CodeRepositoryStatusRequest {
+            expect_commit: None,
+            required_paths: Vec::new(),
+            repository: "fixture".to_owned(),
+        }),
         context("status"),
         OutputFormat::StreamingJson,
     )
@@ -353,9 +374,11 @@ pub fn retry_policy_v2() -> u32 {
 
     run_repo(
         &service,
-        RepoCommand::Status {
-            alias: "fixture".to_owned(),
-        },
+        RepoCommand::Status(crate::domain::CodeRepositoryStatusRequest {
+            expect_commit: None,
+            required_paths: Vec::new(),
+            repository: "fixture".to_owned(),
+        }),
         context("status-after-remove"),
         OutputFormat::Json,
     )
@@ -440,6 +463,7 @@ pub fn stable_project_entry() -> &'static str {
             alias: default_alias.clone(),
             ref_selector: "HEAD".to_owned(),
             dry_run: false,
+            reuse_historical: false,
         },
         context("index-default-alias"),
         OutputFormat::Json,
@@ -504,9 +528,11 @@ async fn repo_api_errors_render_json_stderr_when_json_format_is_requested() {
     let service = service_with_memory_store().await;
     let error = run_repo(
         &service,
-        RepoCommand::Status {
-            alias: "missing".to_owned(),
-        },
+        RepoCommand::Status(crate::domain::CodeRepositoryStatusRequest {
+            expect_commit: None,
+            required_paths: Vec::new(),
+            repository: "missing".to_owned(),
+        }),
         context("missing-repo-json"),
         OutputFormat::Json,
     )
@@ -528,9 +554,11 @@ async fn repo_api_errors_keep_text_stderr_for_text_format() {
     let service = service_with_memory_store().await;
     let error = run_repo(
         &service,
-        RepoCommand::Status {
-            alias: "missing".to_owned(),
-        },
+        RepoCommand::Status(crate::domain::CodeRepositoryStatusRequest {
+            expect_commit: None,
+            required_paths: Vec::new(),
+            repository: "missing".to_owned(),
+        }),
         context("missing-repo-text"),
         OutputFormat::Text,
     )
@@ -578,6 +606,7 @@ pub fn committed_policy() -> u32 {
             alias: "fixture".to_owned(),
             ref_selector: "worktree".to_owned(),
             dry_run: true,
+            reuse_historical: false,
         },
         context("preview-worktree"),
         OutputFormat::Json,
@@ -594,6 +623,7 @@ pub fn committed_policy() -> u32 {
             alias: "fixture".to_owned(),
             ref_selector: "HEAD".to_owned(),
             dry_run: false,
+            reuse_historical: false,
         },
         context("index-head"),
         OutputFormat::Json,
@@ -616,6 +646,7 @@ pub fn worktree_policy() -> u32 {
             alias: "fixture".to_owned(),
             ref_selector: "worktree".to_owned(),
             dry_run: false,
+            reuse_historical: false,
         },
         context("index-worktree"),
         OutputFormat::Json,

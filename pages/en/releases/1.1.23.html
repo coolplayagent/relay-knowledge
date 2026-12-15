@@ -1,0 +1,82 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <meta name="description" content="Version 1.1.23 speeds up code indexing and shows where the build spends time. Before using graph evidence, you can check the target commit, required paths and source locations of calls." />
+    <link rel="stylesheet" href="../../assets/styles.css" />
+    <title>relay-knowledge 1.1.23 release notes</title>
+  </head>
+  <body>
+    <header class="topbar">
+      <a class="brand" href="../">relay-knowledge</a>
+      <nav aria-label="Page navigation">
+        <a href="../">English documentation</a>
+        <a href="../../zh/releases/1.1.23.html">中文</a>
+        <a href="https://github.com/coolplayagent/relay-knowledge/releases/tag/v1.1.23">GitHub Release</a>
+      </nav>
+    </header>
+    <main class="page release-note">
+      <section class="section">
+        <h1>relay-knowledge 1.1.23 release notes</h1>
+        <p>Version 1.1.23 speeds up code indexing and shows where the build spends time. Before using graph evidence, you can check the target commit, required paths and source locations of calls.</p>
+        <p><time datetime="2026-12-15">December 15, 2026</time></p>
+        <p class="links">
+          <a href="https://github.com/coolplayagent/relay-knowledge/releases/tag/v1.1.23">Release downloads</a>
+          <a href="https://crates.io/crates/relay-knowledge/1.1.23">crates.io</a>
+          <a href="https://github.com/coolplayagent/relay-knowledge/releases/download/v1.1.23/checksums.txt">Checksums</a>
+        </p>
+      </section>
+      <section class="section">
+        <h2>Indexing and retrieval</h2>
+        <ul>
+          <li>Incremental builds reduce repeated Git queries, historical copies and full-text writes. Task leases, checkpoints and batch budgets remain in force.</li>
+          <li>Inspect <code>summary.progress.phase_timings_ms</code> for parsing, writes, reference groups, calls and graph publication. Queued jobs, reuse and recovered receipts may omit timings.</li>
+          <li>Rust calls retain qualifiers and Python method calls have more precise locations. Long-function excerpts report the actual retained text. Extra windows cover later call sites within a per-file budget.</li>
+          <li>The CLI and service preserve remote query filters. The new skill guide covers snapshot checks, same-name methods, context limits and evidence behind linked Markdown.</li>
+        </ul>
+        <p>On one Linux host, the median time to index 2,096 project files in an empty database fell from 21.26 to 17.98 seconds. A 30-file historical update fell from 47.84 to 24.70 seconds. These paired trials compare workspace builds before and after the optimizations on fixed commits. Starting from the same history, the default full rebuild finished sooner on this project while historical reuse consumed less CPU time.</p>
+      </section>
+      <section class="section">
+        <h2>Install or upgrade</h2>
+        <p class="notice">Before upgrading, drain or cancel active tasks, stop managed services and other writers, keep the old binary and back up the database with all shards. Preserve tasks, leases, checkpoints, feedback journals, repository maps and research materials. Upgrade the service first for remote deployments.</p>
+        <p>The prebuilt CLI and locked Cargo installation use <code>rustls</code> 0.23.46. Choose a platform archive, verify the checksum and attestation below, then put the executable on your <code>PATH</code>. You can also install with Cargo.</p>
+        <pre><code class="language-bash">cargo install relay-knowledge --version 1.1.23 --locked
+relay-knowledge version --format json
+relay-knowledge service doctor --format json</code></pre>
+        <p>Opening an older database or code shard adds a nullable <code>okf_projection_v1</code> column to <code>code_repository_files</code> if missing. Existing rows remain SQL NULL. Opening the store does not trigger Markdown parsing. Runtime directories and uninstall behavior are unchanged.</p>
+      </section>
+      <section class="section">
+        <h2>Check a commit and rebuild if needed</h2>
+        <p>Run this Bash example in the root of a Git repository registered as <code>code</code>. Replace the example path with an actual required file.</p>
+        <pre><code class="language-bash">commit="$(git rev-parse --verify 'HEAD^{commit}')" || exit 1
+relay-knowledge repo status code --expect-commit "$commit" \
+  --require-path src/lib.rs --format json</code></pre>
+        <p>This version uses <code>call-sites-v6</code>. An older index can report both <code>fresh</code> and <code>invalid_scope</code>. If the fact version is out of date, confirm the authorized scope and target commit, wait for pending work and run one full rebuild.</p>
+        <pre><code class="language-bash">relay-knowledge repo index code --ref "$commit" --format json</code></pre>
+        <p>After the task publishes, repeat the status command. Check <code>readiness.ready</code>, <code>readiness.reasons</code> and <code>status.content_integrity</code>. A delta's diagnostic count can omit issues on unchanged files.</p>
+      </section>
+      <section class="section">
+        <h2>Compatibility and rollback</h2>
+        <p>Rust users constructing progress, status, file, graph or impact records with struct literals must supply the new fields. Set <code>phase_timings_ms</code> on <code>CodeIndexProgressSummary</code> to <code>None</code> when no timings are available. See the upgrade guide for details.</p>
+        <p>For an exact rollback, stop all writers, restore the 1.1.22 binary and the matching pre-upgrade backup, then restart and check service and index status. Leave checkpoints intact. Replacing the binary alone cannot restore a rebuilt index.</p>
+      </section>
+      <section class="section">
+        <h2>Packages and verification</h2>
+        <p>Choose Linux x64 or ARM64 (glibc 2.28 baseline), macOS Intel or Apple Silicon, or Windows x64 or ARM64. Windows ARM64 is cross-compiled. The <code>relay-knowledge-cli-skill-v1.1.23.tar.gz</code> archive bundles Linux x64 and Windows x64 executables, instructions and schemas.</p>
+        <p>In the download directory, verify the selected archive. This example uses Linux x64.</p>
+        <pre><code class="language-bash">archive=relay-knowledge-v1.1.23-x86_64-unknown-linux-gnu.tar.gz
+awk -v f="$archive" '$2 == f' checksums.txt | sha256sum --check -
+gh attestation verify "$archive" -R coolplayagent/relay-knowledge</code></pre>
+      </section>
+      <section class="section">
+        <h2>Further reading</h2>
+        <div class="link-grid">
+          <a href="https://github.com/coolplayagent/relay-knowledge/blob/v1.1.23/docs/en/05-benchmarks/15-code-index-build-performance-2026-12-14.md">Benchmark results and method</a>
+          <a href="https://github.com/coolplayagent/relay-knowledge/blob/v1.1.23/docs/en/03-architecture-specs/19-installation-release-and-upgrade.md">Installation, release and upgrade</a>
+          <a href="https://github.com/coolplayagent/relay-knowledge/blob/v1.1.23/skills/relay-knowledge-cli/references/evidence-workflows.md">Snapshot and evidence guide</a>
+        </div>
+      </section>
+    </main>
+  </body>
+</html>

@@ -1,17 +1,19 @@
 use super::*;
 use crate::domain::{
     CodeFeatureFlagRequest, CodeFileFingerprint, CodeImpactRequest, CodeIndexBatch,
-    CodeIndexCheckpoint, CodeIndexResourceBudget, CodeIndexSession, CodeIndexSnapshot,
-    CodeIndexSummary, CodeIndexTaskQueueStatus, CodeIndexTaskRecord, CodeQueryKind,
-    CodeRepositoryRegistration, CodeRepositorySelector, CodeRepositoryStatus, CodeRepositoryTotals,
-    CodeRetrievalHit, CodeRetrievalRequest, CodeScopeRetentionSummary, CodebaseViewKind,
-    CodebaseViewRequest, FreshnessPolicy, SoftwareGlobalKind, SoftwareGlobalRequest,
+    CodeIndexCheckpoint, CodeIndexPublicationFence, CodeIndexResourceBudget, CodeIndexSession,
+    CodeIndexSnapshot, CodeIndexSummary, CodeIndexTaskRecord, CodeQueryKind,
+    CodeRepositoryRegistration, CodeRepositorySelector, CodeRepositoryStatus, CodeRetrievalHit,
+    CodeRetrievalRequest, CodeScopeRetentionSummary, CodebaseViewKind, CodebaseViewRequest,
+    FreshnessPolicy, SoftwareGlobalKind, SoftwareGlobalRequest,
 };
+use crate::storage::StorageError;
+use crate::storage::StorageFuture;
 
 struct MinimalCodeRepositoryStore;
 
 macro_rules! required_code_repository_method {
-    ($name:ident($($argument:ident: $argument_type:ty),*) -> $return_type:ty) => {
+    ($name:ident($($argument:ident: $argument_type:ty),* $(,)?) -> $return_type:ty) => {
         fn $name(&self, $($argument: $argument_type),*) -> StorageFuture<'_, $return_type> {
             $(let _ = $argument;)*
             Box::pin(async { panic!("required method must not be called by default contract tests") })
@@ -19,24 +21,86 @@ macro_rules! required_code_repository_method {
     };
 }
 
-impl CodeRepositoryStore for MinimalCodeRepositoryStore {
-    required_code_repository_method!(upsert_code_repository(registration: CodeRepositoryRegistration) -> CodeRepositoryStatus);
-    required_code_repository_method!(code_repository_status(repository: String) -> Option<CodeRepositoryStatus>);
-    required_code_repository_method!(code_repository_scope_status(repository: String, resolved_commit_sha: String, path_filters: Vec<String>, language_filters: Vec<String>) -> Option<CodeRepositoryStatus>);
-    required_code_repository_method!(queue_code_index_task(task: CodeIndexTaskSeed) -> CodeIndexTaskRecord);
-    required_code_repository_method!(claim_code_index_task(request: CodeIndexTaskClaimRequest) -> Option<CodeIndexTaskRecord>);
-    required_code_repository_method!(complete_code_index_task(request: CodeIndexTaskCompletion) -> CodeIndexTaskRecord);
-    required_code_repository_method!(fail_code_index_task(request: CodeIndexTaskFailure) -> CodeIndexTaskRecord);
-    required_code_repository_method!(code_index_task(task_id: String) -> Option<CodeIndexTaskRecord>);
-    required_code_repository_method!(active_code_index_task(repository_id: String) -> Option<CodeIndexTaskRecord>);
-    required_code_repository_method!(code_index_checkpoint(source_scope: String) -> Option<CodeIndexCheckpoint>);
-    required_code_repository_method!(code_scope_retention(repository_id: String) -> CodeScopeRetentionSummary);
-    required_code_repository_method!(prune_code_repository_scopes(request: CodeScopeRetentionRequest) -> CodeScopeRetentionSummary);
-    required_code_repository_method!(code_file_fingerprints(repository_id: String) -> Vec<CodeFileFingerprint>);
-    required_code_repository_method!(apply_code_index_snapshot(snapshot: CodeIndexSnapshot) -> CodeIndexSummary);
-    required_code_repository_method!(search_code(request: CodeRetrievalRequest) -> Vec<CodeRetrievalHit>);
-    required_code_repository_method!(analyze_code_impact(request: CodeImpactRequest, changes: CodeImpactChanges) -> Vec<CodeRetrievalHit>);
+impl FrameworkGraphStore for MinimalCodeRepositoryStore {}
+
+impl RepositoryCatalogStore for MinimalCodeRepositoryStore {
+    required_code_repository_method!(
+        upsert_code_repository(registration: CodeRepositoryRegistration) -> CodeRepositoryStatus
+    );
+    required_code_repository_method!(
+        code_repository_status(repository: String) -> Option<CodeRepositoryStatus>
+    );
+    required_code_repository_method!(
+        code_repository_scope_status(
+            repository: String,
+            resolved_commit_sha: String,
+            path_filters: Vec<String>,
+            language_filters: Vec<String>,
+        ) -> Option<CodeRepositoryStatus>
+    );
 }
+
+impl CodeIndexTaskStore for MinimalCodeRepositoryStore {
+    required_code_repository_method!(
+        queue_code_index_task(task: CodeIndexTaskSeed) -> CodeIndexTaskRecord
+    );
+    required_code_repository_method!(
+        claim_code_index_task(request: CodeIndexTaskClaimRequest) -> Option<CodeIndexTaskRecord>
+    );
+    required_code_repository_method!(
+        complete_code_index_task(request: CodeIndexTaskCompletion) -> CodeIndexTaskRecord
+    );
+    required_code_repository_method!(
+        fail_code_index_task(request: CodeIndexTaskFailure) -> CodeIndexTaskRecord
+    );
+    required_code_repository_method!(
+        code_index_task(task_id: String) -> Option<CodeIndexTaskRecord>
+    );
+    required_code_repository_method!(
+        active_code_index_task(repository_id: String) -> Option<CodeIndexTaskRecord>
+    );
+}
+
+impl CodeIndexPublicationStore for MinimalCodeRepositoryStore {
+    required_code_repository_method!(
+        code_index_checkpoint(source_scope: String) -> Option<CodeIndexCheckpoint>
+    );
+    required_code_repository_method!(
+        apply_code_index_snapshot(snapshot: CodeIndexSnapshot) -> CodeIndexSummary
+    );
+}
+
+impl CodeScopeRetentionStore for MinimalCodeRepositoryStore {
+    required_code_repository_method!(
+        code_scope_retention(repository_id: String) -> CodeScopeRetentionSummary
+    );
+    required_code_repository_method!(
+        prune_code_repository_scopes(
+            request: CodeScopeRetentionRequest,
+        ) -> CodeScopeRetentionSummary
+    );
+}
+
+impl CodeIndexSourceStore for MinimalCodeRepositoryStore {
+    required_code_repository_method!(
+        code_file_fingerprints(repository_id: String) -> Vec<CodeFileFingerprint>
+    );
+}
+
+impl CodeQueryReadStore for MinimalCodeRepositoryStore {
+    required_code_repository_method!(
+        search_code(request: CodeRetrievalRequest) -> Vec<CodeRetrievalHit>
+    );
+    required_code_repository_method!(
+        analyze_code_impact(
+            request: CodeImpactRequest,
+            changes: CodeImpactChanges,
+        ) -> Vec<CodeRetrievalHit>
+    );
+}
+
+impl SoftwareProjectionStore for MinimalCodeRepositoryStore {}
+impl CodeRepositorySetStore for MinimalCodeRepositoryStore {}
 
 #[tokio::test]
 async fn default_code_repository_methods_are_bounded_and_explicit() {
@@ -71,74 +135,93 @@ async fn default_code_repository_methods_are_bounded_and_explicit() {
     )
     .expect("software request should validate");
 
-    assert!(
-        store
-            .list_code_repositories()
-            .await
-            .expect("default repository list should be empty")
-            .is_empty()
+    assert_unavailable(
+        store.list_code_repositories().await,
+        "code repository catalog listing is unavailable",
     );
-    assert!(
+    assert_unavailable(
         store
             .latest_code_repository_scope_status("repo".to_owned(), Vec::new(), Vec::new())
-            .await
-            .expect("default latest scope should be empty")
-            .is_none()
+            .await,
+        "latest code repository scope for 'repo' is unavailable",
     );
-    assert!(
+    assert_unavailable(
+        store.running_code_index_task_leases().await,
+        "code index task lease inspection is unavailable",
+    );
+    assert_unavailable(
+        store.code_index_task_queue_status().await,
+        "code index task queue status is unavailable",
+    );
+    assert_unavailable(
         store
-            .running_code_index_task_leases()
-            .await
-            .expect("default running leases should be empty")
-            .is_empty()
+            .code_index_publication_receipt(
+                "task".to_owned(),
+                "repo".to_owned(),
+                "scope".to_owned(),
+                1,
+            )
+            .await,
+        "code index publication receipt for task 'task' is unavailable",
     );
-    assert_eq!(
+    assert_unavailable(
         store
-            .code_index_task_queue_status()
-            .await
-            .expect("default queue status should load"),
-        CodeIndexTaskQueueStatus::default()
+            .reconcile_code_index_publication_with_fence(
+                CodeIndexPublicationTarget {
+                    task_id: "task".to_owned(),
+                    repository_id: "repo".to_owned(),
+                    source_scope: "scope".to_owned(),
+                    resolved_commit_sha: "commit".to_owned(),
+                    tree_hash: "tree".to_owned(),
+                    path_filters: Vec::new(),
+                    language_filters: Vec::new(),
+                },
+                CodeIndexPublicationFence {
+                    repository_id: "repo".to_owned(),
+                    task_id: "task".to_owned(),
+                    lease_owner: "worker".to_owned(),
+                    attempt_count: 1,
+                    generation: 1,
+                },
+            )
+            .await,
+        "code index publication reconciliation for task 'task' is unavailable",
     );
-    assert!(
+    assert_unavailable(
+        store.latest_code_index_checkpoint("repo".to_owned()).await,
+        "latest code index checkpoint for repository 'repo' is unavailable",
+    );
+    assert_unavailable(
         store
-            .latest_code_index_checkpoint("repo".to_owned())
-            .await
-            .expect("default latest checkpoint should be empty")
-            .is_none()
+            .clear_code_workspace_state("repo".to_owned(), "scope".to_owned())
+            .await,
+        "workspace cleanup for repository 'repo' scope 'scope' is unavailable",
     );
-    store
-        .clear_code_workspace_state("repo".to_owned(), "scope".to_owned())
-        .await
-        .expect("default workspace cleanup should be a no-op");
-    assert_eq!(
+    assert_unavailable(
         store
-            .code_repository_totals()
-            .await
-            .expect("default totals should load"),
-        CodeRepositoryTotals::default()
+            .code_repository_auto_workspace_state_exists("repo".to_owned())
+            .await,
+        "auto workspace state inspection for repository 'repo' is unavailable",
     );
-    assert!(
-        store
-            .code_repository_set("set".to_owned())
-            .await
-            .expect("default repository set should be empty")
-            .is_none()
+    assert_unavailable(
+        store.code_repository_totals().await,
+        "code repository totals are unavailable",
     );
-    assert!(
-        store
-            .code_repository_set_status("set".to_owned())
-            .await
-            .expect("default repository set status should be empty")
-            .is_none()
+    assert_unavailable(
+        store.code_repository_set("set".to_owned()).await,
+        "repository set lookup for 'set' is unavailable",
     );
-    assert!(
+    assert_unavailable(
+        store.code_repository_set_status("set".to_owned()).await,
+        "repository set status for 'set' is unavailable",
+    );
+    assert_unavailable(
         store
             .code_repository_set_cross_edges("set".to_owned())
-            .await
-            .expect("default repository set edges should be empty")
-            .is_empty()
+            .await,
+        "repository set cross edges for 'set' are unavailable",
     );
-    assert!(
+    assert_unavailable(
         store
             .claim_code_repository_set_refresh_task(CodeRepositorySetRefreshTaskClaimRequest {
                 task_id: None,
@@ -147,9 +230,8 @@ async fn default_code_repository_methods_are_bounded_and_explicit() {
                 max_attempts: 1,
                 now_ms: 1,
             })
-            .await
-            .expect("default refresh claim should be empty")
-            .is_none()
+            .await,
+        "repository set refresh task claim is unavailable",
     );
 
     assert_unavailable(
@@ -163,7 +245,13 @@ async fn default_code_repository_methods_are_bounded_and_explicit() {
     assert_unavailable(
         store
             .recover_code_index_task_leases_by_task(CodeIndexTaskLeaseRecovery {
-                task_ids: vec!["task".to_owned()],
+                leases: vec![CodeIndexTaskLeaseRecord {
+                    task_id: "task".to_owned(),
+                    lease_owner: "worker".to_owned(),
+                    lease_expires_at_ms: Some(1),
+                    attempt_count: 1,
+                    publication_generation: 1,
+                }],
                 now_ms: 1,
                 max_attempts: 1,
                 error_kind: "lease".to_owned(),
@@ -182,6 +270,7 @@ async fn default_code_repository_methods_are_bounded_and_explicit() {
                 task_id: "task".to_owned(),
                 lease_owner: "worker".to_owned(),
                 attempt_count: 1,
+                publication_generation: 1,
                 lease_duration_ms: 10,
                 now_ms: 1,
             })
@@ -230,6 +319,28 @@ async fn default_code_repository_methods_are_bounded_and_explicit() {
         "checkpointed code index sessions for scope 'scope' are unavailable",
     );
     assert_unavailable(
+        store
+            .begin_code_index_session_at_checkpoint(code_index_session(), None)
+            .await,
+        "checkpoint-CAS session startup for scope 'scope' at expectation 'missing' is unavailable",
+    );
+    assert_unavailable(
+        store
+            .begin_code_index_session_at_checkpoint_with_fence(
+                code_index_session(),
+                None,
+                CodeIndexPublicationFence {
+                    repository_id: "repo".to_owned(),
+                    task_id: "task".to_owned(),
+                    lease_owner: "worker".to_owned(),
+                    attempt_count: 1,
+                    generation: 1,
+                },
+            )
+            .await,
+        "attempt-scoped checkpoint-CAS session startup for task 'task' scope 'scope' at expectation 'missing' is unavailable",
+    );
+    assert_unavailable(
         store.apply_code_index_batch(code_index_batch()).await,
         "checkpointed code index batches for scope 'scope' are unavailable",
     );
@@ -238,6 +349,27 @@ async fn default_code_repository_methods_are_bounded_and_explicit() {
             .finalize_code_index_session(code_index_session())
             .await,
         "checkpointed code index finalization for scope 'scope' is unavailable",
+    );
+    assert_unavailable(
+        store
+            .advance_code_index_session_with_fence(
+                code_index_session(),
+                CodeIndexPublicationFence {
+                    repository_id: "repo".to_owned(),
+                    task_id: "task".to_owned(),
+                    lease_owner: "worker".to_owned(),
+                    attempt_count: 1,
+                    generation: 1,
+                },
+            )
+            .await,
+        "attempt-scoped single-step finalization for task 'task' scope 'scope' is unavailable",
+    );
+    assert_unavailable(
+        store
+            .run_code_index_post_maintenance("repo".to_owned(), "scope".to_owned())
+            .await,
+        "post-index maintenance for repository 'repo' scope 'scope' is unavailable",
     );
     assert_unavailable(
         store.search_code_feature_flags(feature_flags.clone()).await,
@@ -280,6 +412,21 @@ async fn default_code_repository_methods_are_bounded_and_explicit() {
             .refresh_software_global_projection("scope".to_owned())
             .await,
         "software global projection for source scope 'scope' is unavailable",
+    );
+    assert_unavailable(
+        store
+            .refresh_software_global_status_with_fence(
+                "scope".to_owned(),
+                CodeIndexPublicationFence {
+                    repository_id: "repo".into(),
+                    task_id: "task".into(),
+                    lease_owner: "owner".into(),
+                    attempt_count: 1,
+                    generation: 1,
+                },
+            )
+            .await,
+        "attempt-scoped software projection for task 'task' scope 'scope' is unavailable",
     );
     assert_unavailable(
         store.software_global_projection(software.clone()).await,
@@ -402,6 +549,7 @@ fn code_index_session() -> CodeIndexSession {
         changed_path_count: 0,
         skipped_unchanged_count: 0,
         deleted_paths: Vec::new(),
+        changed_paths: Vec::new(),
         tombstones: Vec::new(),
         workspaces: Vec::new(),
         resource_budget: CodeIndexResourceBudget::default(),
@@ -420,8 +568,82 @@ fn code_index_batch() -> CodeIndexBatch {
         imports: Vec::new(),
         dependencies: Vec::new(),
         feature_flags: Vec::new(),
+        framework_nodes: Vec::new(),
+        framework_edges: Vec::new(),
         routes: Vec::new(),
         chunks: Vec::new(),
         diagnostics: Vec::new(),
+    }
+}
+
+#[tokio::test]
+async fn code_index_persistence_performance_suite_fenced_pages_share_one_immutable_delta() {
+    let snapshot = CodeIndexSnapshot {
+        repository_id: "repo".into(),
+        source_scope: "scope".into(),
+        base_resolved_commit_sha: Some("base".into()),
+        resolved_commit_sha: "commit".into(),
+        tree_hash: "tree".into(),
+        path_filters: vec!["src".into()],
+        language_filters: vec![],
+        full_replace: false,
+        changed_path_count: 2,
+        skipped_unchanged_count: 0,
+        deleted_paths: vec!["src/旧文件.rs".into(), "src/\\\"line\n.rs".into()],
+        tombstones: vec![],
+        files: vec![],
+        symbols: vec![],
+        references: vec![],
+        imports: vec![],
+        calls: vec![],
+        dependencies: vec![],
+        feature_flags: vec![],
+        framework_nodes: vec![],
+        framework_edges: vec![],
+        routes: vec![],
+        chunks: vec![],
+        workspaces: vec![],
+        diagnostics: vec![],
+    };
+    let bytes = serde_json::to_vec(&snapshot).unwrap();
+    let expected = format!(
+        "code-incremental-delta:{:016x}",
+        crate::identity::stable_hash64(&bytes)
+    );
+    let input = CodeIndexPublicationInput::from(snapshot);
+    let digest = input.delta_digest().unwrap();
+    assert_eq!(digest, expected);
+    for _ in 0..128 {
+        let page = input.clone();
+        assert!(std::ptr::eq(&*input, &*page));
+        assert!(std::ptr::eq(digest, page.delta_digest().unwrap()));
+    }
+    let mut detached = input.clone().into_owned().await.unwrap();
+    assert_eq!(detached, *input);
+    detached.deleted_paths.swap(0, 1);
+    assert_ne!(
+        CodeIndexPublicationInput::from(detached)
+            .delta_digest()
+            .unwrap(),
+        digest
+    );
+    assert_eq!(input.delta_digest().unwrap(), expected);
+
+    // Both shared and unique inputs must still route to the fenced API in a
+    // store that only implements the old owned-snapshot contract.
+    let fence = CodeIndexPublicationFence {
+        repository_id: "repo".into(),
+        task_id: "task".into(),
+        lease_owner: "owner".into(),
+        attempt_count: 1,
+        generation: 1,
+    };
+    for page in [input.clone(), input] {
+        assert_unavailable(
+            MinimalCodeRepositoryStore
+                .apply_code_index_snapshot_page(page, fence.clone())
+                .await,
+            "attempt-scoped snapshot publication for task 'task' scope 'scope' is unavailable",
+        );
     }
 }

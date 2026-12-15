@@ -1,75 +1,96 @@
-//! Loads and matches the shared scope-local symbol catalog for finalization.
+//! Probe just the indexed names used by imports. Stream same-name candidates
+//! until a second matching declaration proves ambiguity.
 
-use rusqlite::{Transaction, params};
+use rusqlite::{Connection, Statement, params};
 
-use crate::{
-    code::source_roots::source_module_candidates, domain::RepositoryCodeRange,
-    storage::StorageError,
-};
+use crate::{code::source_roots::source_module_candidates, storage::StorageError};
 
 #[cfg(test)]
 #[path = "mod_tests.rs"]
 mod tests;
 
-#[derive(Clone, Debug)]
-pub(super) struct SymbolKey {
-    pub(super) symbol_snapshot_id: String,
-    pub(super) path: String,
-    pub(super) name: String,
-    pub(super) line_range: RepositoryCodeRange,
+pub(super) struct ImportSymbols<'a> {
+    scope: &'a str,
+    candidates: Statement<'a>,
 }
 
-pub(super) fn load_once<'a>(
-    transaction: &Transaction<'_>,
-    source_scope: &str,
-    symbol_cache: &'a mut Option<Vec<SymbolKey>>,
-) -> Result<&'a [SymbolKey], StorageError> {
-    if symbol_cache.is_none() {
-        *symbol_cache = Some(load(transaction, source_scope)?);
+#[derive(Debug, Eq, PartialEq)]
+pub(super) enum ImportMatch {
+    Missing,
+    Unique {
+        path: String,
+        symbol_snapshot_id: String,
+    },
+    Ambiguous,
+}
+
+impl<'a> ImportSymbols<'a> {
+    pub(super) fn new(connection: &'a Connection, scope: &'a str) -> Result<Self, StorageError> {
+        let candidates = connection.prepare(
+            "SELECT path, symbol_snapshot_id FROM code_repository_symbols
+             WHERE source_scope = ?1 AND name = ?2",
+        )?;
+        Ok(Self { scope, candidates })
     }
 
-    Ok(symbol_cache
-        .as_deref()
-        .expect("symbol cache should be initialized after load"))
+    pub(super) fn lookup(
+        &mut self,
+        name: &str,
+        module_paths: &[String],
+    ) -> Result<ImportMatch, StorageError> {
+        let mut matches = ImportMatch::Missing;
+        let mut rows = self.candidates.query(params![self.scope, name])?;
+        while let Some(row) = rows.next()? {
+            let path = row.get_ref(0)?.as_str().map_err(rusqlite::Error::from)?;
+            if !path_matches_candidate(path, module_paths) {
+                continue;
+            }
+            if matches != ImportMatch::Missing {
+                return Ok(ImportMatch::Ambiguous);
+            }
+            matches = ImportMatch::Unique {
+                path: path.to_owned(),
+                symbol_snapshot_id: row.get(1)?,
+            };
+        }
+        Ok(matches)
+    }
 }
 
-pub(super) fn path_matches_candidate(path: &str, candidate: &str) -> bool {
-    let candidate = normalize_module_path(candidate);
-    path == candidate.as_str()
-        || source_module_candidates(path)
-            .iter()
-            .any(|module_path| module_path == &candidate)
+fn path_matches_candidate(path: &str, candidates: &[String]) -> bool {
+    let mut normalized = candidates
+        .iter()
+        .map(|candidate| normalize_module_path(candidate));
+    if normalized.clone().any(|candidate| candidate == path) {
+        return true;
+    }
+    let modules = source_module_candidates(path);
+    normalized.any(|candidate| modules.iter().any(|module| module == candidate))
 }
 
-fn load(transaction: &Transaction<'_>, source_scope: &str) -> Result<Vec<SymbolKey>, StorageError> {
-    let mut statement = transaction.prepare(
-        "
-        SELECT symbol_snapshot_id, path, name, line_start, line_end
-        FROM code_repository_symbols
-        WHERE source_scope = ?1
-        ORDER BY path ASC, line_start ASC, line_end DESC, name ASC
-        ",
-    )?;
-    let rows = statement.query_map(params![source_scope], |row| {
-        Ok(SymbolKey {
-            symbol_snapshot_id: row.get(0)?,
-            path: row.get(1)?,
-            name: row.get(2)?,
-            line_range: RepositoryCodeRange {
-                start: row.get(3)?,
-                end: row.get(4)?,
-            },
-        })
-    })?;
-
-    rows.collect::<Result<Vec<_>, _>>()
-        .map_err(StorageError::from)
-}
-
-fn normalize_module_path(path: &str) -> String {
+fn normalize_module_path(path: &str) -> &str {
     let mut normalized = path.trim();
     while let Some(stripped) = normalized.strip_prefix("./") {
         normalized = stripped;
     }
-    normalized.trim_end_matches('/').to_owned()
+    normalized.trim_end_matches('/')
+}
+
+#[cfg(test)]
+pub(super) fn symbol_fixture() -> Connection {
+    let db = Connection::open_in_memory().unwrap();
+    db.execute_batch(
+        "CREATE TABLE code_repository_symbols (
+             source_scope TEXT, name TEXT, path TEXT, symbol_snapshot_id TEXT
+         );
+         CREATE INDEX names ON code_repository_symbols(source_scope, name, path);
+         INSERT INTO code_repository_symbols VALUES
+             ('scope','Widget','src/one.rs','one'),
+             ('scope','Widget','src/two.rs','two'),
+             ('scope','RuntimeClient','src/protocol.ts','protocol'),
+             ('scope','RuntimeClient','src/other.ts','other'),
+             ('external','RuntimeClient','src/protocol.ts','ignored');",
+    )
+    .unwrap();
+    db
 }

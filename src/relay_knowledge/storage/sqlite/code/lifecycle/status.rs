@@ -2,8 +2,8 @@ use rusqlite::{Connection, OptionalExtension, params};
 
 use crate::{
     domain::{
-        CodeRepositoryRegistration, CodeRepositoryStatus, code_snapshot_expected_scope_id,
-        code_snapshot_scope_is_fact_versioned,
+        CodeContentIntegrity, CodeRepositoryRegistration, CodeRepositoryStatus,
+        code_snapshot_scope_is_fact_versioned, code_snapshot_scope_matches_identity,
     },
     storage::StorageError,
 };
@@ -116,11 +116,12 @@ pub(in crate::storage::sqlite::code) fn repository_statuses(
         )?;
         let rows = statement.query_map([], |row| {
             Ok(CodeRepositoryStatus {
+                content_integrity: content_integrity(connection, row.get(5)?)?,
                 repository_id: row.get(0)?,
                 alias: row.get(1)?,
                 root_path: row.get(2)?,
                 path_filters: parse_json_list(row.get::<_, String>(3)?)?,
-                language_filters: parse_json_list(row.get::<_, String>(4)?)?,
+                language_filters: parse_language_filters_json(row.get::<_, String>(4)?)?,
                 last_indexed_scope_id: row.get(5)?,
                 last_indexed_commit: row.get(6)?,
                 tree_hash: row.get(7)?,
@@ -173,6 +174,7 @@ pub(in crate::storage::sqlite::code) fn repository_scope_status(
         LEFT JOIN code_repository_index_checkpoints checkpoint
           ON checkpoint.source_scope = scope.source_scope
         WHERE scope.repository_id = ?1
+          AND scope.stale = 0
           AND scope.retiring = 0
           AND (
               scope.resolved_commit_sha = ?2
@@ -204,9 +206,10 @@ pub(in crate::storage::sqlite::code) fn repository_scope_status(
         ],
         |row| {
             let stored_path_filters = parse_json_list(row.get::<_, String>(8)?)?;
-            let stored_language_filters = parse_json_list(row.get::<_, String>(9)?)?;
+            let stored_language_filters = parse_language_filters_json(row.get::<_, String>(9)?)?;
             Ok((
                 CodeRepositoryStatus {
+                    content_integrity: content_integrity(connection, Some(row.get(0)?))?,
                     repository_id: base.repository_id.clone(),
                     alias: base.alias.clone(),
                     root_path: base.root_path.clone(),
@@ -281,15 +284,17 @@ pub(in crate::storage::sqlite::code) fn latest_repository_scope_status(
         LEFT JOIN code_repository_index_checkpoints checkpoint
           ON checkpoint.source_scope = scope.source_scope
         WHERE scope.repository_id = ?1
+          AND scope.stale = 0
           AND scope.retiring = 0
         ORDER BY coalesce(checkpoint.updated_at_ms, 0) DESC, scope.source_scope DESC
         ",
     )?;
     let rows = statement.query_map(params![&base.repository_id], |row| {
         let stored_path_filters = parse_json_list(row.get::<_, String>(9)?)?;
-        let stored_language_filters = parse_json_list(row.get::<_, String>(10)?)?;
+        let stored_language_filters = parse_language_filters_json(row.get::<_, String>(10)?)?;
         Ok((
             CodeRepositoryStatus {
+                content_integrity: content_integrity(connection, Some(row.get(0)?))?,
                 repository_id: base.repository_id.clone(),
                 alias: base.alias.clone(),
                 root_path: base.root_path.clone(),
@@ -342,39 +347,63 @@ fn status_matches_current_fact_version(status: &CodeRepositoryStatus) -> bool {
     let Some(tree_hash) = status.tree_hash.as_deref() else {
         return false;
     };
-    code_snapshot_expected_scope_id(
+    code_snapshot_scope_matches_identity(
         &status.repository_id,
         tree_hash,
         &status.path_filters,
         &status.language_filters,
+        source_scope,
     )
-    .is_some_and(|expected| expected == source_scope)
+}
+
+/// Scope IDs address content. The same Git tree can have multiple retained
+/// commits. Bind the requested revision only if it still owns this exact scope.
+/// Direct storage users may use a symbolic HEAD against an explicit scope.
+pub(in crate::storage::sqlite::code) fn required_query_scope(
+    connection: &Connection,
+    source_scope: &str,
+    selector: &str,
+) -> Result<CodeRepositoryStatus, StorageError> {
+    let commit = (!matches!(selector, "HEAD" | "worktree")).then_some(selector);
+    repository_scope_status_by_source_scope(connection, source_scope, commit)?.ok_or_else(|| {
+        StorageError::InvalidInput(format!(
+            "code repository source scope '{source_scope}' is not indexed for '{selector}'"
+        ))
+    })
 }
 
 pub(in crate::storage::sqlite::code) fn repository_scope_status_by_source_scope(
-    connection: &mut Connection,
+    connection: &Connection,
     source_scope: &str,
+    resolved_commit: Option<&str>,
 ) -> Result<Option<CodeRepositoryStatus>, StorageError> {
     connection
         .query_row(
             "
             SELECT r.repository_id, r.alias, r.root_path, scope.source_scope,
-                   scope.resolved_commit_sha, scope.tree_hash, scope.indexed_file_count,
+                   coalesce(?2, scope.resolved_commit_sha), scope.tree_hash, scope.indexed_file_count,
                    scope.symbol_count, scope.reference_count, scope.chunk_count, scope.stale,
                    scope.degraded_reason, scope.path_filters_json, scope.language_filters_json
             FROM code_repository_scopes scope
             JOIN code_repositories r ON r.repository_id = scope.repository_id
             WHERE scope.source_scope = ?1
               AND scope.retiring = 0
+              AND (?2 IS NULL OR scope.resolved_commit_sha = ?2 OR EXISTS (
+                  SELECT 1 FROM code_repository_commit_scopes alias
+                  WHERE alias.repository_id = scope.repository_id
+                    AND alias.resolved_commit_sha = ?2
+                    AND alias.source_scope = scope.source_scope
+              ))
             ",
-            params![source_scope],
+            params![source_scope, resolved_commit],
             |row| {
                 Ok(CodeRepositoryStatus {
+                    content_integrity: content_integrity(connection, Some(row.get(3)?))?,
                     repository_id: row.get(0)?,
                     alias: row.get(1)?,
                     root_path: row.get(2)?,
                     path_filters: parse_json_list(row.get::<_, String>(12)?)?,
-                    language_filters: parse_json_list(row.get::<_, String>(13)?)?,
+                    language_filters: parse_language_filters_json(row.get::<_, String>(13)?)?,
                     last_indexed_scope_id: Some(row.get(3)?),
                     last_indexed_commit: Some(row.get(4)?),
                     tree_hash: Some(row.get(5)?),
@@ -400,11 +429,12 @@ fn repository_status_by_column(
     let status = connection
         .query_row(column.query(), params![repository], |row| {
             Ok(CodeRepositoryStatus {
+                content_integrity: content_integrity(connection, row.get(5)?)?,
                 repository_id: row.get(0)?,
                 alias: row.get(1)?,
                 root_path: row.get(2)?,
                 path_filters: parse_json_list(row.get::<_, String>(3)?)?,
-                language_filters: parse_json_list(row.get::<_, String>(4)?)?,
+                language_filters: parse_language_filters_json(row.get::<_, String>(4)?)?,
                 last_indexed_scope_id: row.get(5)?,
                 last_indexed_commit: row.get(6)?,
                 tree_hash: row.get(7)?,
@@ -496,6 +526,14 @@ pub(in crate::storage::sqlite::code) fn parse_json_list(
     })
 }
 
+fn parse_language_filters_json(value: String) -> rusqlite::Result<Vec<String>> {
+    let filters = parse_json_list(value)?;
+    crate::domain::validate_code_language_filters(&filters).map_err(|error| {
+        rusqlite::Error::FromSqlConversionFailure(0, rusqlite::types::Type::Text, Box::new(error))
+    })?;
+    Ok(filters)
+}
+
 fn scope_matches_current_fact_version(status: &CodeRepositoryStatus) -> bool {
     let (Some(source_scope), Some(tree_hash)) = (
         status.last_indexed_scope_id.as_deref(),
@@ -507,13 +545,13 @@ fn scope_matches_current_fact_version(status: &CodeRepositoryStatus) -> bool {
         return true;
     }
 
-    code_snapshot_expected_scope_id(
+    code_snapshot_scope_matches_identity(
         &status.repository_id,
         tree_hash,
         &status.path_filters,
         &status.language_filters,
+        source_scope,
     )
-    .is_some_and(|expected| expected == source_scope)
 }
 
 pub(in crate::storage::sqlite::code) fn canonical_path_filters(filters: &[String]) -> Vec<String> {
@@ -579,11 +617,7 @@ fn path_filter_covers(stored_filter: &str, requested_filter: &str) -> bool {
 }
 
 fn value_filters_cover_request(stored_filters: &[String], requested_filters: &[String]) -> bool {
-    requested_filters.is_empty()
-        || stored_filters.is_empty()
-        || requested_filters
-            .iter()
-            .all(|requested_filter| stored_filters.contains(requested_filter))
+    crate::domain::code_language_scope_covers(stored_filters, requested_filters)
 }
 
 fn compatible_value_filters_cover_request(
@@ -624,20 +658,44 @@ fn value_scope_filters_cover_request(
     base_filters: &[String],
     requested_filters: &[String],
 ) -> bool {
-    let stored_extra = value_filters_excluding_base(stored_filters, base_filters);
-    if requested_filters.is_empty() {
-        return stored_extra.is_empty();
-    }
-    if stored_extra.is_empty() {
-        return value_filters_cover_request(base_filters, requested_filters);
-    }
-
-    value_filters_cover_request(&stored_extra, requested_filters)
+    let requested = crate::domain::code_scope_language_filters(base_filters, requested_filters);
+    crate::domain::code_language_scope_covers(stored_filters, &requested)
 }
 
-fn value_filters_excluding_base(filters: &[String], base_filters: &[String]) -> Vec<String> {
-    canonical_filter_values(filters)
-        .into_iter()
-        .filter(|filter| !base_filters.contains(filter))
-        .collect()
+fn content_integrity(
+    connection: &Connection,
+    scope: Option<String>,
+) -> rusqlite::Result<CodeContentIntegrity> {
+    let Some(scope) = scope else {
+        return Ok(CodeContentIntegrity::default());
+    };
+    let exists = connection.query_row(
+        "SELECT EXISTS(SELECT 1 FROM code_repository_scopes WHERE source_scope = ?1 AND retiring = 0)",
+        [&scope], |row| row.get::<_, bool>(0))?;
+    if exists {
+        super::super::diagnostic_counts::measure(connection, &scope)
+    } else {
+        Ok(CodeContentIntegrity::default())
+    }
+}
+
+/// Exact canonical-root lookup, retaining ambiguity instead of choosing another scope.
+pub(in crate::storage::sqlite::code) fn repository_at_root(
+    connection: &mut Connection,
+    root: &str,
+) -> Result<Option<CodeRepositoryStatus>, StorageError> {
+    let mut statement = connection.prepare("SELECT repository_id FROM code_repositories WHERE root_path = ?1 ORDER BY repository_id LIMIT 2")?;
+    let ids = statement
+        .query_map([root], |row| row.get::<_, String>(0))?
+        .collect::<Result<Vec<_>, _>>()?;
+    if ids.len() > 1 {
+        return Err(StorageError::InvalidInput(
+            "multiple registrations match the repository root".into(),
+        ));
+    }
+    drop(statement);
+    match ids.first() {
+        Some(id) => repository_status(connection, id),
+        None => Ok(None),
+    }
 }

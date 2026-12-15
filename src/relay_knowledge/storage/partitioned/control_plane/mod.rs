@@ -9,16 +9,15 @@ use crate::{
     },
     storage::{
         AuditQueryRequest, CodeChunkSearchRequest, CodeGraphStore, CodeReferenceSearchRequest,
-        CodeRepositoryStore, CodeSymbolSearchRequest, FileContentSearchHit,
-        FileContentSearchRequest, FileIndexDiagnostics, FileIndexRoot, FileIndexRootStatus,
-        FileIndexRootUpdate, FileSearchHit, FileSearchRequest, GraphCanvasStorageRequest,
-        GraphCanvasStorageSnapshot, GraphInspection, GraphSearchOutcome, GraphSearchRequest,
-        GraphStore, HealthStorageSnapshot, IndexCursor, IndexRefreshClaimRequest,
-        IndexRefreshCompletion, IndexRefreshDiagnostics, IndexRefreshFailure,
-        IndexRefreshQueueRequest, IndexRefreshTask, IndexStore, MutationLogEntry, MutationLogStore,
-        NewAuditEvent, NewProposal, ProposalDecision, ProposalListRequest, ServiceOperatorUpdate,
-        StorageFuture, WorkerTaskClaimRequest, WorkerTaskCompletion, WorkerTaskFailure,
-        WorkerTaskSeed,
+        CodeSymbolSearchRequest, FileContentSearchHit, FileContentSearchRequest,
+        FileIndexDiagnostics, FileIndexRoot, FileIndexRootStatus, FileIndexRootUpdate,
+        FileSearchHit, FileSearchRequest, GraphCanvasStorageRequest, GraphCanvasStorageSnapshot,
+        GraphInspection, GraphSearchOutcome, GraphSearchRequest, GraphStore, HealthStorageSnapshot,
+        IndexCursor, IndexRefreshClaimRequest, IndexRefreshCompletion, IndexRefreshDiagnostics,
+        IndexRefreshFailure, IndexRefreshQueueRequest, IndexRefreshTask, IndexStore,
+        MutationLogEntry, MutationLogStore, NewAuditEvent, NewProposal, ProposalDecision,
+        ProposalListRequest, RepositoryCatalogStore, ServiceOperatorUpdate, StorageFuture,
+        WorkerTaskClaimRequest, WorkerTaskCompletion, WorkerTaskFailure, WorkerTaskSeed,
     },
 };
 
@@ -47,6 +46,22 @@ pub(super) fn list_code_repositories(
                 statuses.push(control_status);
                 continue;
             };
+            let active_route = match shard_status.last_indexed_scope_id.clone() {
+                Some(source_scope) => {
+                    this.catalog
+                        .active_repository_for_scope(source_scope)
+                        .await?
+                        .as_deref()
+                        == Some(shard_status.repository_id.as_str())
+                }
+                None => false,
+            };
+            if shard_status.last_indexed_scope_id != control_status.last_indexed_scope_id
+                || !active_route
+            {
+                statuses.push(control_status);
+                continue;
+            }
             shard_status.alias = control_status.alias;
             statuses.push(shard_status);
         }
@@ -55,6 +70,14 @@ pub(super) fn list_code_repositories(
 }
 
 impl GraphStore for PartitionedSqliteKnowledgeStore {
+    fn evidence_document(
+        &self,
+        id: String,
+        source_scope: String,
+    ) -> StorageFuture<'_, Option<crate::domain::StoredEvidenceDocument>> {
+        self.control.evidence_document(id, source_scope)
+    }
+
     fn commit_mutation_batch(&self, batch: GraphMutationBatch) -> StorageFuture<'_, CommitReceipt> {
         self.control.commit_mutation_batch(batch)
     }
@@ -66,11 +89,7 @@ impl GraphStore for PartitionedSqliteKnowledgeStore {
 
     fn health_snapshot(&self, now_ms: u64) -> StorageFuture<'_, HealthStorageSnapshot> {
         let this = self.clone();
-        Box::pin(async move {
-            let mut snapshot = super::diagnostics::health_snapshot(&this, now_ms).await?;
-            snapshot.repository_code_totals = this.code_repository_totals().await?;
-            Ok(snapshot)
-        })
+        Box::pin(async move { super::diagnostics::health_snapshot(&this, now_ms).await })
     }
 
     fn graph_canvas(

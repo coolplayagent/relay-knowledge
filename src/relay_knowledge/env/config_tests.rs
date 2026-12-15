@@ -7,6 +7,64 @@ use crate::env::{
 };
 
 #[test]
+fn feedback_credential_is_explicit_and_debug_redacted() {
+    let secret = "github_pat_fixture_private_credential";
+    let config = EnvironmentConfig::from_pairs(
+        PlatformKind::Unix,
+        [
+            (HOME, "/home/fixture"),
+            (RELAY_KNOWLEDGE_FEEDBACK_GITHUB_TOKEN, secret),
+        ],
+    )
+    .expect("valid credential snapshot");
+    assert_eq!(
+        config
+            .feedback
+            .github_token
+            .as_ref()
+            .expect("credential captured")
+            .0,
+        Ok(secret.to_owned())
+    );
+    let debug = format!("{config:?}");
+    assert!(!debug.contains(secret));
+    assert!(debug.contains("[REDACTED]"));
+    let config = EnvironmentConfig::from_pairs(
+        PlatformKind::Unix,
+        [(HOME, "/home/fixture"), ("GITHUB_TOKEN", secret)],
+    )
+    .expect("snapshot");
+    assert!(
+        config.feedback.github_token.is_none(),
+        "unrelated credentials do not grant feedback access"
+    );
+}
+
+#[test]
+fn invalid_feedback_credentials_do_not_break_primary_runtime_configuration_or_reveal_values() {
+    let secret = "secret\ncredential";
+    let config = EnvironmentConfig::from_pairs(
+        PlatformKind::Unix,
+        [
+            (HOME, "/home/fixture"),
+            (RELAY_KNOWLEDGE_FEEDBACK_GITHUB_TOKEN, secret),
+        ],
+    )
+    .expect("invalid optional feedback token preserves ordinary commands");
+    assert!(
+        config
+            .feedback
+            .github_token
+            .as_ref()
+            .expect("invalid captured")
+            .0
+            .is_err()
+    );
+    assert!(!format!("{config:?}").contains(secret));
+    assert!(crate::net::NetworkConfig::from_overrides(&config.network).is_ok());
+}
+
+#[test]
 fn parses_platform_and_relay_overrides() {
     let config = EnvironmentConfig::from_pairs(
         PlatformKind::Unix,
@@ -196,6 +254,21 @@ fn invalid_telemetry_values_report_the_exact_variable() {
 }
 
 #[test]
+fn indexed_repository_retention_limit_rejects_zero() {
+    let error = EnvironmentConfig::from_pairs(
+        PlatformKind::Unix,
+        [(RELAY_KNOWLEDGE_CODE_INDEX_MAX_INDEXED_REPOSITORIES, "0")],
+    )
+    .expect_err("zero indexed repository retention limit should fail");
+
+    assert_eq!(
+        error.variable,
+        RELAY_KNOWLEDGE_CODE_INDEX_MAX_INDEXED_REPOSITORIES
+    );
+    assert_eq!(error.kind, EnvErrorKind::ZeroValue);
+}
+
+#[test]
 fn https_proxy_takes_precedence_over_http_proxy() {
     let config = EnvironmentConfig::from_pairs(
         PlatformKind::Unix,
@@ -222,6 +295,7 @@ fn windows_environment_names_are_case_insensitive() {
             ("home", "/home/alice"),
             ("appdata", "/roaming"),
             ("localappdata", "/local"),
+            ("relay_knowledge_data_dir", "E:\\Knowledge Data\\数据库"),
             ("relay_knowledge_http_bind", "localhost:8791"),
             ("ssl_verify", "off"),
         ],
@@ -235,5 +309,48 @@ fn windows_environment_names_are_case_insensitive() {
         Some(PathBuf::from("/local"))
     );
     assert_eq!(config.network.http_bind, Some("localhost:8791".to_owned()));
+    assert_eq!(
+        config.paths.data_dir,
+        Some(PathBuf::from("E:\\Knowledge Data\\数据库"))
+    );
     assert_eq!(config.network.ssl_verify, Some(false));
+}
+
+#[test]
+fn empty_sqlite_data_directory_reports_environment_error() {
+    for platform in [
+        PlatformKind::Unix,
+        PlatformKind::Macos,
+        PlatformKind::Windows,
+    ] {
+        let error = EnvironmentConfig::from_pairs(platform, [(RELAY_KNOWLEDGE_DATA_DIR, "")])
+            .expect_err("empty data directory must not silently use defaults");
+        assert_eq!(error.variable, RELAY_KNOWLEDGE_DATA_DIR);
+        assert_eq!(error.kind, EnvErrorKind::EmptyValue);
+    }
+}
+
+#[test]
+fn invalid_proxy_environment_values_reach_the_nonfatal_http_policy() {
+    for platform in [PlatformKind::Unix, PlatformKind::Windows] {
+        for value in ["", " ", "http://", "proxy.example:8080"] {
+            let config = EnvironmentConfig::from_pairs(platform, [(HTTPS_PROXY, value)]).unwrap();
+            assert!(config.network.proxy.is_some());
+            let remote =
+                RemoteCliEnvironmentConfig::from_pairs(platform, [(HTTPS_PROXY, value)]).unwrap();
+            assert_eq!(config.network, remote.network);
+        }
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn non_unicode_proxy_environment_is_preserved_as_invalid_optional_input() {
+    use std::os::unix::ffi::OsStringExt;
+    let config = EnvironmentConfig::from_pairs(
+        PlatformKind::Unix,
+        [(OsString::from(HTTPS_PROXY), OsString::from_vec(vec![0xff]))],
+    )
+    .unwrap();
+    assert_eq!(config.network.proxy.as_deref(), Some(""));
 }

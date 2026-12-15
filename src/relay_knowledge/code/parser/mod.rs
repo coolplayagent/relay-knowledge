@@ -3,6 +3,7 @@
 mod chunks;
 mod dependencies;
 mod file;
+mod frameworks;
 mod imports;
 mod languages;
 mod manual;
@@ -12,6 +13,7 @@ mod recovery;
 mod routes;
 mod syntax;
 mod text;
+mod type_ownership;
 pub(in crate::code) mod workspace;
 
 pub(in crate::code) use dependencies::{
@@ -80,6 +82,10 @@ mod enum_tests;
 #[cfg(test)]
 #[path = "tests/review.rs"]
 mod review_tests;
+
+#[cfg(test)]
+#[path = "tests/rust.rs"]
+mod rust_tests;
 
 #[cfg(test)]
 #[path = "tests/sql.rs"]

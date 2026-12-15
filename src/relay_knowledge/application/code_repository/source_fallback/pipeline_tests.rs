@@ -249,7 +249,7 @@ fn hybrid_fallback_uses_exact_file_filter_without_scope_path_lookup() {
 }
 
 #[test]
-fn hybrid_exact_path_fallback_uses_leading_identity_before_member_surface() {
+fn hybrid_exact_path_fallback_does_not_replace_missing_context_terms() {
     let request = request(
         "NoDestructor variadic constructor template instance type",
         CodeQueryKind::Hybrid,
@@ -264,12 +264,7 @@ fn hybrid_exact_path_fallback_uses_leading_identity_before_member_surface() {
     field_result.canonical_symbol_id =
         Some("repo://repo/util::no_destructor::NoDestructor.alignas".to_owned());
 
-    let plan = plan_code_grep_fallback(&status(), &request, &[field_result])
-        .expect("exact path hybrid query should plan declaration source recall");
-
-    assert_eq!(plan.query, "NoDestructor");
-    assert_eq!(plan.paths, ["util/no_destructor.h"]);
-    assert!(!plan.needs_scope_paths());
+    assert!(plan_code_grep_fallback(&status(), &request, &[field_result]).is_none());
 }
 
 #[test]
@@ -459,7 +454,7 @@ fn hybrid_source_surface_fallback_refreshes_related_incomplete_paths() {
 }
 
 #[test]
-fn import_fallback_runs_for_unresolved_external_imports_without_degrading() {
+fn import_fallback_repairs_incomplete_unresolved_external_import_surfaces() {
     let request = request("ProviderShared", CodeQueryKind::Imports, Vec::new());
     let mut import_hit = hit("src/component.tsx", "react");
     import_hit.edge_kind = Some("import".to_owned());
@@ -921,7 +916,11 @@ fn fallback_plan_reads_dirty_worktree_overlay_from_live_worktree() {
     assert!(plan.read_worktree_overlay);
 }
 
-fn request(query: &str, kind: CodeQueryKind, path_filters: Vec<String>) -> CodeRetrievalRequest {
+pub(super) fn request(
+    query: &str,
+    kind: CodeQueryKind,
+    path_filters: Vec<String>,
+) -> CodeRetrievalRequest {
     let selector = crate::domain::CodeRepositorySelector::new(
         "repo",
         "commit",
@@ -939,8 +938,9 @@ fn request(query: &str, kind: CodeQueryKind, path_filters: Vec<String>) -> CodeR
     .expect("request should validate")
 }
 
-fn status() -> CodeRepositoryStatus {
+pub(super) fn status() -> CodeRepositoryStatus {
     CodeRepositoryStatus {
+        content_integrity: Default::default(),
         repository_id: "repo".to_owned(),
         alias: "repo".to_owned(),
         root_path: "/tmp/repo".to_owned(),
@@ -959,8 +959,9 @@ fn status() -> CodeRepositoryStatus {
     }
 }
 
-fn hit(path: &str, excerpt: &str) -> CodeRetrievalHit {
+pub(super) fn hit(path: &str, excerpt: &str) -> CodeRetrievalHit {
     CodeRetrievalHit {
+        query_degraded: false,
         repository_id: "repo".to_owned(),
         scope_id: "scope".to_owned(),
         resolved_commit_sha: "commit".to_owned(),

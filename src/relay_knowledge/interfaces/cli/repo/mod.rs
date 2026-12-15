@@ -1,4 +1,7 @@
-use crate::domain::{CodeQueryKind, CodeRepositorySelector, FreshnessPolicy, SoftwareGlobalKind};
+use crate::domain::{
+    BusinessKnowledgeQueryKind, CodeQueryKind, CodeRepositorySelector, FrameworkKind,
+    FrameworkNodeKind, FreshnessPolicy, SoftwareExportProfile, SoftwareGlobalKind,
+};
 
 use super::{
     CliError, OutputFormat,
@@ -6,6 +9,7 @@ use super::{
     render_response, serialize_line,
 };
 
+mod diagnostics;
 mod index;
 mod parser;
 mod query;
@@ -20,6 +24,7 @@ pub use runner::run_repo;
 /// Parsed `repo` CLI command.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum RepoCommand {
+    Diagnostics(crate::domain::CodeDiagnosticsRequest),
     List,
     Register {
         root_path: String,
@@ -34,6 +39,7 @@ pub enum RepoCommand {
         alias: String,
         ref_selector: String,
         dry_run: bool,
+        reuse_historical: bool,
     },
     IndexReset {
         alias: String,
@@ -83,6 +89,7 @@ pub enum RepoCommand {
         exclude_generated: bool,
     },
     FeatureFlags {
+        filters: crate::domain::CodeConfigFilter,
         alias: String,
         query: Option<String>,
         limit: usize,
@@ -91,22 +98,48 @@ pub enum RepoCommand {
         language_filters: Vec<String>,
         freshness: FreshnessPolicy,
     },
+    FrameworkGraph {
+        alias: String,
+        query: Option<String>,
+        frameworks: Vec<FrameworkKind>,
+        kinds: Vec<FrameworkNodeKind>,
+        limit: usize,
+        ref_selector: String,
+        path_filters: Vec<String>,
+        freshness: FreshnessPolicy,
+    },
     Impact {
         alias: String,
         base_ref: String,
         head_ref: String,
         limit: usize,
     },
-    Status {
-        alias: String,
-    },
+    Status(crate::domain::CodeRepositoryStatusRequest),
     Report {
         alias: String,
     },
     Software {
+        cursor: Option<String>,
+        path_filters: Vec<String>,
         alias: String,
         ref_selector: String,
         kind: SoftwareGlobalKind,
+        freshness: FreshnessPolicy,
+        limit: usize,
+    },
+    SoftwareExport {
+        alias: String,
+        ref_selector: String,
+        profile: SoftwareExportProfile,
+        freshness: FreshnessPolicy,
+        limit: usize,
+    },
+    Business {
+        alias: String,
+        ref_selector: String,
+        domain: Option<String>,
+        query: Option<String>,
+        kind: BusinessKnowledgeQueryKind,
         freshness: FreshnessPolicy,
         limit: usize,
     },

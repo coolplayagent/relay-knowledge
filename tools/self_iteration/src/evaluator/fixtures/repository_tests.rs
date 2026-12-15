@@ -33,6 +33,19 @@ fn generated_language_fixtures_write_syntax_dense_sources() {
         "index_performance_many_files_v1",
     )
     .expect("index performance fixture should write");
+    let topics = root.join("topics_performance");
+    create_generated_repository_files(&topics, "index_performance_many_topics_v1")
+        .expect("heading fixture should write");
+    let docs = topics.join("docs");
+    assert_eq!(std::fs::read_dir(&docs).unwrap().count(), 256);
+    let last = std::fs::read_to_string(docs.join("guide_255.md")).unwrap();
+    assert_eq!(last.matches("## ").count(), 256);
+    assert!(last.ends_with("## Entry 255 item 255\n\n"));
+    create_generated_repository_files(
+        &root.join("calls_performance"),
+        "index_performance_many_calls_v1",
+    )
+    .expect("call-heavy performance fixture should write");
     create_generated_repository_files(
         &root.join("wide_index_performance"),
         "index_performance_wide_mixed_files_v1",
@@ -46,6 +59,12 @@ fn generated_language_fixtures_write_syntax_dense_sources() {
     create_generated_repository_files(&root.join("agent_workflow"), "agent_workflow_v1")
         .expect("agent workflow fixture should write");
 
+    let calls = root.join("calls_performance/src");
+    assert_eq!(std::fs::read_dir(&calls).unwrap().count(), 128);
+    let tail = std::fs::read_to_string(calls.join("worker_127.rs")).unwrap();
+    assert_eq!(tail.matches("value = rk_step_").count(), 320);
+    assert_eq!(tail.matches("value = rk_step_127_15(value)").count(), 20);
+    assert!(tail.ends_with("    value = rk_call_tail(value);\n    value\n}\n"));
     assert!(!root.join("c/.relay-knowledge-fixture-version").exists());
     assert!(
         !root
@@ -90,6 +109,9 @@ fn generated_language_fixtures_write_syntax_dense_sources() {
     let performance_tail =
         std::fs::read_to_string(root.join("index_performance/src/shard_015/file_1023.rs"))
             .expect("index performance tail source");
+    let performance_discovered_dependency =
+        std::fs::read_to_string(root.join("index_performance/external_deps/rust_sdk/lib.rs"))
+            .expect("index performance discovered dependency source");
     let wide_performance_tail = std::fs::read_to_string(
         root.join("wide_index_performance/crates/perf_core/src/shard_031/file_2047.rs"),
     )
@@ -127,10 +149,90 @@ fn generated_language_fixtures_write_syntax_dense_sources() {
     assert_eq!(c_fragment.lines().count(), 256);
     assert!(c_fragment.contains(".flags = RK_PERF_ENTRY_VALID"));
     assert!(performance_tail.contains("rk_perf_target_1023"));
+    assert!(performance_discovered_dependency.contains("rk_perf_discovered_dependency"));
     assert!(wide_performance_tail.contains("rk_wide_target_2047"));
     assert!(wide_performance_bridge.contains("rk_wide_bridge_dispatch"));
+    assert_eq!(
+        wide_performance_bridge
+            .matches("rk_wide_target_2047(")
+            .count(),
+        2
+    );
     assert!(agent_context.contains("AgentContextPackBuilder"));
     assert!(agent_policy.contains("AGENT_POLICY_BUDGET"));
+
+    std::fs::remove_dir_all(&root).expect("cleanup fixture");
+}
+
+#[test]
+fn software_global_fixture_keeps_valid_legacy_map_metadata() {
+    let root = std::env::temp_dir().join(format!(
+        "relay-knowledge-software-global-fixture-test-{}",
+        std::process::id()
+    ));
+    if root.exists() {
+        std::fs::remove_dir_all(&root).expect("remove stale fixture");
+    }
+
+    create_generated_repository_files(&root, "software_global_v1")
+        .expect("software global fixture should write");
+    let map = std::fs::read_to_string(root.join(".knowledge/knowledge-map.yaml"))
+        .expect("software global knowledge map");
+    let readme = std::fs::read_to_string(root.join("README.md")).expect("software global README");
+    let catalog =
+        std::fs::read_to_string(root.join("docs/catalog.md")).expect("software catalog metadata");
+
+    assert!(map.contains("updated_at: unix:0"));
+    assert!(map.contains("summary: Created software projection knowledge route."));
+    assert!(readme.contains("# Getting Started"));
+    assert!(readme.contains("## Chapter Index"));
+    assert!(catalog.contains("software-system: relay-platform"));
+
+    std::fs::remove_dir_all(&root).expect("cleanup fixture");
+}
+
+#[test]
+fn repository_map_graph_fixture_keeps_v4_refs_content_addressed_and_orphans_unlisted() {
+    use sha2::{Digest, Sha256};
+
+    let root = std::env::temp_dir().join(format!(
+        "relay-knowledge-repository-map-graph-fixture-test-{}",
+        std::process::id()
+    ));
+    if root.exists() {
+        std::fs::remove_dir_all(&root).expect("remove stale fixture");
+    }
+
+    create_generated_repository_files(&root, "repository_map_graph_v4")
+        .expect("repository map graph fixture should write");
+    let map = std::fs::read_to_string(root.join("knowledge/knowledge-map.yaml"))
+        .expect("knowledge map root");
+    let codespec = std::fs::read_to_string(root.join("codespec/codespec-map.yaml"))
+        .expect("CodeSpec map root");
+    let referenced = map
+        .lines()
+        .filter_map(|line| line.trim().strip_prefix("ref: "))
+        .collect::<Vec<_>>();
+    let shard_files = std::fs::read_dir(root.join("knowledge/topics"))
+        .expect("topic directory")
+        .collect::<Result<Vec<_>, _>>()
+        .expect("topic shards should list");
+
+    assert!(map.starts_with("schema_version: 4\nartifact_kind: map\nmap_type: knowledge"));
+    assert!(codespec.contains("map_type: codespec"));
+    assert_eq!(referenced.len(), 8);
+    assert_eq!(
+        shard_files.len(),
+        9,
+        "one locally valid shard stays orphaned"
+    );
+    for relative in referenced {
+        let content = std::fs::read(root.join("knowledge").join(relative))
+            .expect("referenced shard should exist");
+        let digest = format!("{:x}", Sha256::digest(content));
+        assert!(relative.ends_with(&format!("-{digest}.yaml")));
+    }
+    assert!(!map.contains("orphan-shadow-route"));
 
     std::fs::remove_dir_all(&root).expect("cleanup fixture");
 }

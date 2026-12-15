@@ -4,7 +4,7 @@ use std::collections::BTreeSet;
 
 use rusqlite::Connection;
 
-use super::evidence::{callers_for_symbols, chunks_for_paths, importers_for_modules};
+use super::evidence_test_support::{callers_for_symbols, chunks_for_paths, importers_for_modules};
 use crate::domain::{CodeImpactRequest, CodeRepositorySelector, CodeRepositoryStatus};
 
 #[test]
@@ -67,6 +67,7 @@ fn importer_evidence_batches_large_module_seed_sets() {
 
 fn status() -> CodeRepositoryStatus {
     CodeRepositoryStatus {
+        content_integrity: Default::default(),
         repository_id: "repo".to_owned(),
         alias: "repo".to_owned(),
         root_path: "/repo".to_owned(),

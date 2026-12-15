@@ -4,10 +4,7 @@ use std::collections::BTreeMap;
 
 use rusqlite::{Transaction, params};
 
-use super::{
-    search_documents,
-    symbols::{self, SymbolKey},
-};
+use super::{search_documents, symbols::ImportSymbols};
 use crate::storage::StorageError;
 
 mod languages;
@@ -15,31 +12,20 @@ mod module_paths;
 mod specifier;
 mod symbol_targets;
 
+#[cfg(test)]
+#[path = "resolution_tests.rs"]
+mod resolution_tests;
+
 pub(super) use languages::typescript;
 
 pub(super) fn resolve(
     transaction: &Transaction<'_>,
     source_scope: &str,
     files: &BTreeMap<String, String>,
-    symbol_cache: &mut Option<Vec<SymbolKey>>,
+    symbols: &mut ImportSymbols<'_>,
 ) -> Result<(), StorageError> {
     let module_paths = module_paths::index(files);
     let imports = load_import_keys(transaction, source_scope)?;
-    let symbols_by_name = if imports
-        .iter()
-        .any(|import| requires_symbol_index(import, files))
-    {
-        let mut symbols_by_name = BTreeMap::<String, Vec<SymbolKey>>::new();
-        for symbol in symbols::load_once(transaction, source_scope, symbol_cache)? {
-            symbols_by_name
-                .entry(symbol.name.clone())
-                .or_default()
-                .push(symbol.clone());
-        }
-        symbols_by_name
-    } else {
-        BTreeMap::new()
-    };
     let mut update_import = transaction.prepare(
         "
         UPDATE code_repository_imports
@@ -56,8 +42,8 @@ pub(super) fn resolve(
             &import.path,
             &import.module,
             &module_paths,
-            &symbols_by_name,
-        );
+            symbols,
+        )?;
         let (state, confidence, tier, target_hint) = resolution_fields(resolution, &import.module);
         update_import.execute(params![
             source_scope,
@@ -84,21 +70,6 @@ struct ImportKey {
     import_id: String,
     path: String,
     module: String,
-}
-
-fn requires_symbol_index(import: &ImportKey, files: &BTreeMap<String, String>) -> bool {
-    let statement = import.module.trim();
-    match files.get(&import.path).map(String::as_str) {
-        Some("python") => statement.starts_with("from "),
-        Some("java") => statement
-            .trim_end_matches(';')
-            .strip_prefix("import ")
-            .is_some_and(|body| body.trim_start().starts_with("static ")),
-        Some("typescript" | "tsx") => {
-            languages::typescript::needs_symbol_index(&import.path, statement)
-        }
-        _ => false,
-    }
 }
 
 fn load_import_keys(
@@ -128,9 +99,17 @@ fn resolution_fields(
     resolution: ImportResolution,
     module: &str,
 ) -> (&'static str, u16, &'static str, String) {
+    let unresolved_target_hint = || {
+        specifier::c_include_specifier(module)
+            .map(|specifier| specifier.target)
+            .unwrap_or(module)
+            .to_owned()
+    };
     match resolution {
         ImportResolution::Resolved(target_hint) => ("resolved", 8_000, "inferred", target_hint),
-        ImportResolution::Ambiguous => ("ambiguous", 5_000, "ambiguous", module.to_owned()),
-        ImportResolution::Unresolved => ("unresolved", 2_500, "ambiguous", module.to_owned()),
+        ImportResolution::Ambiguous => ("ambiguous", 5_000, "ambiguous", unresolved_target_hint()),
+        ImportResolution::Unresolved => {
+            ("unresolved", 2_500, "ambiguous", unresolved_target_hint())
+        }
     }
 }

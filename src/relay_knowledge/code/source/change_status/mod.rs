@@ -1,25 +1,75 @@
-//! Git name-status and worktree-status record parsing.
+//! NUL-framed Git raw diff, name-status and worktree-status records.
 
 use super::CodeIndexError;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(in crate::code) enum GitChange {
-    AddedOrModified { path: String },
-    Deleted { path: String },
-    Renamed { old_path: String, new_path: String },
-    Copied { old_path: String, new_path: String },
-    TypeChanged { path: String },
+    /// Both trees identify this exact path as an ordinary file.
+    ModifiedFile {
+        path: String,
+    },
+    AddedOrModified {
+        path: String,
+    },
+    Deleted {
+        path: String,
+    },
+    Renamed {
+        old_path: String,
+        new_path: String,
+    },
+    Copied {
+        old_path: String,
+        new_path: String,
+    },
+    TypeChanged {
+        path: String,
+    },
 }
 
-pub(in crate::code) fn parse_name_status_z(bytes: &[u8]) -> Result<Vec<GitChange>, CodeIndexError> {
+/// The stream limiter and the decoder must agree about the two-path records.
+/// Raw records put modes and object ids before the status and optional score.
+pub(super) fn diff_status_code(token: &[u8]) -> Option<u8> {
+    let status = if token.starts_with(b":") {
+        token.rsplit(|byte| *byte == b' ').next()?
+    } else {
+        token
+    };
+    status.first().copied()
+}
+
+fn modified_regular_file(header: &str, path: &str) -> bool {
+    // An invalid UTF-8 name may have collapsed onto another path in split_nul.
+    // Keep the ordinary tree probes for any uncertain identity or change kind.
+    if path.contains(char::REPLACEMENT_CHARACTER) {
+        return false;
+    }
+    let mut fields = header.split(' ');
+    let (Some(":100644" | ":100755"), Some("100644" | "100755"), Some(old), Some(new)) =
+        (fields.next(), fields.next(), fields.next(), fields.next())
+    else {
+        return false;
+    };
+    fields.next() == Some("M")
+        && fields.next().is_none()
+        && matches!(old.len(), 40 | 64)
+        && old.len() == new.len()
+        && [old, new].iter().all(|id| {
+            id.as_bytes().iter().all(u8::is_ascii_hexdigit)
+                && id.as_bytes().iter().any(|c| *c != b'0')
+        })
+}
+
+pub(in crate::code) fn parse_diff_z(bytes: &[u8]) -> Result<Vec<GitChange>, CodeIndexError> {
     let tokens = split_nul(bytes);
     let mut changes = Vec::new();
     let mut index = 0;
 
     while index < tokens.len() {
-        let status = &tokens[index];
+        let header = &tokens[index];
+        let status = diff_status_code(header.as_bytes());
         index += 1;
-        if status.starts_with('R') || status.starts_with('C') {
+        if matches!(status, Some(b'R' | b'C')) {
             let old_path = tokens.get(index).cloned().ok_or_else(|| {
                 CodeIndexError::InvalidInput("rename old path is missing".to_owned())
             })?;
@@ -27,7 +77,7 @@ pub(in crate::code) fn parse_name_status_z(bytes: &[u8]) -> Result<Vec<GitChange
                 CodeIndexError::InvalidInput("rename new path is missing".to_owned())
             })?;
             index += 2;
-            if status.starts_with('R') {
+            if status == Some(b'R') {
                 changes.push(GitChange::Renamed { old_path, new_path });
             } else {
                 changes.push(GitChange::Copied { old_path, new_path });
@@ -40,10 +90,12 @@ pub(in crate::code) fn parse_name_status_z(bytes: &[u8]) -> Result<Vec<GitChange
             .cloned()
             .ok_or_else(|| CodeIndexError::InvalidInput("changed path is missing".to_owned()))?;
         index += 1;
-        match status.chars().next() {
-            Some('D') => changes.push(GitChange::Deleted { path }),
-            Some('T') => changes.push(GitChange::TypeChanged { path }),
-            Some('A' | 'M') => changes.push(GitChange::AddedOrModified { path }),
+        match status {
+            Some(b'D') => changes.push(GitChange::Deleted { path }),
+            Some(b'T') => changes.push(GitChange::TypeChanged { path }),
+            Some(b'M') if modified_regular_file(header, &path) => {
+                changes.push(GitChange::ModifiedFile { path });
+            }
             _ => changes.push(GitChange::AddedOrModified { path }),
         }
     }

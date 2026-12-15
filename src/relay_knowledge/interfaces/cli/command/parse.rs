@@ -167,6 +167,7 @@ fn is_command_word(token: &str) -> bool {
             | "graph"
             | "index"
             | "worker"
+            | "feedback"
             | "proposal"
             | "audit"
             | "provider"
@@ -194,11 +195,15 @@ fn parse_action(tokens: Vec<String>) -> Result<CliAction, CliError> {
         "query" => knowledge::parse_query(&tokens[1..]),
         "files" => files::parse_files(&tokens[1..]),
         "map" => map::parse_map(&tokens[1..]),
+        "sources" | "evidence" | "research" => {
+            super::super::research::parse(&tokens[0], &tokens[1..])
+        }
         "repo" => repo::parse_repo(&tokens[1..]).map(CliAction::Repo),
         "repo-set" => repo_set::parse_repo_set(&tokens[1..]).map(CliAction::RepoSet),
         "graph" => knowledge::parse_graph(&tokens[1..]),
         "index" => knowledge::parse_index(&tokens[1..]),
         "worker" => operations::parse_worker(&tokens[1..]),
+        "feedback" => operations::feedback::parse(&tokens[1..]),
         "proposal" => operations::parse_proposal(&tokens[1..]),
         "audit" => operations::parse_audit(&tokens[1..]),
         "provider" => parse_provider(&tokens[1..]),

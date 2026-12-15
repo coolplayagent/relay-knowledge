@@ -14,7 +14,8 @@ use crate::{
 use super::super::runtime::{concurrency::run_limited, contracts::EvalRuntime};
 use super::{
     additional_languages::*, agent_workflow::*, c_and_cpp::*, common_languages::*,
-    cross_language::*, nonstandard_layout::*, software_global::*, writer::write_fixture_file,
+    cross_language::*, nonstandard_layout::*, repository_maps::*, software_global::*,
+    writer::write_fixture_file,
 };
 
 pub(in crate::evaluator) fn prepare_repository_path(
@@ -60,11 +61,34 @@ fn create_generated_repository_files(root: &Path, fixture: &str) -> Result<(), S
     if fixture == "grep_budget_v1" {
         return write_grep_budget_fixture(root);
     }
+    if fixture == "java_class_calls_v1" {
+        return super::java_class_calls::write_java_class_calls(root);
+    }
     if fixture == "index_performance_many_files_v1" {
         return write_index_performance_many_files_fixture(root);
     }
+    if fixture == "index_performance_many_topics_v1" {
+        for file in 0..256 {
+            let mut source = String::new();
+            for heading in 0..256 {
+                source.push_str(&format!("## Entry {file:03} item {heading:03}\n\n"));
+            }
+            write_fixture_file(&root.join(format!("docs/guide_{file:03}.md")), &source)?;
+        }
+        return Ok(());
+    }
+    if fixture == MANY_CALLS_FIXTURE {
+        for file in 0..MANY_CALLS_FILES {
+            let (path, source) = many_calls_source(file, 0);
+            write_fixture_file(&root.join(path), &source)?;
+        }
+        return Ok(());
+    }
     if fixture == "index_performance_c_fragment_v1" {
         return write_index_performance_c_fragment_fixture(root);
+    }
+    if fixture == "repository_map_graph_v4" {
+        return write_repository_map_graph_v4_fixture(root);
     }
     if fixture == "index_performance_wide_mixed_files_v1" {
         return write_index_performance_wide_mixed_files_fixture(root);
@@ -274,7 +298,10 @@ fn generated_repository_files(fixture: &str) -> Result<Vec<(&'static str, &'stat
             ("deploy/app.yaml", SOFTWARE_GLOBAL_K8S),
             ("infra/main.tf", SOFTWARE_GLOBAL_TERRAFORM),
             ("service/relay-global.service", SOFTWARE_GLOBAL_SYSTEMD),
+            ("api/openapi.yaml", SOFTWARE_GLOBAL_OPENAPI),
             ("docs/architecture.md", SOFTWARE_GLOBAL_ARCHITECTURE_MD),
+            ("README.md", SOFTWARE_GLOBAL_README_MD),
+            ("docs/catalog.md", SOFTWARE_GLOBAL_CATALOG_MD),
             (
                 ".knowledge/knowledge-map.yaml",
                 SOFTWARE_GLOBAL_KNOWLEDGE_MAP,
@@ -328,7 +355,45 @@ fn write_index_performance_many_files_fixture(root: &Path) -> Result<(), String>
         )?;
     }
 
+    write_fixture_file(
+        &root.join("external_deps/rust_sdk/lib.rs"),
+        "pub fn rk_perf_discovered_dependency(input: u64) -> u64 { input + 1 }\n",
+    )?;
+
     Ok(())
+}
+
+pub(super) const MANY_CALLS_FIXTURE: &str = "index_performance_many_calls_v1";
+pub(super) const MANY_CALLS_FILES: usize = 128;
+
+// Cross the reference discovery window and five full call projection pages.
+// The second revision changes the first target body in half the files while
+// keeping every call site and the distinct tail in the unchanged half.
+pub(super) fn many_calls_source(file: usize, first_value: usize) -> (String, String) {
+    let mut source = String::new();
+    for target in 0..16 {
+        let value = if target == 0 { first_value } else { target };
+        source.push_str(&format!(
+            "fn rk_step_{file:03}_{target:02}(value: u64) -> u64 {{ value ^ {value} }}\n"
+        ));
+    }
+    if file + 1 == MANY_CALLS_FILES {
+        source.push_str("fn rk_call_tail(value: u64) -> u64 { value ^ 37 }\n");
+    }
+    source.push_str(&format!(
+        "pub fn rk_worker_{file:03}(mut value: u64) -> u64 {{\n"
+    ));
+    for site in 0..320 {
+        let target = site % 16;
+        source.push_str(&format!(
+            "    value = rk_step_{file:03}_{target:02}(value);\n"
+        ));
+    }
+    if file + 1 == MANY_CALLS_FILES {
+        source.push_str("    value = rk_call_tail(value);\n");
+    }
+    source.push_str("    value\n}\n");
+    (format!("src/worker_{file:03}.rs"), source)
 }
 
 fn write_index_performance_c_fragment_fixture(root: &Path) -> Result<(), String> {
@@ -400,7 +465,8 @@ use crate::shard_031::file_2047::rk_wide_target_2047;
 pub fn rk_wide_bridge_dispatch(input: u64) -> u64 {
     let early = rk_wide_target_0000(input);
     let middle = rk_wide_target_1023(early);
-    rk_wide_target_2047(middle)
+    let late = rk_wide_target_2047(middle);
+    rk_wide_target_2047(late)
 }
 
 pub fn rk_wide_cross_shard_pipeline(values: &[u64]) -> u64 {

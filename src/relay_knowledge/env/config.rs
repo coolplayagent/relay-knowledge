@@ -4,13 +4,14 @@ use std::{env as process_env, ffi::OsString};
 
 pub use super::overrides::{EnvironmentConfig, RemoteCliEnvironmentConfig};
 use super::{
-    AgentEnvOverrides, EnvError, FileIndexEnvOverrides, NetworkEnvOverrides, PathEnvOverrides,
-    PlatformKind, RemoteCliEnvOverrides, RetrievalEnvOverrides, TelemetryEnvOverrides,
-    UpdateEnvOverrides, WatcherEnvOverrides, WorkerEnvOverrides,
+    AgentEnvOverrides, EnvError, FeedbackEnvOverrides, FeedbackGithubToken, FileIndexEnvOverrides,
+    NetworkEnvOverrides, PathEnvOverrides, PlatformKind, RemoteCliEnvOverrides,
+    RetrievalEnvOverrides, TelemetryEnvOverrides, UpdateEnvOverrides, WatcherEnvOverrides,
+    WorkerEnvOverrides,
     platform::{normalize_key, platform_environment},
     value_parser::{
         EnvironmentValues, bool_var, first_bool_var, first_string_var, path_var, positive_u64_var,
-        positive_usize_var, string_var,
+        positive_usize_var, secret_var, string_var,
     },
     variables::*,
 };
@@ -56,6 +57,14 @@ impl EnvironmentConfig {
             platform: platform_environment(&values, platform)?,
             paths: parse_path_overrides(&values)?,
             network: parse_network_overrides(&values)?,
+            feedback: FeedbackEnvOverrides {
+                // Feedback authentication is optional operational state. A bad
+                // credential must not prevent the original knowledge query.
+                github_token: match secret_var(&values, RELAY_KNOWLEDGE_FEEDBACK_GITHUB_TOKEN) {
+                    Ok(value) => value.map(|token| FeedbackGithubToken(Ok(token))),
+                    Err(_) => Some(FeedbackGithubToken(Err(()))),
+                },
+            },
             remote_cli: parse_remote_cli_overrides(&values)?,
             agent: parse_agent_overrides(&values)?,
             retrieval: parse_retrieval_overrides(&values)?,
@@ -65,6 +74,10 @@ impl EnvironmentConfig {
             telemetry: parse_telemetry_overrides(&values)?,
             watcher: parse_watcher_overrides(&values)?,
             storage_topology: string_var(&values, RELAY_KNOWLEDGE_STORAGE_TOPOLOGY)?,
+            health_storage_budget_ms: positive_u64_var(
+                &values,
+                RELAY_KNOWLEDGE_HEALTH_STORAGE_BUDGET_MS,
+            )?,
         })
     }
 }
@@ -114,7 +127,10 @@ fn parse_network_overrides(values: &EnvironmentValues) -> Result<NetworkEnvOverr
                 ALL_PROXY,
                 ALL_PROXY_LOWER,
             ],
-        )?,
+        )
+        // Preserve invalid optional proxy input for the HTTP boundary's redacted
+        // warning/fallback, including empty or non-Unicode process values.
+        .unwrap_or_else(|_| Some(String::new())),
         no_proxy: first_string_var(values, &[NO_PROXY, NO_PROXY_LOWER])?,
         ssl_verify: first_bool_var(values, &[SSL_VERIFY, SSL_VERIFY_LOWER])?,
         qos_max_connections: positive_usize_var(values, RELAY_KNOWLEDGE_QOS_MAX_CONNECTIONS)?,
@@ -188,6 +204,10 @@ fn parse_worker_overrides(values: &EnvironmentValues) -> Result<WorkerEnvOverrid
         code_index_max_in_flight: positive_usize_var(
             values,
             RELAY_KNOWLEDGE_CODE_INDEX_MAX_IN_FLIGHT,
+        )?,
+        code_index_max_indexed_repositories: positive_usize_var(
+            values,
+            RELAY_KNOWLEDGE_CODE_INDEX_MAX_INDEXED_REPOSITORIES,
         )?,
         silent_updates_enabled: bool_var(values, RELAY_KNOWLEDGE_SILENT_UPDATES_ENABLED)?,
     })

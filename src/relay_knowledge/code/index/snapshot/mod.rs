@@ -3,9 +3,10 @@
 use std::{collections::BTreeMap, path::Path};
 
 use crate::domain::{
-    CodeCallRecord, CodeIndexSnapshot, CodeMonorepoWorkspace, CodePathTombstone,
-    CodeRepositoryRegistration, CodeRepositorySelector, CodeRouteRecord,
-    RepositoryCodeReferenceRecord, RepositoryCodeSymbolRecord, code_snapshot_scope_id,
+    CodeCallRecord, CodeFrameworkEdgeRecord, CodeFrameworkNodeRecord, CodeIndexSnapshot,
+    CodeMonorepoWorkspace, CodePathTombstone, CodeRepositoryRegistration, CodeRepositorySelector,
+    CodeRouteRecord, RepositoryCodeReferenceRecord, RepositoryCodeSymbolRecord,
+    code_call_targets::materialized_call_name, code_snapshot_scope_id,
 };
 
 use super::{identity, ids::stable_id};
@@ -160,7 +161,14 @@ fn workspace_manifest_read_allowed(relative_path: &str, path_filters: &[String])
 fn is_workspace_manifest_path(relative_path: &str) -> bool {
     matches!(
         relative_path.rsplit('/').next(),
-        Some("pnpm-workspace.yaml" | "go.work" | "package.json" | "Cargo.toml" | "go.mod")
+        Some(
+            "pnpm-workspace.yaml"
+                | "go.work"
+                | "package.json"
+                | "Cargo.toml"
+                | "go.mod"
+                | "pom.xml"
+        )
     )
 }
 
@@ -181,6 +189,7 @@ fn path_filter_covers(filter: &str, path: &str) -> bool {
             .is_some_and(|rest| rest.starts_with('/'))
 }
 
+#[derive(Debug, Clone)]
 pub(in crate::code) struct SnapshotBuild {
     pub(in crate::code) repository_id: String,
     pub(in crate::code) source_scope: String,
@@ -201,6 +210,8 @@ pub(in crate::code) struct SnapshotBuild {
     calls: Vec<CodeCallRecord>,
     pub(in crate::code) dependencies: Vec<crate::domain::CodeDependencyRecord>,
     pub(in crate::code) feature_flags: Vec<crate::domain::CodeFeatureFlagRecord>,
+    pub(in crate::code) framework_nodes: Vec<CodeFrameworkNodeRecord>,
+    pub(in crate::code) framework_edges: Vec<CodeFrameworkEdgeRecord>,
     pub(in crate::code) chunks: Vec<crate::domain::RepositoryCodeChunkRecord>,
     pub(in crate::code) routes: Vec<CodeRouteRecord>,
     pub(in crate::code) diagnostics: Vec<crate::domain::CodeFileDiagnostic>,
@@ -215,6 +226,25 @@ pub(in crate::code) struct SnapshotScopeFilters {
 }
 
 impl SnapshotBuild {
+    pub(in crate::code) fn bind_verified_source_scope(
+        &mut self,
+        source_scope: &str,
+    ) -> Result<(), crate::code::CodeIndexError> {
+        if !crate::domain::code_snapshot_scope_matches_identity(
+            &self.repository_id,
+            &self.tree_hash,
+            &self.path_filters,
+            &self.language_filters,
+            source_scope,
+        ) {
+            return Err(crate::code::CodeIndexError::InvalidInput(format!(
+                "source scope '{source_scope}' does not match the snapshot identity"
+            )));
+        }
+        self.source_scope = source_scope.to_owned();
+        Ok(())
+    }
+
     #[cfg(test)]
     pub(in crate::code) fn new(
         registration: &CodeRepositoryRegistration,
@@ -251,8 +281,10 @@ impl SnapshotBuild {
         skipped_unchanged_count: usize,
     ) -> Self {
         let path_filters = merged_filters(&registration.path_filters, &selector.path_filters);
-        let language_filters =
-            merged_filters(&registration.language_filters, &selector.language_filters);
+        let language_filters = crate::domain::code_scope_language_filters(
+            &registration.language_filters,
+            &selector.language_filters,
+        );
         Self::new_with_scope_filters(
             registration,
             commit,
@@ -304,6 +336,8 @@ impl SnapshotBuild {
             calls: Vec::new(),
             dependencies: Vec::new(),
             feature_flags: Vec::new(),
+            framework_nodes: Vec::new(),
+            framework_edges: Vec::new(),
             routes: Vec::new(),
             chunks: Vec::new(),
             diagnostics: Vec::new(),
@@ -322,10 +356,10 @@ impl SnapshotBuild {
             .iter()
             .filter(|reference| reference.kind == "call")
             .map(|reference| {
-                let caller = caller_for_line(
+                let caller = caller_for_position(
                     &symbols_by_path,
                     &reference.path,
-                    reference.line_range.start,
+                    reference.byte_range.start,
                 );
                 let (caller_symbol_snapshot_id, caller_name) = caller
                     .map(|symbol| {
@@ -336,15 +370,20 @@ impl SnapshotBuild {
                     })
                     .unwrap_or((None, None));
 
-                let callee_name = reference
+                let resolved_name = reference
                     .target_symbol_snapshot_id
                     .as_deref()
                     .and_then(|symbol_id| symbols_by_id.get(symbol_id))
-                    .map(|symbol| symbol.name.clone())
-                    .or_else(|| reference.target_hint.clone())
-                    .unwrap_or_else(|| reference.name.clone());
+                    .map(|symbol| symbol.name.as_str());
+                let callee_name = materialized_call_name(
+                    resolved_name,
+                    &reference.name,
+                    reference.target_hint.as_deref(),
+                )
+                .to_owned();
 
                 CodeCallRecord {
+                    byte_range: Some(reference.byte_range.clone()),
                     repository_id: reference.repository_id.clone(),
                     source_scope: reference.source_scope.clone(),
                     call_id: stable_id(
@@ -393,6 +432,8 @@ impl SnapshotBuild {
             calls: self.calls,
             dependencies: self.dependencies,
             feature_flags: self.feature_flags,
+            framework_nodes: self.framework_nodes,
+            framework_edges: self.framework_edges,
             routes: self.routes,
             chunks: self.chunks,
             workspaces: self.workspaces,
@@ -410,6 +451,8 @@ impl SnapshotBuild {
         self.calls.append(&mut other.calls);
         self.dependencies.append(&mut other.dependencies);
         self.feature_flags.append(&mut other.feature_flags);
+        self.framework_nodes.append(&mut other.framework_nodes);
+        self.framework_edges.append(&mut other.framework_edges);
         self.routes.append(&mut other.routes);
         self.chunks.append(&mut other.chunks);
         self.diagnostics.append(&mut other.diagnostics);
@@ -444,6 +487,13 @@ impl SnapshotBuild {
         entries: &[GitTreeEntry],
         config: &crate::domain::CodeWorkspaceDetectionConfig,
     ) {
+        self.source_scope = crate::domain::code_snapshot_scope_id_with_workspace_detection(
+            &self.repository_id,
+            &self.tree_hash,
+            &self.path_filters,
+            &self.language_filters,
+            config,
+        );
         self.workspaces = detect_workspaces_for_source_snapshot(
             root_path,
             kind,
@@ -477,17 +527,17 @@ fn build_symbol_id_index(
     index
 }
 
-fn caller_for_line<'a>(
+fn caller_for_position<'a>(
     symbols_by_path: &'a BTreeMap<&str, Vec<&'a RepositoryCodeSymbolRecord>>,
     path: &str,
-    line: u32,
+    byte: u32,
 ) -> Option<&'a RepositoryCodeSymbolRecord> {
     symbols_by_path
         .get(path)?
         .iter()
         .copied()
-        .filter(|symbol| symbol.line_range.start <= line && symbol.line_range.end >= line)
-        .max_by_key(|symbol| symbol.line_range.start)
+        .filter(|symbol| symbol.byte_range.start <= byte && symbol.byte_range.end > byte)
+        .min_by_key(|symbol| symbol.byte_range.end - symbol.byte_range.start)
 }
 
 pub(in crate::code) fn merged_filters(left: &[String], right: &[String]) -> Vec<String> {

@@ -13,7 +13,8 @@ use crate::domain::{
 
 use super::{
     MAX_INCREMENTAL_CHANGED_PATHS, MAX_INCREMENTAL_GITLINK_EXPANDED_PATHS,
-    filesystem_delta::build_filesystem_delta_snapshot, tracked_entry_scope_for_selector,
+    filesystem_delta::build_filesystem_delta_snapshot, parse_workers::parse_files,
+    tracked_entry_scope_for_selector,
 };
 use crate::code::{
     CodeIndexError,
@@ -27,7 +28,7 @@ use crate::code::{
         self, discover_source_layout, effective_index_path_filters_for_layouts,
         path_is_selected_with_layout, path_scope_overlaps,
     },
-    snapshot::{self, SnapshotBuild, SnapshotScopeFilters},
+    snapshot::{SnapshotBuild, SnapshotScopeFilters},
     source::{
         RepositorySourceKind, git_tree_hash_with_submodules, gitlink as source_gitlink,
         gitlink::paths as source_gitlink_paths, source_batch_bytes_after_content_verification,
@@ -93,8 +94,10 @@ pub(super) fn build_incremental_snapshot(
         &[&source_layout, &base_source_layout, &previous_source_layout],
     );
     let effective_path_filters = path_filters.clone();
-    let language_filters =
-        snapshot::merged_filters(&registration.language_filters, &selector.language_filters);
+    let language_filters = crate::domain::code_scope_language_filters(
+        &registration.language_filters,
+        &selector.language_filters,
+    );
     let prefetched_bytes = prefetch_changed_path_bytes(ChangedPathPrefetchRequest {
         registration,
         selector,
@@ -117,6 +120,8 @@ pub(super) fn build_incremental_snapshot(
         changes.len(),
         0,
     );
+    let mut parsed_edits =
+        parse_prefetched_edits(&build, &changes, &prefetched_bytes, request.previous_hashes)?;
     build.base_resolved_commit_sha = Some(base_commit.clone());
 
     build.detect_and_fill_workspaces(
@@ -216,6 +221,13 @@ pub(super) fn build_incremental_snapshot(
                     &new_path,
                 )? {
                     parse_changed_path(&mut build, &parse_context, &new_path)?;
+                }
+            }
+            GitChange::ModifiedFile { path } => {
+                if let Some(records) = parsed_edits.remove(path.as_str()) {
+                    build.append_file_records(records);
+                } else {
+                    parse_changed_path(&mut build, &parse_context, &path)?;
                 }
             }
             GitChange::AddedOrModified { path } | GitChange::TypeChanged { path } => {
@@ -503,9 +515,44 @@ fn prefetch_changed_path_bytes(
     Ok(paths.into_iter().zip(blobs).collect())
 }
 
+// Only the verified, selected prefetch group can run in parallel. Gitlink
+// expansion, tombstones, unchanged counts and non-prefetched paths retain
+// their diff order. A worker never reads another blob or publishes a batch.
+fn parse_prefetched_edits<'a>(
+    template: &SnapshotBuild,
+    changes: &[GitChange],
+    prefetched: &'a BTreeMap<String, Vec<u8>>,
+    previous_hashes: &BTreeMap<String, String>,
+) -> Result<BTreeMap<&'a str, SnapshotBuild>, CodeIndexError> {
+    let files = changes
+        .iter()
+        .filter_map(|change| {
+            let GitChange::ModifiedFile { path } = change else {
+                return None;
+            };
+            let (key, bytes) = prefetched.get_key_value(path)?;
+            if previous_hashes
+                .get(path)
+                .is_some_and(|hash| *hash == stable_content_hash(bytes))
+            {
+                return None;
+            }
+            Some((key.as_str(), bytes.as_slice()))
+        })
+        .collect::<Vec<_>>();
+    let parsed = parse_files(template, &files)?;
+    Ok(files
+        .into_iter()
+        .map(|(path, _)| path)
+        .zip(parsed)
+        .collect())
+}
+
 fn changed_head_path(change: &GitChange) -> Option<&str> {
     match change {
-        GitChange::AddedOrModified { path } | GitChange::TypeChanged { path } => Some(path),
+        GitChange::ModifiedFile { path }
+        | GitChange::AddedOrModified { path }
+        | GitChange::TypeChanged { path } => Some(path),
         GitChange::Renamed { new_path, .. } | GitChange::Copied { new_path, .. } => Some(new_path),
         GitChange::Deleted { .. } => None,
     }

@@ -4,7 +4,7 @@ use std::sync::Arc;
 
 use crate::{
     domain::{CodeParseStatusCounts, CodeRepositoryTotals, CodeSymbolGenerationCounts},
-    storage::{CodeRepositoryStore, SqliteGraphStore, StorageError},
+    storage::{CodeQueryReadStore, SqliteGraphStore, StorageError},
 };
 
 use super::{catalog::SqliteShardCatalog, routing::source_scope_store};
@@ -75,6 +75,7 @@ fn add_parse_status_counts(
         partial: left.partial.saturating_add(right.partial),
         text_only: left.text_only.saturating_add(right.text_only),
         failed: left.failed.saturating_add(right.failed),
+        excluded: left.excluded.saturating_add(right.excluded),
     }
 }
 

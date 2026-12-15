@@ -10,6 +10,7 @@ from pathlib import Path
 from urllib.parse import parse_qs, urlparse
 
 from playwright.sync_api import Page, expect
+from software_fixture import CODE_REPOSITORY_LIST_RESPONSE, software_response
 
 
 def test_web_diagnostics_render_browser_contract(page: Page) -> None:
@@ -47,7 +48,7 @@ def test_web_diagnostics_render_browser_contract(page: Page) -> None:
         expect(page.locator(".home-query-preview")).to_contain_text("graph cache freshness")
         expect(page.get_by_role("heading", name="GraphRAG readiness")).not_to_be_visible()
         expect(page.get_by_role("navigation", name="Primary")).to_be_visible()
-        expect(page.locator("aside nav a")).to_have_count(8)
+        expect(page.locator("aside nav a")).to_have_count(9)
         expect(page.get_by_role("link", name="Status")).to_have_attribute("aria-current", "page")
         assert page.locator("link[rel='icon']").get_attribute("href", timeout=5000).startswith(
             "data:image/svg+xml"
@@ -107,6 +108,12 @@ def test_web_diagnostics_render_browser_contract(page: Page) -> None:
 
         page.get_by_role("link", name="Runtime").click()
         expect(page.get_by_text("127.0.0.1:9900")).to_be_visible()
+        expect(page.get_by_text("Health snapshot budget")).to_be_visible()
+        expect(page.get_by_text("5000 ms", exact=True)).to_be_visible()
+        expect(page.get_by_text("invalid_proxy: ignored invalid environment proxy; using direct connections", exact=True)).to_be_visible()
+        expect(page.get_by_text("storage_busy: health snapshot timed out", exact=True)).to_be_visible()
+        expect(page.get_by_role("heading", name="Storage maintenance")).to_be_visible()
+        expect(page.get_by_text("Check WAL size and schedule a checkpoint during a maintenance window.", exact=True)).to_be_visible()
 
         page.get_by_role("link", name="Settings").click()
         expect(page.get_by_role("heading", name="Settings")).to_be_visible()
@@ -187,6 +194,26 @@ def test_web_diagnostics_render_browser_contract(page: Page) -> None:
         page.get_by_role("button", name="Fit graph to the viewport").click()
         page.get_by_role("button", name="Reset graph zoom and selection").click()
 
+        page.get_by_role("link", name="Software").click()
+        expect(page.get_by_role("heading", name="Software graph")).to_be_visible()
+        expect(page.get_by_label("Software repository")).to_have_value("relay")
+        expect(page.locator(".software-status")).to_contain_text("ontology 1.0.0")
+        expect(page.locator(".software-status")).to_contain_text("provenance 100%")
+        expect(page.locator(".software-status")).to_contain_text("1 conflicts")
+        expect(page.locator(".software-canvas canvas").first).to_be_visible()
+        page.evaluate(
+            """() => {
+                const host = document.querySelector("[data-testid='software-graph-canvas']");
+                host.__relaySelectSoftwareElement("software_entity:system");
+            }"""
+        )
+        expect(page.locator(".software-details")).to_contain_text("Checkout system")
+        expect(page.locator(".software-details")).to_contain_text("software system")
+        expect(page.locator(".software-conflicts tbody tr")).to_have_count(2)
+        expect(page.locator(".software-conflicts")).to_contain_text("database v1")
+        expect(page.locator(".software-conflicts")).to_contain_text("database v2")
+        expect(page.locator(".software-diagnostics")).to_contain_text("invalid range")
+
         page.get_by_role("link", name="Providers").click()
         expect(page.get_by_role("heading", name="Providers")).to_be_visible()
         expect(page.get_by_text("Semantic backend")).to_be_visible()
@@ -212,6 +239,40 @@ def test_web_diagnostics_render_browser_contract(page: Page) -> None:
         page.get_by_test_id("stage-operation").click()
         expect(page.locator(".staged-list").get_by_text("Ingest evidence")).to_be_visible()
 
+        page.get_by_role("tab", name="Map").click()
+        page.get_by_label("Repository alias").fill("docs-repo")
+        page.get_by_label("From version").fill("2")
+        page.get_by_label("Limit").fill("4")
+        expect(page.locator(".command-preview")).to_contain_text(
+            "map history --from 2 --limit 4"
+        )
+        expect(page.get_by_label("Limit")).to_have_attribute("max", "16")
+        expect(page.locator(".payload-preview")).to_contain_text('"repository": "docs-repo"')
+        page.get_by_test_id("run-operation").click()
+        expect(page.locator(".operation-result")).to_contain_text("Knowledge Map history")
+        expect(page.locator(".result-preview")).to_contain_text("knowledge.map.history")
+
+        page.get_by_role("tab", name="Research", exact=True).click()
+        page.get_by_label("Root authority").select_option("configured")
+        page.get_by_label("Configured root path").fill("/srv/research")
+        page.get_by_label("Source scope").fill("local-files")
+        page.locator('select[name="delivery"]').select_option("archive")
+        page.get_by_label("Catalog path").fill("sources/catalog.json")
+        page.get_by_label("Bundle path").fill("")
+        expect(page.locator(".payload-preview")).to_contain_text('"kind": "configured"')
+        expect(page.locator(".payload-preview")).to_contain_text('"delivery": "archive"')
+        page.get_by_test_id("run-operation").click()
+        expect(page.locator(".operation-result")).to_contain_text("Research delivery status")
+        expect(page.locator(".result-preview")).to_contain_text("research.status")
+        page.get_by_label("Research action").select_option("knowledge.map.plan")
+        page.get_by_label("Transaction JSON").fill('{"schema_version":1,"transaction_id":"browser-plan","operations":[]}')
+        expect(page.locator(".payload-preview")).to_contain_text('"transaction_id": "browser-plan"')
+        page.get_by_label("Research action").select_option("evidence.impact")
+        page.get_by_label("Stable node id").fill("concept-a")
+        page.get_by_label("New label").fill("Clarified category")
+        expect(page.locator(".payload-preview")).to_contain_text('"node": "concept-a"')
+        expect(page.locator(".payload-preview")).to_contain_text('"label": "Clarified category"')
+
         page.get_by_role("tab", name="Code").click()
         page.get_by_label("Action").select_option("impact")
         expect(page.get_by_label("Base")).to_be_visible()
@@ -223,7 +284,7 @@ def test_web_diagnostics_render_browser_contract(page: Page) -> None:
         expect(page.locator(".result-preview")).to_contain_text("worker.status")
 
         page.set_viewport_size({"width": 390, "height": 844})
-        expect(page.locator("aside nav a")).to_have_count(8)
+        expect(page.locator("aside nav a")).to_have_count(9)
         page.get_by_role("link", name="Status").click()
         mobile_graph = page.evaluate(
             """() => {
@@ -305,6 +366,8 @@ class DiagnosticsHandler(http.server.SimpleHTTPRequestHandler):
         elif path == "/api/web/graph/canvas":
             kind = parse_qs(parsed.query).get("kind", ["knowledge"])[0]
             self.write_json(graph_canvas_response(kind))
+        elif path == "/api/v1/code/repositories":
+            self.write_json(CODE_REPOSITORY_LIST_RESPONSE)
         elif path == "/api/configs/model/profiles":
             self.write_json(MODEL_PROFILES_RESPONSE)
         elif path == "/api/configs/model-fallback":
@@ -358,6 +421,11 @@ class DiagnosticsHandler(http.server.SimpleHTTPRequestHandler):
                     },
                 }
             )
+        elif path == "/api/v1/code/repositories/relay/software":
+            length = int(self.headers.get("Content-Length", "0"))
+            body = self.rfile.read(length)
+            request = json.loads(body.decode("utf-8"))
+            self.write_json(software_response(request["kind"]))
         elif path == "/api/configs/model/catalog:refresh":
             self.write_json(MODEL_CATALOG_RESPONSE)
         elif path == "/api/configs/model:probe":
@@ -515,6 +583,8 @@ RUNTIME = {
     "http_graceful_shutdown_timeout_ms": 10000,
     "http_max_request_body_bytes": 1048576,
     "http_proxy_configured": False,
+    "http_proxy_warning": "invalid_proxy: ignored invalid environment proxy; using direct connections",
+    "health_storage_budget_ms": 5000,
     "http_no_proxy_rules": 0,
     "http_ssl_verify": True,
     "qos_max_connections": 1024,
@@ -683,6 +753,8 @@ HEALTH_RESPONSE = {
         "stale": True,
     },
     "healthy": False,
+    "degraded_reason": "storage_busy: health snapshot timed out",
+    "storage_recommendations": ["Check WAL size and schedule a checkpoint during a maintenance window."],
     "graph": {
         "graph_version": 7,
         "entity_count": 3,

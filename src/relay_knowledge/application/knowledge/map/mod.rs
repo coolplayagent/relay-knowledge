@@ -1,333 +1,533 @@
-use std::{
-    error::Error,
-    fmt,
-    path::{Path, PathBuf},
-    time::{SystemTime, UNIX_EPOCH},
-};
+use std::path::PathBuf;
 
-use serde::Serialize;
 use tokio::fs;
-use tokio::time::{Duration, Instant, sleep};
+use tokio::time::Duration;
+#[cfg(test)]
+use tokio::time::sleep;
 
+#[cfg(test)]
+use crate::project::{
+    AGENT_CONTRACT_DIR_NAME, KNOWLEDGE_MAP_FILE_NAME, KNOWLEDGE_MAP_HISTORY_DIR_NAME,
+};
 use crate::{
-    api::{ApiMetadata, RequestContext},
-    domain::{
-        KnowledgeMap, KnowledgeMapChange, KnowledgeMapRoute, KnowledgeMapSource,
-        KnowledgeMapSourceKind,
+    api::RequestContext,
+    domain::{KnowledgeMap, RepositoryMapType, validate_directory_collection},
+    project::{
+        CODESPEC_MAP_RELATIVE_PATH, KNOWLEDGE_MAP_RELATIVE_PATH, KNOWLEDGE_MAP_TOPICS_DIR_NAME,
+        LEGACY_AGENT_CONTRACT_DIR_NAME, LEGACY_BUSINESS_GLOSSARY_RELATIVE_PATH,
     },
-    project::{AGENT_CONTRACT_DIR_NAME, KNOWLEDGE_MAP_FILE_NAME, KNOWLEDGE_MAP_RELATIVE_PATH},
 };
 
-/// Request to register a source in the repository knowledge map.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct KnowledgeMapSourceAddRequest {
-    pub id: String,
-    pub topic: String,
-    pub kind: KnowledgeMapSourceKind,
-    pub uri: String,
-    pub source_scope: Option<String>,
-    pub description: Option<String>,
-}
+mod artifact;
+mod batch;
+mod business_bootstrap;
+mod contracts;
+mod error;
+mod fs_contract;
+mod governance;
+mod history;
+mod lock;
+mod migration;
+mod query;
+mod source_mutation;
+mod validation;
 
-/// Response shared by map mutation commands.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
-pub struct KnowledgeMapMutationResponse {
-    pub metadata: ApiMetadata,
-    pub path: String,
-    pub map_version: u64,
-    pub summary: String,
-}
+pub(crate) use history::MAX_HISTORY_PAGE_SIZE;
+#[cfg(test)]
+use lock::{
+    ADVISORY_LOCK_MARKER, cleanup_transition_locks, transition_lock_prepared_path,
+    transition_lock_prepared_path_with_identity,
+};
 
-/// Response returned by read-only map commands.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
-pub struct KnowledgeMapShowResponse {
-    pub metadata: ApiMetadata,
-    pub path: String,
-    pub map: KnowledgeMap,
-}
+use artifact::*;
+pub use contracts::{
+    KnowledgeMapAgentSnippetResponse, KnowledgeMapHistoryResponse, KnowledgeMapHistoryWindow,
+    KnowledgeMapMutationResponse, KnowledgeMapRouteResponse, KnowledgeMapShowResponse,
+    KnowledgeMapSourceAddRequest, KnowledgeMapValidationResponse, KnowledgeMapView,
+};
+use contracts::{MutableKnowledgeMap, baseline_directories, metadata, now_stamp};
+pub use error::KnowledgeMapServiceError;
+use fs_contract::*;
 
-/// Response returned by topic routing commands.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
-pub struct KnowledgeMapRouteResponse {
-    pub metadata: ApiMetadata,
-    pub path: String,
-    pub topic: String,
-    pub route: Option<KnowledgeMapRoute>,
-    pub sources: Vec<KnowledgeMapSource>,
-}
-
-/// Response returned by validation commands.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
-pub struct KnowledgeMapValidationResponse {
-    pub metadata: ApiMetadata,
-    pub path: String,
-    pub valid: bool,
-    pub diagnostics: Vec<String>,
-}
-
-/// Response that contains the AGENTS.md reference snippet.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
-pub struct KnowledgeMapAgentSnippetResponse {
-    pub metadata: ApiMetadata,
-    pub snippet: String,
-}
+const WRITE_LOCK_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// File-backed service for the shared YAML knowledge navigation contract.
 pub struct KnowledgeMapService {
     repository_root: PathBuf,
+    map_type: RepositoryMapType,
 }
 
 impl KnowledgeMapService {
     pub fn new(repository_root: PathBuf) -> Self {
-        Self { repository_root }
+        Self {
+            repository_root,
+            map_type: RepositoryMapType::Knowledge,
+        }
+    }
+
+    pub(crate) fn for_type(&self, map_type: RepositoryMapType) -> Self {
+        Self {
+            repository_root: self.repository_root.clone(),
+            map_type,
+        }
     }
 
     pub async fn init(
         &self,
         context: &RequestContext,
     ) -> Result<KnowledgeMapMutationResponse, KnowledgeMapServiceError> {
-        let _lock = self.acquire_write_lock().await?;
+        let _mutation_locks = self.acquire_legacy_aware_mutation_locks().await?;
+        let _rollback_committed = self.recover_legacy_rollback_transition().await?;
+        self.recover_manifest_backup().await?;
+        self.recover_legacy_redirect_transition().await?;
+        self.prepare_legacy_migration().await?;
         let path = self.map_path();
         if fs::try_exists(&path).await? {
-            let mut map = self.load_map().await?;
-            if map.ensure_software_model_route()? {
-                map.record_change(
-                    "software-model.ensure",
-                    "Added the repository code-map-backed software-model route.".to_owned(),
+            let existing = fs::read_to_string(&path).await?;
+            let existing_schema_version =
+                serde_norway::from_str::<KnowledgeMapSchemaProbe>(&existing)
+                    .map_err(|error| KnowledgeMapServiceError::Yaml(error.to_string()))?
+                    .schema_version;
+            let mut snapshot = self.load_for_mutation().await?;
+            self.ensure_baseline_files(&snapshot.directories).await?;
+            let (software_changed, business_changed, glossary_created) =
+                if self.map_type == RepositoryMapType::Knowledge {
+                    let (software_changed, business_changed) = snapshot
+                        .map
+                        .ensure_reserved_repository_routes_snapshot(snapshot.omitted_through)?;
+                    (
+                        software_changed,
+                        business_changed,
+                        self.ensure_business_glossary(&snapshot).await?,
+                    )
+                } else {
+                    (false, false, false)
+                };
+            if software_changed || business_changed {
+                snapshot.map.record_change(
+                    "builtin-routes.ensure",
+                    "Ensured repository software-model and business-knowledge routes.".to_owned(),
                     now_stamp(),
                 );
-                self.write_map(&map).await?;
-                return Ok(self.mutation_response(
+                self.write_map(&mut snapshot).await?;
+                return Ok(self.initialization_response(
                     context,
-                    map.map_version,
-                    "initialized repository software-model route".to_owned(),
+                    &snapshot.map,
+                    "initialized repository software-model and business-knowledge routes"
+                        .to_owned(),
                 ));
             }
-            return Ok(self.mutation_response(
+            if existing_schema_version == 1 || snapshot.requires_publish {
+                let response_summary =
+                    snapshot.record_required_publication(existing_schema_version, now_stamp());
+                self.write_map(&mut snapshot).await?;
+                return Ok(self.initialization_response(context, &snapshot.map, response_summary));
+            }
+            self.finalize_recent_history_migration().await?;
+            return Ok(self.initialization_response(
                 context,
-                map.map_version,
-                "knowledge map and repository software-model route already exist".to_owned(),
+                &snapshot.map,
+                if glossary_created {
+                    "created missing repository business glossary".to_owned()
+                } else if self.map_type == RepositoryMapType::Codespec {
+                    "CodeSpec map and governed baseline directories already exist".to_owned()
+                } else {
+                    "Knowledge map and built-in repository routes already exist".to_owned()
+                },
             ));
         }
 
-        let map = KnowledgeMap::initial(now_stamp());
-        self.write_map(&map).await?;
-        Ok(self.mutation_response(
+        let mut snapshot = MutableKnowledgeMap::initial(self.map_type, now_stamp());
+        self.ensure_baseline_files(&snapshot.directories).await?;
+        if self.map_type == RepositoryMapType::Knowledge {
+            self.ensure_business_glossary(&snapshot).await?;
+        }
+        self.write_map(&mut snapshot).await?;
+        Ok(self.initialization_response(
             context,
-            map.map_version,
-            "created knowledge map with repository software-model route".to_owned(),
-        ))
-    }
-
-    pub async fn show(
-        &self,
-        context: &RequestContext,
-        topic: Option<String>,
-    ) -> Result<KnowledgeMapShowResponse, KnowledgeMapServiceError> {
-        let mut map = self.load_map().await?;
-        if let Some(topic) = topic {
-            map.sources.retain(|source| source.topic == topic);
-            map.routes.retain(|route| route.topic == topic);
-            map.topics.retain(|entry| entry.id == topic);
-        }
-        Ok(KnowledgeMapShowResponse {
-            metadata: metadata(context),
-            path: KNOWLEDGE_MAP_RELATIVE_PATH.to_owned(),
-            map,
-        })
-    }
-
-    pub async fn route(
-        &self,
-        context: &RequestContext,
-        topic: String,
-    ) -> Result<KnowledgeMapRouteResponse, KnowledgeMapServiceError> {
-        let map = self.load_map().await?;
-        let route = map
-            .routes
-            .iter()
-            .find(|route| route.topic == topic)
-            .cloned();
-        let source_order = route
-            .as_ref()
-            .map(|route| route.source_order.as_slice())
-            .unwrap_or(&[]);
-        let sources = source_order
-            .iter()
-            .filter_map(|id| map.sources.iter().find(|source| &source.id == id).cloned())
-            .collect();
-
-        Ok(KnowledgeMapRouteResponse {
-            metadata: metadata(context),
-            path: KNOWLEDGE_MAP_RELATIVE_PATH.to_owned(),
-            topic,
-            route,
-            sources,
-        })
-    }
-
-    pub async fn add_source(
-        &self,
-        context: &RequestContext,
-        request: KnowledgeMapSourceAddRequest,
-    ) -> Result<KnowledgeMapMutationResponse, KnowledgeMapServiceError> {
-        let _lock = self.acquire_write_lock().await?;
-        let mut map = self.load_or_initial().await?;
-        let id = request.id.clone();
-        let topic = request.topic.clone();
-        let source = KnowledgeMapSource::new(
-            request.id,
-            request.topic,
-            request.kind,
-            request.uri,
-            request.source_scope,
-            request.description,
-        )?;
-        map.add_source(source)?;
-        map.record_change(
-            "source.add",
-            format!("Added source '{id}' to topic '{topic}'."),
-            now_stamp(),
-        );
-        self.write_map(&map).await?;
-        Ok(self.mutation_response(context, map.map_version, format!("added source {id}")))
-    }
-
-    pub async fn update_source(
-        &self,
-        context: &RequestContext,
-        change: KnowledgeMapChange,
-    ) -> Result<KnowledgeMapMutationResponse, KnowledgeMapServiceError> {
-        let _lock = self.acquire_write_lock().await?;
-        let mut map = self.load_map().await?;
-        let id = change.id.clone();
-        map.update_source(change)?;
-        map.record_change(
-            "source.update",
-            format!("Updated source '{id}'."),
-            now_stamp(),
-        );
-        self.write_map(&map).await?;
-        Ok(self.mutation_response(context, map.map_version, format!("updated source {id}")))
-    }
-
-    pub async fn remove_source(
-        &self,
-        context: &RequestContext,
-        id: String,
-    ) -> Result<KnowledgeMapMutationResponse, KnowledgeMapServiceError> {
-        let _lock = self.acquire_write_lock().await?;
-        let mut map = self.load_map().await?;
-        map.remove_source(&id)?;
-        map.record_change(
-            "source.remove",
-            format!("Removed source '{id}'."),
-            now_stamp(),
-        );
-        self.write_map(&map).await?;
-        Ok(self.mutation_response(context, map.map_version, format!("removed source {id}")))
-    }
-
-    pub async fn validate(
-        &self,
-        context: &RequestContext,
-    ) -> Result<KnowledgeMapValidationResponse, KnowledgeMapServiceError> {
-        let mut diagnostics = Vec::new();
-        match self.load_map().await {
-            Ok(map) => {
-                if let Err(error) = map.validate() {
-                    diagnostics.push(error.to_string());
+            &snapshot.map,
+            match self.map_type {
+                RepositoryMapType::Knowledge => {
+                    "created Knowledge map with software-model and business-knowledge routes"
+                        .to_owned()
                 }
-            }
-            Err(error) => diagnostics.push(error.to_string()),
-        }
-
-        let agents_path = self.repository_root.join("AGENTS.md");
-        match fs::read_to_string(&agents_path).await {
-            Ok(contents) if contents.contains(KNOWLEDGE_MAP_RELATIVE_PATH) => {}
-            Ok(_) => diagnostics.push(format!(
-                "AGENTS.md does not reference {KNOWLEDGE_MAP_RELATIVE_PATH}"
-            )),
-            Err(error) => diagnostics.push(format!("failed to read AGENTS.md: {error}")),
-        }
-
-        Ok(KnowledgeMapValidationResponse {
-            metadata: metadata(context),
-            path: KNOWLEDGE_MAP_RELATIVE_PATH.to_owned(),
-            valid: diagnostics.is_empty(),
-            diagnostics,
-        })
+                RepositoryMapType::Codespec => {
+                    "created CodeSpec map with governed baseline directories".to_owned()
+                }
+            },
+        ))
     }
 
     pub fn agent_snippet(&self, context: &RequestContext) -> KnowledgeMapAgentSnippetResponse {
         KnowledgeMapAgentSnippetResponse {
             metadata: metadata(context),
-            snippet: format!("Knowledge map: {KNOWLEDGE_MAP_RELATIVE_PATH}"),
+            snippet: format!(
+                "CodeSpec map: {CODESPEC_MAP_RELATIVE_PATH}\nKnowledge map: {KNOWLEDGE_MAP_RELATIVE_PATH}"
+            ),
         }
     }
 
-    async fn load_or_initial(&self) -> Result<KnowledgeMap, KnowledgeMapServiceError> {
+    async fn load_or_initial(&self) -> Result<MutableKnowledgeMap, KnowledgeMapServiceError> {
         let path = self.map_path();
-        if fs::try_exists(&path).await? {
-            self.load_map().await
+        if fs::try_exists(&path).await? || fs::try_exists(self.backup_path()).await? {
+            self.load_for_mutation().await
         } else {
-            Ok(KnowledgeMap::initial(now_stamp()))
+            Ok(MutableKnowledgeMap::initial(self.map_type, now_stamp()))
         }
     }
 
-    async fn load_map(&self) -> Result<KnowledgeMap, KnowledgeMapServiceError> {
-        let content = fs::read_to_string(self.map_path()).await?;
-        let map = serde_norway::from_str::<KnowledgeMap>(&content)
-            .map_err(|error| KnowledgeMapServiceError::Yaml(error.to_string()))?;
-        map.validate()?;
-        Ok(map)
+    async fn load_for_mutation(&self) -> Result<MutableKnowledgeMap, KnowledgeMapServiceError> {
+        let content = self.read_root_content().await?;
+        self.load_mutation_snapshot(&content).await
     }
 
-    async fn write_map(&self, map: &KnowledgeMap) -> Result<(), KnowledgeMapServiceError> {
-        map.validate()?;
-        let dir = self.repository_root.join(AGENT_CONTRACT_DIR_NAME);
+    async fn load_mutation_snapshot(
+        &self,
+        content: &str,
+    ) -> Result<MutableKnowledgeMap, KnowledgeMapServiceError> {
+        let probe = serde_norway::from_str::<KnowledgeMapSchemaProbe>(content)
+            .map_err(|error| KnowledgeMapServiceError::Yaml(error.to_string()))?;
+        if probe.schema_version == 1 {
+            self.require_knowledge_map("legacy map read")?;
+            let mut map = serde_norway::from_str::<KnowledgeMap>(content)
+                .map_err(|error| KnowledgeMapServiceError::Yaml(error.to_string()))?;
+            map.schema_version = KnowledgeMap::SCHEMA_VERSION;
+            let _normalized_legacy_builtin_sources = normalize_legacy_builtin_sources(&mut map);
+            return Ok(MutableKnowledgeMap {
+                map_type: RepositoryMapType::Knowledge,
+                directories: baseline_directories(RepositoryMapType::Knowledge),
+                map,
+                omitted_through: 0,
+                requires_publish: true,
+                legacy_glossary_uri_normalized: false,
+            });
+        }
+        if !matches!(
+            probe.schema_version,
+            LEGACY_ARTIFACT_SCHEMA_VERSION
+                | DIRECTORY_ARTIFACT_SCHEMA_VERSION
+                | ARTIFACT_SCHEMA_VERSION
+        ) {
+            return Err(KnowledgeMapServiceError::Yaml(format!(
+                "unsupported schema_version {}",
+                probe.schema_version
+            )));
+        }
+        let manifest = parse_manifest(content)?;
+        let history_checkpoint = history_checkpoint(&manifest);
+        self.validate_manifest_identity(&manifest)?;
+        if probe.schema_version != ARTIFACT_SCHEMA_VERSION {
+            self.validate_archived_history(&manifest.history).await?;
+        }
+        let mut requires_publish = probe.schema_version != ARTIFACT_SCHEMA_VERSION;
+        let mut topics = Vec::with_capacity(manifest.topics.len());
+        let mut sources = Vec::new();
+        let mut routes = Vec::new();
+        let mut legacy_glossary_uri_normalized = false;
+        for topic_ref in &manifest.topics {
+            let (shard, normalized_legacy_glossary_uri) = self
+                .load_topic_shard_for_mutation(topic_ref, manifest.schema_version)
+                .await?;
+            requires_publish |= normalized_legacy_glossary_uri;
+            legacy_glossary_uri_normalized |= normalized_legacy_glossary_uri;
+            topics.push(shard.topic);
+            sources.extend(shard.sources);
+            routes.extend(shard.route);
+        }
+        let mut map = KnowledgeMap {
+            schema_version: KnowledgeMap::SCHEMA_VERSION,
+            map_version: manifest.map_version,
+            updated_at: manifest.updated_at,
+            topics,
+            sources,
+            routes,
+            history: manifest.history.recent,
+        };
+        let normalized_legacy_builtin_sources = normalize_legacy_builtin_sources(&mut map);
+        requires_publish |= normalized_legacy_builtin_sources;
+        legacy_glossary_uri_normalized |= normalized_legacy_builtin_sources;
+        if probe.schema_version != LEGACY_ARTIFACT_SCHEMA_VERSION
+            || self.map_type != RepositoryMapType::Knowledge
+        {
+            map.validate_snapshot(history_checkpoint)?;
+            KnowledgeMap::validate_glossary_layout(&map.sources, &manifest.directories)?;
+        }
+        Ok(MutableKnowledgeMap {
+            map_type: self.map_type,
+            directories: if manifest.directories.is_empty() {
+                baseline_directories(self.map_type)
+            } else {
+                manifest.directories
+            },
+            map,
+            omitted_through: history_checkpoint,
+            requires_publish,
+            legacy_glossary_uri_normalized,
+        })
+    }
+
+    async fn write_map(
+        &self,
+        snapshot: &mut MutableKnowledgeMap,
+    ) -> Result<(), KnowledgeMapServiceError> {
+        snapshot.map.validate_snapshot(snapshot.omitted_through)?;
+        validate_directory_collection(self.map_type, &snapshot.directories, true)?;
+        KnowledgeMap::validate_glossary_layout(&snapshot.map.sources, &snapshot.directories)?;
+        let dir = self.repository_root.join(self.contract_dir_name());
         fs::create_dir_all(&dir).await?;
-        let path = self.map_path();
-        let temp_path = dir.join(format!(
-            "{KNOWLEDGE_MAP_FILE_NAME}.{}.{}.tmp",
-            std::process::id(),
-            SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .map(|duration| duration.as_nanos())
-                .unwrap_or(0)
-        ));
-        let yaml = serde_norway::to_string(map)
-            .map_err(|error| KnowledgeMapServiceError::Yaml(error.to_string()))?;
-        fs::write(&temp_path, yaml).await?;
-        if cfg!(target_os = "windows") && fs::try_exists(&path).await? {
-            fs::remove_file(&path).await?;
+        let mut topic_refs = Vec::with_capacity(snapshot.map.topics.len());
+        for topic in &snapshot.map.topics {
+            let shard = KnowledgeMapTopicShard {
+                schema_version: ARTIFACT_SCHEMA_VERSION,
+                topic: topic.clone(),
+                sources: snapshot
+                    .map
+                    .sources
+                    .iter()
+                    .filter(|source| source.topic == topic.id)
+                    .cloned()
+                    .collect(),
+                route: snapshot
+                    .map
+                    .routes
+                    .iter()
+                    .find(|route| route.topic == topic.id)
+                    .cloned(),
+            };
+            let yaml = serialize_yaml(&shard)?;
+            let digest = content_digest(yaml.as_bytes());
+            let relative = format!(
+                "{KNOWLEDGE_MAP_TOPICS_DIR_NAME}/topic-{}-{digest}.yaml",
+                stable_id(&topic.id)
+            );
+            publish_immutable_in(
+                &self.repository_root,
+                self.contract_dir_name(),
+                &relative,
+                yaml.as_bytes(),
+            )
+            .await?;
+            topic_refs.push(KnowledgeMapTopicRef {
+                id: topic.id.clone(),
+                title: topic.title.clone(),
+                description: topic.description.clone(),
+                source_ids: shard
+                    .sources
+                    .iter()
+                    .map(|source| source.id.clone())
+                    .collect(),
+                r#ref: relative,
+                digest,
+            });
         }
-        fs::rename(&temp_path, &path).await?;
+
+        if snapshot.map.history.len() > RECENT_HISTORY_LIMIT {
+            let omitted = snapshot.map.history.len() - RECENT_HISTORY_LIMIT;
+            let discarded = snapshot
+                .map
+                .history
+                .drain(..omitted)
+                .next_back()
+                .ok_or_else(|| {
+                    KnowledgeMapServiceError::Integrity(
+                        "recent history compaction did not discard an entry".to_owned(),
+                    )
+                })?;
+            snapshot.omitted_through = discarded.version;
+        }
+        snapshot.map.validate_snapshot(snapshot.omitted_through)?;
+        let manifest = KnowledgeMapManifest {
+            schema_version: ARTIFACT_SCHEMA_VERSION,
+            artifact_kind: Some("map".to_owned()),
+            map_type: Some(snapshot.map_type),
+            map_version: snapshot.map.map_version,
+            updated_at: snapshot.map.updated_at.clone(),
+            directories: snapshot.directories.clone(),
+            topics: topic_refs,
+            history: KnowledgeMapHistoryManifest {
+                archived_through: 0,
+                omitted_through: snapshot.omitted_through,
+                archive: None,
+                index: None,
+                recent: snapshot.map.history.clone(),
+            },
+        };
+        self.publish_manifest(serialize_yaml(&manifest)?.as_bytes())
+            .await?;
+        if fs::try_exists(self.legacy_backup_path()).await? {
+            self.publish_legacy_redirect().await?;
+        }
+        if let Err(error) = self.finalize_recent_history_migration().await {
+            tracing::warn!(
+                map_type = self.map_type.as_str(),
+                map_version = snapshot.map.map_version,
+                error = %error,
+                "repository map was committed but recent-history cleanup requires maintenance"
+            );
+        }
+        snapshot.requires_publish = false;
         Ok(())
     }
 
-    async fn acquire_write_lock(&self) -> Result<KnowledgeMapWriteLock, KnowledgeMapServiceError> {
-        let dir = self.repository_root.join(AGENT_CONTRACT_DIR_NAME);
-        fs::create_dir_all(&dir).await?;
-        let path = dir.join(format!("{KNOWLEDGE_MAP_FILE_NAME}.lock"));
-        let deadline = Instant::now() + Duration::from_secs(10);
-        loop {
-            match fs::OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .open(&path)
-                .await
-            {
-                Ok(_) => return Ok(KnowledgeMapWriteLock { path }),
-                Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
-                    if Instant::now() >= deadline {
-                        return Err(KnowledgeMapServiceError::LockTimeout(path));
-                    }
-                    sleep(Duration::from_millis(25)).await;
-                }
-                Err(error) => return Err(KnowledgeMapServiceError::Io(error)),
+    async fn finalize_recent_history_migration(&self) -> Result<(), KnowledgeMapServiceError> {
+        let current = read_root_file(&self.repository_root, &self.map_path()).await?;
+        let current_probe = serde_norway::from_str::<KnowledgeMapSchemaProbe>(&current)
+            .map_err(|error| KnowledgeMapServiceError::Yaml(error.to_string()))?;
+        if current_probe.schema_version != ARTIFACT_SCHEMA_VERSION {
+            return Ok(());
+        }
+        if fs::try_exists(self.backup_path()).await? {
+            let backup = read_root_file(&self.repository_root, &self.backup_path()).await?;
+            let backup_probe = serde_norway::from_str::<KnowledgeMapSchemaProbe>(&backup)
+                .map_err(|error| KnowledgeMapServiceError::Yaml(error.to_string()))?;
+            if backup_probe.schema_version != ARTIFACT_SCHEMA_VERSION {
+                self.publish_manifest(current.as_bytes()).await?;
             }
         }
+        cleanup_history_artifacts_in(
+            &self.repository_root,
+            self.contract_dir_name(),
+            HISTORY_READER_GRACE_PERIOD,
+        )
+        .await?;
+        if self.map_type == RepositoryMapType::Knowledge
+            && self.legacy_history_cleanup_is_safe().await?
+        {
+            cleanup_history_artifacts_in(
+                &self.repository_root,
+                LEGACY_AGENT_CONTRACT_DIR_NAME,
+                HISTORY_READER_GRACE_PERIOD,
+            )
+            .await?;
+        }
+        let manifest = parse_manifest(&current)?;
+        cleanup_superseded_topic_shards_in(
+            &self.repository_root,
+            self.contract_dir_name(),
+            &self.backup_path(),
+            &manifest,
+            HISTORY_READER_GRACE_PERIOD,
+        )
+        .await;
+        Ok(())
+    }
+
+    async fn load_topic_shard_for_mutation(
+        &self,
+        topic_ref: &KnowledgeMapTopicRef,
+        manifest_schema_version: u16,
+    ) -> Result<(KnowledgeMapTopicShard, bool), KnowledgeMapServiceError> {
+        let contract_dir = self.read_contract_dir_name().await?;
+        self.load_topic_shard_with_legacy_glossary_normalization(
+            contract_dir,
+            topic_ref,
+            manifest_schema_version,
+            true,
+        )
+        .await
+    }
+
+    async fn load_topic_shard_in(
+        &self,
+        contract_dir: &str,
+        topic_ref: &KnowledgeMapTopicRef,
+        manifest_schema_version: u16,
+    ) -> Result<KnowledgeMapTopicShard, KnowledgeMapServiceError> {
+        self.load_topic_shard_with_legacy_glossary_normalization(
+            contract_dir,
+            topic_ref,
+            manifest_schema_version,
+            false,
+        )
+        .await
+        .map(|(shard, _normalized_legacy_glossary_uri)| shard)
+    }
+
+    async fn load_topic_shard_with_legacy_glossary_normalization(
+        &self,
+        contract_dir: &str,
+        topic_ref: &KnowledgeMapTopicRef,
+        manifest_schema_version: u16,
+        normalize_visible_legacy_glossary_uri: bool,
+    ) -> Result<(KnowledgeMapTopicShard, bool), KnowledgeMapServiceError> {
+        let content = read_verified_ref_in(
+            &self.repository_root,
+            contract_dir,
+            &topic_ref.r#ref,
+            &topic_ref.digest,
+        )
+        .await?;
+        let mut shard = serde_norway::from_str::<KnowledgeMapTopicShard>(&content)
+            .map_err(|error| KnowledgeMapServiceError::Yaml(error.to_string()))?;
+        let mut normalized_legacy_glossary_uri = false;
+        if contract_dir == LEGACY_AGENT_CONTRACT_DIR_NAME || normalize_visible_legacy_glossary_uri {
+            for source in &mut shard.sources {
+                if source.id == "repository-business-glossary"
+                    && source.uri == LEGACY_BUSINESS_GLOSSARY_RELATIVE_PATH
+                {
+                    source.uri = crate::project::BUSINESS_GLOSSARY_RELATIVE_PATH.to_owned();
+                    source.version = source.version.saturating_add(1);
+                    normalized_legacy_glossary_uri = true;
+                }
+            }
+        }
+        let expected_ref = format!(
+            "{KNOWLEDGE_MAP_TOPICS_DIR_NAME}/topic-{}-{}.yaml",
+            stable_id(&topic_ref.id),
+            topic_ref.digest
+        );
+        if topic_ref.r#ref != expected_ref
+            || shard.schema_version != manifest_schema_version
+            || shard.topic.id != topic_ref.id
+            || shard.topic.title != topic_ref.title
+            || shard.topic.description != topic_ref.description
+            || !shard
+                .sources
+                .iter()
+                .map(|source| source.id.as_str())
+                .eq(topic_ref.source_ids.iter().map(String::as_str))
+        {
+            return Err(KnowledgeMapServiceError::Integrity(format!(
+                "topic shard '{}' identity, metadata, or schema does not match the manifest",
+                topic_ref.r#ref
+            )));
+        }
+        validate_topic_shard(&shard)?;
+        Ok((shard, normalized_legacy_glossary_uri))
+    }
+
+    async fn publish_manifest(&self, content: &[u8]) -> Result<(), KnowledgeMapServiceError> {
+        let path = self.map_path();
+        let temp = temporary_path(&path);
+        let backup = self.backup_path();
+        if let Err(error) = fs::write(&temp, content).await {
+            let _ = fs::remove_file(&temp).await;
+            return Err(error.into());
+        }
+        let existed = fs::try_exists(&path).await?;
+        if existed {
+            if fs::try_exists(&backup).await? {
+                fs::remove_file(&backup).await?;
+            }
+            fs::rename(&path, &backup).await?;
+        }
+        if let Err(error) = fs::rename(&temp, &path).await {
+            if existed {
+                let _ = fs::rename(&backup, &path).await;
+            }
+            let _ = fs::remove_file(temp).await;
+            return Err(KnowledgeMapServiceError::Io(error));
+        }
+        Ok(())
+    }
+
+    async fn recover_manifest_backup(&self) -> Result<(), KnowledgeMapServiceError> {
+        let path = self.map_path();
+        let backup = self.backup_path();
+        if !fs::try_exists(&path).await? && fs::try_exists(&backup).await? {
+            fs::rename(backup, path).await?;
+        }
+        Ok(())
     }
 
     fn mutation_response(
@@ -337,80 +537,41 @@ impl KnowledgeMapService {
         summary: String,
     ) -> KnowledgeMapMutationResponse {
         KnowledgeMapMutationResponse {
+            business_bootstrap: None,
             metadata: metadata(context),
-            path: KNOWLEDGE_MAP_RELATIVE_PATH.to_owned(),
+            path: self.relative_path().to_owned(),
+            map_type: self.map_type,
             map_version,
             summary,
         }
     }
 
-    fn map_path(&self) -> PathBuf {
+    fn business_glossary_path(&self) -> PathBuf {
         self.repository_root
-            .join(Path::new(AGENT_CONTRACT_DIR_NAME))
-            .join(KNOWLEDGE_MAP_FILE_NAME)
+            .join(crate::project::BUSINESS_GLOSSARY_RELATIVE_PATH)
     }
 }
 
-/// Error surfaced by the file-backed knowledge map service.
-#[derive(Debug)]
-pub enum KnowledgeMapServiceError {
-    Io(std::io::Error),
-    Yaml(String),
-    Domain(crate::domain::DomainError),
-    LockTimeout(PathBuf),
-}
-
-impl fmt::Display for KnowledgeMapServiceError {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::Io(error) => write!(formatter, "{error}"),
-            Self::Yaml(error) => write!(formatter, "invalid knowledge map YAML: {error}"),
-            Self::Domain(error) => write!(formatter, "{error}"),
-            Self::LockTimeout(path) => write!(
-                formatter,
-                "timed out waiting for knowledge map write lock '{}'",
-                path.display()
-            ),
-        }
+fn history_checkpoint(manifest: &KnowledgeMapManifest) -> u64 {
+    if manifest.schema_version == ARTIFACT_SCHEMA_VERSION {
+        manifest.history.omitted_through
+    } else {
+        manifest.history.archived_through
     }
-}
-
-impl Error for KnowledgeMapServiceError {}
-
-impl From<std::io::Error> for KnowledgeMapServiceError {
-    fn from(error: std::io::Error) -> Self {
-        Self::Io(error)
-    }
-}
-
-impl From<crate::domain::DomainError> for KnowledgeMapServiceError {
-    fn from(error: crate::domain::DomainError) -> Self {
-        Self::Domain(error)
-    }
-}
-
-fn metadata(context: &RequestContext) -> ApiMetadata {
-    ApiMetadata::graph_only(context, crate::domain::GraphVersion::ZERO)
-}
-
-struct KnowledgeMapWriteLock {
-    path: PathBuf,
-}
-
-impl Drop for KnowledgeMapWriteLock {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_file(&self.path);
-    }
-}
-
-fn now_stamp() -> String {
-    let seconds = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|duration| duration.as_secs())
-        .unwrap_or(0);
-    format!("unix:{seconds}")
 }
 
 #[cfg(test)]
 #[path = "mod_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "reserved_contract_tests.rs"]
+mod reserved_contract_tests;
+
+#[cfg(test)]
+#[path = "identity_contract_tests.rs"]
+mod identity_contract_tests;
+
+#[cfg(test)]
+#[path = "storage_tests.rs"]
+mod map_storage_tests;

@@ -32,6 +32,8 @@ pub(super) fn snapshot_with_target_symbol() -> CodeIndexSnapshot {
         calls: Vec::new(),
         dependencies: Vec::new(),
         feature_flags: Vec::new(),
+        framework_nodes: Vec::new(),
+        framework_edges: Vec::new(),
         routes: Vec::new(),
         chunks: Vec::new(),
         workspaces: Vec::new(),
@@ -40,16 +42,21 @@ pub(super) fn snapshot_with_target_symbol() -> CodeIndexSnapshot {
 }
 
 pub(super) fn snapshot_with_path_filtered_candidate_overflow() -> CodeIndexSnapshot {
-    let mut files = Vec::new();
+    let noise_file_id = "noise-file";
+    let noise_path = "vendor/noise.rs";
+    let mut files = vec![file(
+        noise_file_id,
+        noise_path,
+        "rust",
+        CodeParseStatus::Parsed,
+        None,
+    )];
     let mut symbols = Vec::new();
     for index in 0..600 {
-        let file_id = format!("noise-file-{index:03}");
-        let path = format!("vendor/noise_{index:03}.rs");
-        files.push(file(&file_id, &path, "rust", CodeParseStatus::Parsed, None));
         symbols.push(symbol(
             &format!("noise-symbol-{index:03}"),
-            &file_id,
-            &path,
+            noise_file_id,
+            noise_path,
             "target",
         ));
     }
@@ -88,6 +95,8 @@ pub(super) fn snapshot_with_path_filtered_candidate_overflow() -> CodeIndexSnaps
         calls: Vec::new(),
         dependencies: Vec::new(),
         feature_flags: Vec::new(),
+        framework_nodes: Vec::new(),
+        framework_edges: Vec::new(),
         routes: Vec::new(),
         chunks: Vec::new(),
         workspaces: Vec::new(),
@@ -110,6 +119,7 @@ pub(super) fn snapshot_with_degraded_files(count: usize) -> CodeIndexSnapshot {
             Some(message.clone()),
         ));
         diagnostics.push(CodeFileDiagnostic {
+            io: None,
             repository_id: "repo".to_owned(),
             source_scope: TEST_SOURCE_SCOPE.to_owned(),
             path,
@@ -138,6 +148,8 @@ pub(super) fn snapshot_with_degraded_files(count: usize) -> CodeIndexSnapshot {
         calls: Vec::new(),
         dependencies: Vec::new(),
         feature_flags: Vec::new(),
+        framework_nodes: Vec::new(),
+        framework_edges: Vec::new(),
         routes: Vec::new(),
         chunks: Vec::new(),
         workspaces: Vec::new(),

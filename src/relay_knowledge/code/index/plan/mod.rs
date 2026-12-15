@@ -1,36 +1,37 @@
 //! Plans bounded index batches, row budgets, and workspace metadata.
 
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, VecDeque},
     path::PathBuf,
-    sync::atomic::{AtomicUsize, Ordering},
-    thread,
 };
 
 use crate::domain::{
-    CodeIndexBatch, CodeIndexResourceBudget, CodeIndexSession, CodeMonorepoWorkspace,
-    CodeRepositoryRegistration, CodeRepositorySelector, CodeWorkspaceDetectionConfig,
-    code_snapshot_scope_id,
+    CodeIndexBatch, CodeIndexCheckpoint, CodeIndexResourceBudget, CodeIndexResumeStage,
+    CodeIndexSession, CodeMonorepoWorkspace, CodeRepositoryRegistration, CodeRepositorySelector,
+    CodeWorkspaceDetectionConfig,
 };
 
 use super::{
     CodeIndexError,
     changes::GitTreeEntry,
-    identity, parse_indexed_file,
+    identity,
+    parse_workers::parse_files,
     scope::scoped_source_snapshot,
     snapshot::{SnapshotBuild, SnapshotScopeFilters, detect_workspaces_for_source_snapshot},
     source::{
         RepositorySourceKind, ensure_filesystem_blobs_match_content_hashes,
-        ensure_filesystem_paths_match_content_hashes, filesystem_content_hashes_for_paths,
-        filesystem_tree_hash_from_path_hashes, source_snapshot_batch_bytes,
+        source_snapshot_batch_bytes,
     },
 };
 
+mod local_source;
+
 const GIT_BLOB_FETCH_GROUP: usize = CodeIndexResourceBudget::DEFAULT_MAX_FILES_PER_BATCH;
-const MIN_PARALLEL_PARSE_FILES: usize = 12;
-const MIN_PARALLEL_PARSE_BYTES: usize = 256 * 1024;
-const TARGET_PARSE_FILES_PER_WORKER: usize = 16;
-const TARGET_PARSE_BYTES_PER_WORKER: usize = 512 * 1024;
+#[derive(Debug, Clone)]
+struct PendingParsedFile {
+    parsed_byte_count: usize,
+    build: SnapshotBuild,
+}
 
 /// Blocking plan for a checkpointed full repository index.
 #[derive(Debug, Clone)]
@@ -44,11 +45,23 @@ pub struct CodeIndexPlan {
     language_filters: Vec<String>,
     source_kind: RepositorySourceKind,
     filesystem_path_hashes: BTreeMap<String, String>,
+    filesystem_ref_pin: Option<String>,
+    skipped_paths: BTreeMap<String, crate::code::source::path_io::SkippedSourcePath>,
+    pub(crate) needs_source_replan: bool,
+    source_replan_count: usize,
+    workspace_detection: CodeWorkspaceDetectionConfig,
     paths: Vec<GitTreeEntry>,
     workspaces: Vec<CodeMonorepoWorkspace>,
     cursor: usize,
+    parsed_overflow: VecDeque<PendingParsedFile>,
     next_batch_index: usize,
     resource_budget: CodeIndexResourceBudget,
+}
+
+#[derive(Debug)]
+pub(crate) enum CodeIndexPlanRecovery {
+    Resume(CodeIndexPlan),
+    ContentEquivalentRestart(CodeIndexPlan),
 }
 
 impl CodeIndexPlan {
@@ -67,77 +80,183 @@ impl CodeIndexPlan {
             changed_path_count: self.paths.len(),
             skipped_unchanged_count: 0,
             deleted_paths: Vec::new(),
+            changed_paths: Vec::new(),
             tombstones: Vec::new(),
             workspaces: self.workspaces.clone(),
             resource_budget: self.resource_budget,
         }
     }
 
-    /// Parses the next bounded file batch without retaining prior batches.
+    /// Restores the parser cursor from a fully committed durable checkpoint.
+    /// Fresh plans still begin at zero; this path is only valid before any
+    /// in-memory parse work has started.
+    pub fn resume_from_checkpoint(
+        self,
+        checkpoint: &CodeIndexCheckpoint,
+    ) -> Result<Self, CodeIndexError> {
+        match self.recover_from_checkpoint(checkpoint)? {
+            CodeIndexPlanRecovery::Resume(plan) => Ok(plan),
+            CodeIndexPlanRecovery::ContentEquivalentRestart(_) => Err(invalid_checkpoint(
+                "a completed content-equivalent checkpoint with a different resolved commit must restart instead of resuming its cursor",
+            )),
+        }
+    }
+
+    pub(crate) fn recover_from_checkpoint(
+        mut self,
+        checkpoint: &CodeIndexCheckpoint,
+    ) -> Result<CodeIndexPlanRecovery, CodeIndexError> {
+        self.validate_pristine_resume_target()?;
+        self.validate_checkpoint_content_identity(checkpoint)?;
+        self.validate_checkpoint_progress(checkpoint)?;
+
+        if checkpoint.resolved_commit_sha != self.commit {
+            if checkpoint.state == "completed" {
+                return Ok(CodeIndexPlanRecovery::ContentEquivalentRestart(self));
+            }
+            return Err(invalid_checkpoint(
+                "resolved commit does not match the plan and only a completed content-equivalent checkpoint may restart",
+            ));
+        }
+
+        self.cursor = checkpoint.processed_path_count();
+        self.next_batch_index = checkpoint.batch_count.checked_add(1).ok_or_else(|| {
+            invalid_checkpoint("batch count cannot advance to the next batch index")
+        })?;
+
+        Ok(CodeIndexPlanRecovery::Resume(self))
+    }
+
+    pub(crate) fn resume_from_content_equivalent_restart_checkpoint(
+        self,
+        checkpoint: &CodeIndexCheckpoint,
+    ) -> Result<Self, CodeIndexError> {
+        if checkpoint.state != "indexing"
+            || checkpoint.parsed_file_count != 0
+            || checkpoint.committed_file_count != 0
+            || checkpoint.committed_symbol_count != 0
+            || checkpoint.committed_reference_count != 0
+            || checkpoint.committed_chunk_count != 0
+            || checkpoint.batch_count != 0
+            || checkpoint.last_path.is_some()
+        {
+            return Err(invalid_checkpoint(
+                "a content-equivalent restart must return a zero-progress indexing checkpoint",
+            ));
+        }
+        self.resume_from_checkpoint(checkpoint)
+    }
+
+    fn validate_pristine_resume_target(&self) -> Result<(), CodeIndexError> {
+        if !self.parsed_overflow.is_empty() {
+            return Err(invalid_checkpoint(
+                "uncommitted parsed overflow must be empty before durable resume",
+            ));
+        }
+        if self.cursor != 0 || self.next_batch_index != 1 {
+            return Err(invalid_checkpoint(
+                "resume requires a newly prepared plan before any parse batch",
+            ));
+        }
+
+        Ok(())
+    }
+
+    fn validate_checkpoint_content_identity(
+        &self,
+        checkpoint: &CodeIndexCheckpoint,
+    ) -> Result<(), CodeIndexError> {
+        let identity_matches = checkpoint.repository_id == self.registration.repository_id
+            && checkpoint.source_scope == self.source_scope
+            && checkpoint.tree_hash == self.tree_hash
+            && checkpoint.path_filters == self.path_filters
+            && checkpoint.language_filters == self.language_filters
+            && checkpoint.total_path_count == self.paths.len();
+        if !identity_matches {
+            return Err(invalid_checkpoint(
+                "repository, scope, source, filters, or path count does not match the plan",
+            ));
+        }
+        if checkpoint.resource_budget != self.resource_budget {
+            return Err(invalid_checkpoint(
+                "resource budget does not match the plan that will resume",
+            ));
+        }
+
+        Ok(())
+    }
+
+    fn validate_checkpoint_progress(
+        &self,
+        checkpoint: &CodeIndexCheckpoint,
+    ) -> Result<(), CodeIndexError> {
+        let stage = CodeIndexResumeStage::decode(&checkpoint.state)
+            .ok_or_else(|| invalid_checkpoint("state is not resumable"))?;
+        if checkpoint.parsed_file_count != checkpoint.committed_file_count {
+            return Err(invalid_checkpoint(
+                "parsed and committed file counts must be equal",
+            ));
+        }
+        let committed = checkpoint.processed_path_count();
+        let parsed_prefix = self
+            .paths
+            .iter()
+            .take(committed)
+            .filter(|entry| !self.skipped_paths.contains_key(&entry.path))
+            .count();
+        if parsed_prefix != checkpoint.committed_file_count {
+            return Err(invalid_checkpoint(
+                "processed prefix does not match parsed files and skipped paths",
+            ));
+        }
+        if committed > self.paths.len() {
+            return Err(invalid_checkpoint(
+                "committed file count exceeds the planned path count",
+            ));
+        }
+        if stage != CodeIndexResumeStage::Batches && committed != self.paths.len() {
+            return Err(invalid_checkpoint(
+                "finalizing or completed state requires every planned path to be committed",
+            ));
+        }
+        if committed == 0 {
+            if checkpoint.batch_count != 0 || checkpoint.last_path.is_some() {
+                return Err(invalid_checkpoint(
+                    "an empty committed prefix requires zero batches and no last path",
+                ));
+            }
+            return Ok(());
+        }
+        if checkpoint.batch_count == 0 || checkpoint.batch_count > committed {
+            return Err(invalid_checkpoint(
+                "batch count must describe one or more bounded committed batches",
+            ));
+        }
+        let expected_last_path = self.paths[committed - 1].path.as_str();
+        if checkpoint.last_path.as_deref() != Some(expected_last_path) {
+            return Err(invalid_checkpoint(
+                "last path does not identify the committed plan prefix",
+            ));
+        }
+
+        Ok(())
+    }
+
+    /// Parses the next bounded file batch while retaining at most one fetched
+    /// group's uncommitted row-budget overflow.
     pub fn parse_next_batch(mut self) -> Result<(Self, Option<CodeIndexBatch>), CodeIndexError> {
-        if self.cursor >= self.paths.len() {
+        if self.cursor >= self.paths.len() && self.parsed_overflow.is_empty() {
             return Ok((self, None));
         }
 
-        let mut build = SnapshotBuild::new_with_scope_filters(
-            &self.registration,
-            self.commit.clone(),
-            self.tree_hash.clone(),
-            SnapshotScopeFilters {
-                path_filters: self.path_filters.clone(),
-                language_filters: self.language_filters.clone(),
-            },
-            true,
-            self.paths.len(),
-            0,
-        );
+        let mut build = self.empty_build()?;
         let mut parsed_bytes = 0usize;
-        while self.cursor < self.paths.len() {
-            let fetch_end = next_fetch_end(&self, build.files.len(), parsed_bytes);
-            if fetch_end == self.cursor {
+        loop {
+            self.append_parsed_overflow(&mut build, &mut parsed_bytes);
+            if batch_budget_reached(&build, parsed_bytes, self.resource_budget) {
                 break;
             }
-            let fetched_paths = self.paths[self.cursor..fetch_end]
-                .iter()
-                .map(|entry| entry.path.clone())
-                .collect::<Vec<_>>();
-            ensure_filesystem_paths_match_content_hashes(
-                &self.root,
-                &self.commit,
-                &fetched_paths,
-                &self.filesystem_path_hashes,
-            )?;
-            let blobs = source_snapshot_batch_bytes(
-                &self.root,
-                self.source_kind,
-                &self.commit,
-                &fetched_paths,
-            )?;
-            ensure_filesystem_blobs_match_content_hashes(
-                &self.commit,
-                &fetched_paths,
-                &blobs,
-                &self.filesystem_path_hashes,
-            )?;
-            let parsed_files = parse_fetched_files(&self, &fetched_paths, &blobs)?;
-            for (bytes, parsed_file) in blobs.iter().zip(parsed_files) {
-                parsed_bytes = parsed_bytes.saturating_add(bytes.len());
-                build.append_file_records(parsed_file);
-                self.cursor += 1;
-
-                if !build.files.is_empty()
-                    && (build.files.len() >= self.resource_budget.max_files_per_batch
-                        || parsed_bytes >= self.resource_budget.max_bytes_per_batch
-                        || batch_row_count(&build) >= self.resource_budget.max_rows_per_batch)
-                {
-                    break;
-                }
-            }
-            if !build.files.is_empty()
-                && (build.files.len() >= self.resource_budget.max_files_per_batch
-                    || parsed_bytes >= self.resource_budget.max_bytes_per_batch
-                    || batch_row_count(&build) >= self.resource_budget.max_rows_per_batch)
-            {
+            if !self.fetch_and_parse_next_group(handled_path_count(&build), parsed_bytes)? {
                 break;
             }
         }
@@ -154,6 +273,8 @@ impl CodeIndexPlan {
             imports: build.imports,
             dependencies: build.dependencies,
             feature_flags: build.feature_flags,
+            framework_nodes: build.framework_nodes,
+            framework_edges: build.framework_edges,
             routes: build.routes,
             chunks: build.chunks,
             diagnostics: build.diagnostics,
@@ -162,6 +283,102 @@ impl CodeIndexPlan {
 
         Ok((self, Some(batch)))
     }
+
+    fn empty_build(&self) -> Result<SnapshotBuild, CodeIndexError> {
+        let mut build = SnapshotBuild::new_with_scope_filters(
+            &self.registration,
+            self.commit.clone(),
+            self.tree_hash.clone(),
+            SnapshotScopeFilters {
+                path_filters: self.path_filters.clone(),
+                language_filters: self.language_filters.clone(),
+            },
+            true,
+            self.paths.len(),
+            0,
+        );
+        build.bind_verified_source_scope(&self.source_scope)?;
+        Ok(build)
+    }
+
+    fn append_parsed_overflow(&mut self, build: &mut SnapshotBuild, parsed_bytes: &mut usize) {
+        while let Some(parsed_file) = self.parsed_overflow.pop_front() {
+            *parsed_bytes = (*parsed_bytes).saturating_add(parsed_file.parsed_byte_count);
+            build.append_file_records(parsed_file.build);
+            if batch_budget_reached(build, *parsed_bytes, self.resource_budget) {
+                break;
+            }
+        }
+    }
+
+    fn fetch_and_parse_next_group(
+        &mut self,
+        batch_file_count: usize,
+        parsed_bytes: usize,
+    ) -> Result<bool, CodeIndexError> {
+        debug_assert!(self.parsed_overflow.is_empty());
+        if self.cursor >= self.paths.len() {
+            return Ok(false);
+        }
+        let fetch_end = next_fetch_end(self, batch_file_count, parsed_bytes);
+        if fetch_end == self.cursor {
+            return Ok(false);
+        }
+        if self.source_kind.is_filesystem() {
+            let pending = self.parse_local_group(self.cursor..fetch_end)?;
+            self.parsed_overflow.extend(pending);
+            self.cursor = fetch_end;
+            return Ok(true);
+        }
+        let fetched_paths = self.paths[self.cursor..fetch_end]
+            .iter()
+            .map(|entry| entry.path.clone())
+            .collect::<Vec<_>>();
+        let blobs = source_snapshot_batch_bytes(
+            &self.root,
+            self.source_kind,
+            &self.commit,
+            &fetched_paths,
+        )?;
+        if blobs.len() != fetched_paths.len() {
+            return Err(CodeIndexError::InvalidInput(format!(
+                "source batch returned {} blobs for {} paths",
+                blobs.len(),
+                fetched_paths.len()
+            )));
+        }
+        ensure_filesystem_blobs_match_content_hashes(
+            &self.commit,
+            &fetched_paths,
+            &blobs,
+            &self.filesystem_path_hashes,
+        )?;
+        let parsed_files = parse_fetched_files(self, &fetched_paths, &blobs)?;
+        if parsed_files.len() != fetched_paths.len() {
+            return Err(CodeIndexError::InvalidInput(format!(
+                "parser batch returned {} files for {} paths",
+                parsed_files.len(),
+                fetched_paths.len()
+            )));
+        }
+        self.parsed_overflow
+            .extend(
+                blobs
+                    .iter()
+                    .zip(parsed_files)
+                    .map(|(bytes, build)| PendingParsedFile {
+                        parsed_byte_count: bytes.len(),
+                        build,
+                    }),
+            );
+        self.cursor = fetch_end;
+
+        Ok(true)
+    }
+}
+
+fn invalid_checkpoint(message: &str) -> CodeIndexError {
+    CodeIndexError::Invariant(format!("invalid code index resume checkpoint: {message}"))
 }
 
 fn parse_fetched_files(
@@ -169,103 +386,19 @@ fn parse_fetched_files(
     paths: &[String],
     blobs: &[Vec<u8>],
 ) -> Result<Vec<SnapshotBuild>, CodeIndexError> {
-    let worker_count = worker_count(paths.len(), total_blob_bytes(blobs));
-    if paths.len() <= 1 || worker_count <= 1 {
-        return paths
-            .iter()
-            .zip(blobs.iter())
-            .map(|(path, bytes)| parse_one_file(plan, path, bytes))
-            .collect();
+    if paths.len() != blobs.len() {
+        return Err(CodeIndexError::InvalidInput(format!(
+            "parser received {} blobs for {} paths",
+            blobs.len(),
+            paths.len()
+        )));
     }
-
-    let next_index = AtomicUsize::new(0);
-    let mut parsed = thread::scope(|scope| {
-        let handles = (0..worker_count)
-            .map(|_| {
-                let next_index = &next_index;
-                scope
-                    .spawn(move || parse_worker_queue(plan, paths, blobs, next_index, worker_count))
-            })
-            .collect::<Vec<_>>();
-        let mut parsed = Vec::with_capacity(paths.len());
-        for handle in handles {
-            let worker_output = handle.join().map_err(|_| {
-                CodeIndexError::InvalidInput("code parser worker panicked".to_owned())
-            })??;
-            parsed.extend(worker_output);
-        }
-
-        Ok::<_, CodeIndexError>(parsed)
-    })?;
-    parsed.sort_by_key(|(index, _)| *index);
-
-    Ok(parsed.into_iter().map(|(_, build)| build).collect())
-}
-
-fn parse_one_file(
-    plan: &CodeIndexPlan,
-    path: &str,
-    bytes: &[u8],
-) -> Result<SnapshotBuild, CodeIndexError> {
-    let mut build = SnapshotBuild::new_with_scope_filters(
-        &plan.registration,
-        plan.commit.clone(),
-        plan.tree_hash.clone(),
-        SnapshotScopeFilters {
-            path_filters: plan.path_filters.clone(),
-            language_filters: plan.language_filters.clone(),
-        },
-        true,
-        plan.paths.len(),
-        0,
-    );
-    parse_indexed_file(&mut build, path, bytes)?;
-
-    Ok(build)
-}
-
-fn parse_worker_queue(
-    plan: &CodeIndexPlan,
-    paths: &[String],
-    blobs: &[Vec<u8>],
-    next_index: &AtomicUsize,
-    worker_count: usize,
-) -> Result<Vec<(usize, SnapshotBuild)>, CodeIndexError> {
-    let mut parsed = Vec::with_capacity(paths.len().div_ceil(worker_count));
-    loop {
-        let index = next_index.fetch_add(1, Ordering::Relaxed);
-        if index >= paths.len() {
-            break;
-        }
-        parsed.push((index, parse_one_file(plan, &paths[index], &blobs[index])?));
-    }
-
-    Ok(parsed)
-}
-
-fn total_blob_bytes(blobs: &[Vec<u8>]) -> usize {
-    blobs
+    let files = paths
         .iter()
-        .fold(0usize, |total, blob| total.saturating_add(blob.len()))
-}
-
-fn worker_count(item_count: usize, total_bytes: usize) -> usize {
-    if item_count == 0 {
-        return 0;
-    }
-    if item_count < MIN_PARALLEL_PARSE_FILES && total_bytes < MIN_PARALLEL_PARSE_BYTES {
-        return 1;
-    }
-    let desired_workers = item_count
-        .div_ceil(TARGET_PARSE_FILES_PER_WORKER)
-        .max(total_bytes.div_ceil(TARGET_PARSE_BYTES_PER_WORKER))
-        .max(1);
-
-    thread::available_parallelism()
-        .map(usize::from)
-        .unwrap_or(1)
-        .min(item_count)
-        .min(desired_workers)
+        .zip(blobs)
+        .map(|(path, bytes)| (path.as_str(), bytes.as_slice()))
+        .collect::<Vec<_>>();
+    parse_files(&plan.empty_build()?, &files)
 }
 
 /// Prepares a full repository index as a bounded, checkpointable batch plan.
@@ -292,12 +425,13 @@ pub fn prepare_full_index_plan_with_workspace_detection(
 ) -> Result<CodeIndexPlan, CodeIndexError> {
     let root = PathBuf::from(&registration.root_path);
     let snapshot = scoped_source_snapshot(&registration, &selector, &root, &selector.ref_selector)?;
-    let filesystem_path_hashes = filesystem_plan_path_hashes(&snapshot)?;
-    let source_scope = code_snapshot_scope_id(
+    let filesystem_path_hashes = snapshot.content_hashes.clone();
+    let source_scope = crate::domain::code_snapshot_scope_id_with_workspace_detection(
         &registration.repository_id,
         &snapshot.tree_hash,
         &snapshot.path_filters,
         &snapshot.language_filters,
+        workspace_detection,
     );
     let workspaces = detect_workspaces_for_source_snapshot(
         &snapshot.root,
@@ -308,7 +442,23 @@ pub fn prepare_full_index_plan_with_workspace_detection(
         workspace_detection,
     );
 
+    let skipped_paths = snapshot
+        .skipped_paths
+        .into_iter()
+        .map(|path| (path.path.clone(), path))
+        .collect::<BTreeMap<_, _>>();
+    let mut paths = snapshot.entries;
+    paths.extend(skipped_paths.keys().map(|path| GitTreeEntry {
+        path: path.clone(),
+        byte_count: 0,
+    }));
+    paths.sort_by(|a, b| a.path.cmp(&b.path));
     Ok(CodeIndexPlan {
+        filesystem_ref_pin: snapshot.filesystem_ref_pin,
+        needs_source_replan: false,
+        source_replan_count: 0,
+        workspace_detection: workspace_detection.clone(),
+        skipped_paths,
         registration,
         root: snapshot.root,
         commit: snapshot.resolved_commit_sha,
@@ -318,35 +468,13 @@ pub fn prepare_full_index_plan_with_workspace_detection(
         language_filters: snapshot.language_filters,
         source_kind: snapshot.kind,
         filesystem_path_hashes,
-        paths: snapshot.entries,
+        paths,
         workspaces,
         cursor: 0,
+        parsed_overflow: VecDeque::new(),
         next_batch_index: 1,
         resource_budget,
     })
-}
-
-fn filesystem_plan_path_hashes(
-    snapshot: &super::scope::ScopedSourceSnapshot,
-) -> Result<BTreeMap<String, String>, CodeIndexError> {
-    if !snapshot.kind.is_filesystem() {
-        return Ok(BTreeMap::new());
-    }
-    let paths = snapshot
-        .entries
-        .iter()
-        .map(|entry| entry.path.clone())
-        .collect::<Vec<_>>();
-    let path_hashes = filesystem_content_hashes_for_paths(&snapshot.root, &paths)?;
-    let tree_hash = filesystem_tree_hash_from_path_hashes(&path_hashes);
-    if tree_hash != snapshot.tree_hash {
-        return Err(CodeIndexError::InvalidInput(format!(
-            "filesystem source snapshot {} no longer matches planned filesystem content {tree_hash}",
-            snapshot.tree_hash
-        )));
-    }
-
-    Ok(path_hashes)
 }
 
 fn next_fetch_end(plan: &CodeIndexPlan, batch_file_count: usize, parsed_bytes: usize) -> usize {
@@ -393,6 +521,26 @@ fn batch_row_count(build: &SnapshotBuild) -> usize {
         .saturating_add(build.routes.len())
         .saturating_add(build.chunks.len())
         .saturating_add(build.diagnostics.len())
+}
+
+fn handled_path_count(build: &SnapshotBuild) -> usize {
+    build.files.len()
+        + build
+            .diagnostics
+            .iter()
+            .filter(|diagnostic| diagnostic.io.is_some())
+            .count()
+}
+
+fn batch_budget_reached(
+    build: &SnapshotBuild,
+    parsed_bytes: usize,
+    resource_budget: CodeIndexResourceBudget,
+) -> bool {
+    handled_path_count(build) > 0
+        && (handled_path_count(build) >= resource_budget.max_files_per_batch
+            || parsed_bytes >= resource_budget.max_bytes_per_batch
+            || batch_row_count(build) >= resource_budget.max_rows_per_batch)
 }
 
 #[cfg(test)]

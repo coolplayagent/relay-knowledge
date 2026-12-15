@@ -10,6 +10,7 @@ mod remote;
 mod render;
 mod repo;
 mod repo_set;
+mod research;
 mod runtime;
 mod service;
 mod setup;
@@ -18,7 +19,10 @@ mod version;
 
 use crate::{
     api::ServicePlanRequest,
+    application::{KnowledgeMapService, ProcessRuntimeConfig},
     domain::{FreshnessPolicy, IndexKind, ProposalState, WorkerKind},
+    paths::discover_repository_root,
+    project::KNOWLEDGE_MAP_RELATIVE_PATH,
 };
 
 pub use command::{CliDiagnostic, CliError};
@@ -63,6 +67,7 @@ pub struct CliCommand {
 /// CLI action after global options are removed.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum CliAction {
+    Feedback(operations::feedback::FeedbackCommand),
     Status,
     Ingest {
         source_scope: String,
@@ -98,6 +103,7 @@ pub enum CliAction {
         kinds: Vec<IndexKind>,
     },
     Map(map::MapCommand),
+    Research(research::ResearchCommand),
     WorkerStatus {
         kind: Option<WorkerKind>,
     },
@@ -166,12 +172,13 @@ pub enum ServiceMcpTransport {
 }
 
 /// Runs the CLI command and renders its response.
+#[deprecated(since = "1.1.14", note = "use bootstrap::cli::run_process")]
 pub async fn run<I, S>(args: I) -> Result<String, CliError>
 where
     I: IntoIterator<Item = S>,
     S: Into<String>,
 {
-    let output = crate::bootstrap::cli::run_process(args, false).await?;
+    let output = legacy_run_process(args, false).await?;
     Ok(output.stdout)
 }
 
@@ -183,6 +190,7 @@ pub struct CliProcessOutput {
 }
 
 /// Runs the CLI command and renders only the command result.
+#[deprecated(since = "1.1.14", note = "use bootstrap::cli::run_process")]
 pub async fn run_process<I, S>(
     args: I,
     interactive_text_output: bool,
@@ -191,17 +199,65 @@ where
     I: IntoIterator<Item = S>,
     S: Into<String>,
 {
-    crate::bootstrap::cli::run_process(args, interactive_text_output).await
+    legacy_run_process(args, interactive_text_output).await
 }
 
-/// Renders best-effort process-only notices after primary command output is emitted.
-pub async fn process_update_notice<I, S>(args: I, interactive_text_output: bool) -> Option<String>
+async fn legacy_run_process<I, S>(
+    args: I,
+    _interactive_text_output: bool,
+) -> Result<CliProcessOutput, CliError>
+where
+    I: IntoIterator<Item = S>,
+    S: Into<String>,
+{
+    let command = CliCommand::parse(args)?;
+    let service = match &command.action {
+        CliAction::Map(map_command) if map_command.needs_repository_root() => {
+            Some(legacy_knowledge_map_service(command.format)?)
+        }
+        _ => None,
+    };
+    let stdout = run_command(command, service.as_ref(), ProcessRuntimeConfig::default()).await?;
+    Ok(CliProcessOutput {
+        stdout,
+        stderr: String::new(),
+    })
+}
+
+fn legacy_knowledge_map_service(format: OutputFormat) -> Result<KnowledgeMapService, CliError> {
+    let current = std::env::current_dir().map_err(|error| {
+        CliError::invalid_api_argument(
+            format!("failed to resolve current directory: {error}"),
+            format,
+        )
+    })?;
+    let root = discover_repository_root(&current)
+        .map_err(|error| CliError::invalid_api_argument(error.to_string(), format))?
+        .ok_or_else(|| {
+            CliError::invalid_api_argument(
+                format!("failed to find repository root for {KNOWLEDGE_MAP_RELATIVE_PATH}"),
+                format,
+            )
+        })?;
+    Ok(KnowledgeMapService::new(root))
+}
+
+pub(crate) fn update_notice_command<I, S>(
+    args: I,
+    interactive_text_output: bool,
+) -> Option<CliCommand>
 where
     I: IntoIterator<Item = S>,
     S: Into<String>,
 {
     let command = CliCommand::parse(args).ok()?;
-    version::update_notice_for_process(&command, interactive_text_output).await
+    (interactive_text_output && version::should_check_after_command(&command)).then_some(command)
+}
+
+pub(crate) async fn update_notice_for_runtime(
+    runtime: &crate::application::RuntimeConfiguration,
+) -> Option<String> {
+    version::update_notice_for_runtime(runtime).await
 }
 
 #[cfg(test)]
@@ -232,5 +288,6 @@ mod cli_map_tests;
 mod cli_service_tests;
 
 #[cfg(test)]
+#[allow(deprecated)]
 #[path = "tests/version.rs"]
 mod cli_version_tests;

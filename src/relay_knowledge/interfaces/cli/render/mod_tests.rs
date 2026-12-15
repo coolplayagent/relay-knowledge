@@ -1,8 +1,150 @@
 use super::render_text;
 
 #[test]
+fn scope_preview_formats_preserve_reasons_and_independent_truncation_flags() {
+    use super::super::OutputFormat;
+    let context = crate::api::RequestContext::with_ids(
+        crate::api::InterfaceKind::Cli,
+        "preview-render",
+        "preview-render",
+    );
+    let metadata = crate::api::ApiMetadata::graph_only(&context, crate::domain::GraphVersion::ZERO);
+    for (degraded_truncated, excluded_truncated) in
+        [(false, false), (true, false), (false, true), (true, true)]
+    {
+        let response = serde_json::json!({"preview": {
+            "selected_file_count": 70, "selected_byte_count": 100, "unsupported_file_count": 0,
+            "expected_degraded_files": [{"path": "src/broken.c", "reason": "syntax\nerror"}],
+            "expected_degraded_files_truncated": degraded_truncated,
+            "excluded_paths": [{"path": "assets/image.png", "reason": "excluded by file preset"}],
+            "excluded_paths_truncated": excluded_truncated
+        }});
+        for format in [
+            OutputFormat::Text,
+            OutputFormat::Markdown,
+            OutputFormat::Json,
+            OutputFormat::StreamingJson,
+        ] {
+            let output = super::render_response(
+                "code.repo.scope_preview",
+                metadata.clone(),
+                &response,
+                format,
+            )
+            .unwrap();
+            match format {
+                OutputFormat::Json => assert_eq!(
+                    serde_json::from_str::<serde_json::Value>(&output).unwrap(),
+                    response
+                ),
+                OutputFormat::StreamingJson => {
+                    let item: serde_json::Value =
+                        serde_json::from_str(output.lines().nth(1).unwrap()).unwrap();
+                    assert_eq!(item["payload"], response);
+                }
+                _ => {
+                    assert!(output.contains("path=\"src/broken.c\" reason=\"syntax\\nerror\""));
+                    assert!(
+                        output.contains(
+                            "path=\"assets/image.png\" reason=\"excluded by file preset\""
+                        )
+                    );
+                    assert_eq!(
+                        output.contains("Remaining parser batches may not have been checked"),
+                        degraded_truncated
+                    );
+                    assert_eq!(
+                        output.contains("excluded_paths: showing the first 50"),
+                        excluded_truncated
+                    );
+                    assert!(output.contains(&format!(
+                        "expected_degraded_files_truncated={degraded_truncated}"
+                    )));
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn software_text_exposes_page_continuation() {
+    let text = render_text("code.repo.software", &serde_json::json!({"request":{"kind":"modules"}, "build_targets":[], "relationships":[], "status":{"stale":false}, "next_cursor":"sw1:abcd"})).unwrap();
+    assert!(text.contains("next_cursor=sw1:abcd"));
+}
+
+#[test]
+fn map_show_reports_complete_v1_history_window() {
+    let rendered = render_text(
+        "knowledge.map.show",
+        &serde_json::json!({
+            "path": ".knowledge/knowledge-map.yaml",
+            "map": {
+                "topics": [{"id": "software-model"}],
+                "sources": [{"id": "repository-software-model"}],
+                "routes": [{"topic": "software-model"}],
+                "history": {
+                    "omitted_through": 0,
+                    "complete": true,
+                    "recent": [{"version": 1}]
+                }
+            }
+        }),
+    )
+    .expect("v1 show should render");
+
+    assert_eq!(
+        rendered,
+        "knowledge_map=.knowledge/knowledge-map.yaml topics=1 sources=1 routes=1 history_complete=true history_omitted_through=0 history_recent=1\n"
+    );
+    assert!(!rendered.contains("map history"));
+}
+
+#[test]
+fn map_show_reports_a_recent_only_history_window() {
+    let rendered = render_text(
+        "knowledge.map.show",
+        &serde_json::json!({
+            "path": ".knowledge/knowledge-map.yaml",
+            "map": {
+                "topics": [{"id": "software-model"}],
+                "sources": [{"id": "repository-software-model"}],
+                "routes": [{"topic": "software-model"}],
+                "history": {
+                    "omitted_through": 24,
+                    "complete": false,
+                    "recent": [{"version": 25}, {"version": 26}]
+                }
+            }
+        }),
+    )
+    .expect("v2 show should render");
+
+    assert_eq!(
+        rendered,
+        "knowledge_map=.knowledge/knowledge-map.yaml topics=1 sources=1 routes=1 history_complete=false history_omitted_through=24 history_recent=2\nhistory_notice=entries through version 24 are outside this view; run relay-knowledge map history without --from to read the earliest available page\n"
+    );
+}
+
+#[test]
 fn render_text_covers_operational_and_code_repository_summaries() {
     let cases = [
+        (
+            "knowledge.map.history",
+            serde_json::json!({
+                "path": ".knowledge/knowledge-map.yaml",
+                "map_version": 9,
+                "earliest_available_version": 5,
+                "omitted_through": 4,
+                "from_version": 5,
+                "through_version": 6,
+                "next_from_version": 7,
+                "entries": [
+                    {"version": 5, "action": "add\ninjected", "actor": "cli\rspoofed", "summary": "Added\r\nsource"},
+                    {"version": 6, "action": "update", "actor": "cli", "summary": "Updated source"},
+                ],
+            }),
+            "knowledge_map=.knowledge/knowledge-map.yaml map_version=9 earliest=5 omitted_through=4 from=5 through=6 next=7\nversion=5 action=add injected actor=cli spoofed summary=Added  source\nversion=6 action=update actor=cli summary=Updated source\n",
+        ),
         (
             "files.content",
             serde_json::json!({
@@ -85,10 +227,13 @@ fn render_text_covers_operational_and_code_repository_summaries() {
                     "selected_file_count": 2,
                     "selected_byte_count": 128,
                     "unsupported_file_count": 1,
-                    "expected_degraded_file_count": 1,
+                    "expected_degraded_files": [{"path": "src/broken.c", "reason": "syntax error"}],
+                    "expected_degraded_files_truncated": false,
+                    "excluded_paths": [],
+                    "excluded_paths_truncated": false,
                 },
             }),
-            "preview files=2 bytes=128 unsupported=1 expected_degraded=1\n",
+            "preview files=2 bytes=128 unsupported=1 expected_degraded_files=1 expected_degraded_files_truncated=false excluded_paths=0 excluded_paths_truncated=false\nexpected_degraded_files path=\"src/broken.c\" reason=\"syntax error\"\n",
         ),
         (
             "code.repo.impact",
@@ -156,13 +301,15 @@ fn render_text_covers_operational_and_code_repository_summaries() {
                     "stale": false,
                 },
                 "active_task": {
-                    "state": "running",
+                    "state": "retrying",
+                    "last_error_kind": "code_index",
+                    "last_error_message": "publication fence expired while finalizing",
                 },
                 "checkpoint": {
                     "state": "finalizing:rebuild_calls",
                 },
             }),
-            "repo=repo files=2 symbols=3 stale=false task=running checkpoint=finalizing:rebuild_calls\n",
+            "repo=repo files=2 symbols=3 stale=false task=retrying checkpoint=finalizing:rebuild_calls error_kind=code_index error=\"publication fence expired while finalizing\"\n",
         ),
         (
             "code.repo.report",
@@ -195,6 +342,11 @@ fn render_text_covers_operational_and_code_repository_summaries() {
             "software scope=scope-1 components=1 dependency_usages=1 sdk_usages=2 files=1 topics=1 relationships=1 build_targets=1 iac_resources=1 design_elements=1 stale=false\n",
         ),
         (
+            "code.repo.software",
+            serde_json::json!({"request": {"kind": "modules"}, "build_targets": [{}, {}], "relationships": [{}], "status": {"stale": false}}),
+            "maven modules=2 relationships=1 stale=false\n",
+        ),
+        (
             "setup.doctor",
             serde_json::json!({
                 "configuration_ready": true,
@@ -220,4 +372,13 @@ fn render_text_covers_operational_and_code_repository_summaries() {
 
         assert_eq!(rendered, expected);
     }
+}
+
+#[test]
+fn diagnostics_text_includes_paths_reasons_and_continuation() {
+    let response = serde_json::json!({"scope":{"scope_id":"scope"},"degraded_file_count":2,"diagnostics":[{"path":"src/a.py","parse_status":"partial","message":"syntax error"}],"next_cursor":"cursor"});
+    let output = super::render_text("code.repo.diagnostics", &response).unwrap();
+    assert!(output.contains("degraded_files=2"));
+    assert!(output.contains("src/a.py [partial]: syntax error"));
+    assert!(output.contains("next_cursor=cursor"));
 }

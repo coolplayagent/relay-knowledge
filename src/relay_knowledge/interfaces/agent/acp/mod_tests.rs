@@ -13,12 +13,14 @@ use crate::{
     },
     env::{EnvironmentConfig, PlatformKind},
     storage::{
-        CodeChunkSearchRequest, CodeGraphStore, CodeImpactChanges, CodeIndexTaskClaimRequest,
-        CodeIndexTaskCompletion, CodeIndexTaskFailure, CodeIndexTaskSeed,
-        CodeReferenceSearchRequest, CodeRepositoryStore, CodeScopeRetentionRequest,
-        CodeSymbolSearchRequest, GraphInspection, GraphSearchOutcome, GraphSearchRequest,
-        GraphStore, IndexStore, MutationLogEntry, MutationLogStore, SqliteGraphStore, StorageError,
-        StorageFuture,
+        BusinessKnowledgeStore, CodeChunkSearchRequest, CodeGraphStore, CodeImpactChanges,
+        CodeIndexPublicationStore, CodeIndexSourceStore, CodeIndexTaskClaimRequest,
+        CodeIndexTaskCompletion, CodeIndexTaskFailure, CodeIndexTaskSeed, CodeIndexTaskStore,
+        CodeQueryReadStore, CodeReferenceSearchRequest, CodeRepositorySetStore,
+        CodeScopeRetentionRequest, CodeScopeRetentionStore, CodeSymbolSearchRequest,
+        GraphInspection, GraphSearchOutcome, GraphSearchRequest, GraphStore, IndexStore,
+        MutationLogEntry, MutationLogStore, RepositoryCatalogStore, SoftwareProjectionStore,
+        SqliteGraphStore, StorageError, StorageFuture,
     },
 };
 
@@ -394,6 +396,10 @@ async fn local_acp_prompt_reports_policy_qos_timeout_and_service_errors() {
 #[test]
 fn local_acp_helpers_cover_error_mapping_paths() {
     assert_eq!(
+        api_error_kind(ErrorKind::ResourceBudgetExceeded),
+        AgentAdapterErrorKind::ResourceBudgetExceeded
+    );
+    assert_eq!(
         api_error_kind(ErrorKind::InvalidArgument),
         AgentAdapterErrorKind::InvalidArgument
     );
@@ -465,6 +471,8 @@ fn scoped_prompt(request_id: &str, source_scope: &str, query: &str) -> AcpPrompt
 }
 
 struct SlowSearchStore;
+
+impl BusinessKnowledgeStore for SlowSearchStore {}
 
 impl GraphStore for SlowSearchStore {
     fn commit_mutation_batch(
@@ -569,7 +577,7 @@ impl CodeGraphStore for SlowSearchStore {
 }
 
 macro_rules! unsupported_code_repository_method {
-    ($name:ident($($arg:ident: $ty:ty),*) -> $ret:ty) => {
+    ($name:ident($($arg:ident: $ty:ty),* $(,)?) -> $ret:ty) => {
         fn $name(&self, $($arg: $ty),*) -> StorageFuture<'_, $ret> {
             $(let _ = $arg;)*
             Box::pin(async {
@@ -581,26 +589,90 @@ macro_rules! unsupported_code_repository_method {
     };
 }
 
-impl CodeRepositoryStore for SlowSearchStore {
-    unsupported_code_repository_method!(upsert_code_repository(registration: CodeRepositoryRegistration) -> CodeRepositoryStatus);
-    unsupported_code_repository_method!(code_repository_status(repository: String) -> Option<CodeRepositoryStatus>);
-    unsupported_code_repository_method!(code_repository_scope_status(repository: String, resolved_commit_sha: String, path_filters: Vec<String>, language_filters: Vec<String>) -> Option<CodeRepositoryStatus>);
-    unsupported_code_repository_method!(queue_code_index_task(task: CodeIndexTaskSeed) -> CodeIndexTaskRecord);
-    unsupported_code_repository_method!(claim_code_index_task(request: CodeIndexTaskClaimRequest) -> Option<CodeIndexTaskRecord>);
-    unsupported_code_repository_method!(complete_code_index_task(request: CodeIndexTaskCompletion) -> CodeIndexTaskRecord);
-    unsupported_code_repository_method!(fail_code_index_task(request: CodeIndexTaskFailure) -> CodeIndexTaskRecord);
-    unsupported_code_repository_method!(code_index_task(task_id: String) -> Option<CodeIndexTaskRecord>);
-    unsupported_code_repository_method!(active_code_index_task(repository_id: String) -> Option<CodeIndexTaskRecord>);
-    unsupported_code_repository_method!(code_index_checkpoint(source_scope: String) -> Option<CodeIndexCheckpoint>);
-    unsupported_code_repository_method!(code_scope_retention(repository_id: String) -> CodeScopeRetentionSummary);
-    unsupported_code_repository_method!(prune_code_repository_scopes(request: CodeScopeRetentionRequest) -> CodeScopeRetentionSummary);
-    unsupported_code_repository_method!(code_file_fingerprints(repository_id: String) -> Vec<CodeFileFingerprint>);
-    unsupported_code_repository_method!(apply_code_index_snapshot(snapshot: CodeIndexSnapshot) -> CodeIndexSummary);
-    unsupported_code_repository_method!(search_code(request: CodeRetrievalRequest) -> Vec<CodeRetrievalHit>);
-    unsupported_code_repository_method!(analyze_code_impact(request: CodeImpactRequest, changes: CodeImpactChanges) -> Vec<CodeRetrievalHit>);
+impl crate::storage::FrameworkGraphStore for SlowSearchStore {}
+
+impl RepositoryCatalogStore for SlowSearchStore {
+    unsupported_code_repository_method!(
+        upsert_code_repository(registration: CodeRepositoryRegistration) -> CodeRepositoryStatus
+    );
+    unsupported_code_repository_method!(
+        code_repository_status(repository: String) -> Option<CodeRepositoryStatus>
+    );
+    unsupported_code_repository_method!(
+        code_repository_scope_status(
+            repository: String,
+            resolved_commit_sha: String,
+            path_filters: Vec<String>,
+            language_filters: Vec<String>,
+        ) -> Option<CodeRepositoryStatus>
+    );
 }
 
+impl CodeIndexTaskStore for SlowSearchStore {
+    unsupported_code_repository_method!(
+        queue_code_index_task(task: CodeIndexTaskSeed) -> CodeIndexTaskRecord
+    );
+    unsupported_code_repository_method!(
+        claim_code_index_task(request: CodeIndexTaskClaimRequest) -> Option<CodeIndexTaskRecord>
+    );
+    unsupported_code_repository_method!(
+        complete_code_index_task(request: CodeIndexTaskCompletion) -> CodeIndexTaskRecord
+    );
+    unsupported_code_repository_method!(
+        fail_code_index_task(request: CodeIndexTaskFailure) -> CodeIndexTaskRecord
+    );
+    unsupported_code_repository_method!(
+        code_index_task(task_id: String) -> Option<CodeIndexTaskRecord>
+    );
+    unsupported_code_repository_method!(
+        active_code_index_task(repository_id: String) -> Option<CodeIndexTaskRecord>
+    );
+}
+
+impl CodeIndexPublicationStore for SlowSearchStore {
+    unsupported_code_repository_method!(
+        code_index_checkpoint(source_scope: String) -> Option<CodeIndexCheckpoint>
+    );
+    unsupported_code_repository_method!(
+        apply_code_index_snapshot(snapshot: CodeIndexSnapshot) -> CodeIndexSummary
+    );
+}
+
+impl CodeScopeRetentionStore for SlowSearchStore {
+    unsupported_code_repository_method!(
+        code_scope_retention(repository_id: String) -> CodeScopeRetentionSummary
+    );
+    unsupported_code_repository_method!(
+        prune_code_repository_scopes(
+            request: CodeScopeRetentionRequest,
+        ) -> CodeScopeRetentionSummary
+    );
+}
+
+impl CodeIndexSourceStore for SlowSearchStore {
+    unsupported_code_repository_method!(
+        code_file_fingerprints(repository_id: String) -> Vec<CodeFileFingerprint>
+    );
+}
+
+impl CodeQueryReadStore for SlowSearchStore {
+    unsupported_code_repository_method!(
+        search_code(request: CodeRetrievalRequest) -> Vec<CodeRetrievalHit>
+    );
+    unsupported_code_repository_method!(
+        analyze_code_impact(
+            request: CodeImpactRequest,
+            changes: CodeImpactChanges,
+        ) -> Vec<CodeRetrievalHit>
+    );
+}
+
+impl SoftwareProjectionStore for SlowSearchStore {}
+impl CodeRepositorySetStore for SlowSearchStore {}
+
 struct SearchFailStore;
+
+impl BusinessKnowledgeStore for SearchFailStore {}
 
 impl GraphStore for SearchFailStore {
     fn commit_mutation_batch(
@@ -705,21 +777,83 @@ impl CodeGraphStore for SearchFailStore {
     }
 }
 
-impl CodeRepositoryStore for SearchFailStore {
-    unsupported_code_repository_method!(upsert_code_repository(registration: CodeRepositoryRegistration) -> CodeRepositoryStatus);
-    unsupported_code_repository_method!(code_repository_status(repository: String) -> Option<CodeRepositoryStatus>);
-    unsupported_code_repository_method!(code_repository_scope_status(repository: String, resolved_commit_sha: String, path_filters: Vec<String>, language_filters: Vec<String>) -> Option<CodeRepositoryStatus>);
-    unsupported_code_repository_method!(queue_code_index_task(task: CodeIndexTaskSeed) -> CodeIndexTaskRecord);
-    unsupported_code_repository_method!(claim_code_index_task(request: CodeIndexTaskClaimRequest) -> Option<CodeIndexTaskRecord>);
-    unsupported_code_repository_method!(complete_code_index_task(request: CodeIndexTaskCompletion) -> CodeIndexTaskRecord);
-    unsupported_code_repository_method!(fail_code_index_task(request: CodeIndexTaskFailure) -> CodeIndexTaskRecord);
-    unsupported_code_repository_method!(code_index_task(task_id: String) -> Option<CodeIndexTaskRecord>);
-    unsupported_code_repository_method!(active_code_index_task(repository_id: String) -> Option<CodeIndexTaskRecord>);
-    unsupported_code_repository_method!(code_index_checkpoint(source_scope: String) -> Option<CodeIndexCheckpoint>);
-    unsupported_code_repository_method!(code_scope_retention(repository_id: String) -> CodeScopeRetentionSummary);
-    unsupported_code_repository_method!(prune_code_repository_scopes(request: CodeScopeRetentionRequest) -> CodeScopeRetentionSummary);
-    unsupported_code_repository_method!(code_file_fingerprints(repository_id: String) -> Vec<CodeFileFingerprint>);
-    unsupported_code_repository_method!(apply_code_index_snapshot(snapshot: CodeIndexSnapshot) -> CodeIndexSummary);
-    unsupported_code_repository_method!(search_code(request: CodeRetrievalRequest) -> Vec<CodeRetrievalHit>);
-    unsupported_code_repository_method!(analyze_code_impact(request: CodeImpactRequest, changes: CodeImpactChanges) -> Vec<CodeRetrievalHit>);
+impl crate::storage::FrameworkGraphStore for SearchFailStore {}
+
+impl RepositoryCatalogStore for SearchFailStore {
+    unsupported_code_repository_method!(
+        upsert_code_repository(registration: CodeRepositoryRegistration) -> CodeRepositoryStatus
+    );
+    unsupported_code_repository_method!(
+        code_repository_status(repository: String) -> Option<CodeRepositoryStatus>
+    );
+    unsupported_code_repository_method!(
+        code_repository_scope_status(
+            repository: String,
+            resolved_commit_sha: String,
+            path_filters: Vec<String>,
+            language_filters: Vec<String>,
+        ) -> Option<CodeRepositoryStatus>
+    );
 }
+
+impl CodeIndexTaskStore for SearchFailStore {
+    unsupported_code_repository_method!(
+        queue_code_index_task(task: CodeIndexTaskSeed) -> CodeIndexTaskRecord
+    );
+    unsupported_code_repository_method!(
+        claim_code_index_task(request: CodeIndexTaskClaimRequest) -> Option<CodeIndexTaskRecord>
+    );
+    unsupported_code_repository_method!(
+        complete_code_index_task(request: CodeIndexTaskCompletion) -> CodeIndexTaskRecord
+    );
+    unsupported_code_repository_method!(
+        fail_code_index_task(request: CodeIndexTaskFailure) -> CodeIndexTaskRecord
+    );
+    unsupported_code_repository_method!(
+        code_index_task(task_id: String) -> Option<CodeIndexTaskRecord>
+    );
+    unsupported_code_repository_method!(
+        active_code_index_task(repository_id: String) -> Option<CodeIndexTaskRecord>
+    );
+}
+
+impl CodeIndexPublicationStore for SearchFailStore {
+    unsupported_code_repository_method!(
+        code_index_checkpoint(source_scope: String) -> Option<CodeIndexCheckpoint>
+    );
+    unsupported_code_repository_method!(
+        apply_code_index_snapshot(snapshot: CodeIndexSnapshot) -> CodeIndexSummary
+    );
+}
+
+impl CodeScopeRetentionStore for SearchFailStore {
+    unsupported_code_repository_method!(
+        code_scope_retention(repository_id: String) -> CodeScopeRetentionSummary
+    );
+    unsupported_code_repository_method!(
+        prune_code_repository_scopes(
+            request: CodeScopeRetentionRequest,
+        ) -> CodeScopeRetentionSummary
+    );
+}
+
+impl CodeIndexSourceStore for SearchFailStore {
+    unsupported_code_repository_method!(
+        code_file_fingerprints(repository_id: String) -> Vec<CodeFileFingerprint>
+    );
+}
+
+impl CodeQueryReadStore for SearchFailStore {
+    unsupported_code_repository_method!(
+        search_code(request: CodeRetrievalRequest) -> Vec<CodeRetrievalHit>
+    );
+    unsupported_code_repository_method!(
+        analyze_code_impact(
+            request: CodeImpactRequest,
+            changes: CodeImpactChanges,
+        ) -> Vec<CodeRetrievalHit>
+    );
+}
+
+impl SoftwareProjectionStore for SearchFailStore {}
+impl CodeRepositorySetStore for SearchFailStore {}

@@ -4,16 +4,18 @@ use std::{
     io::{self, Read},
     path::Path,
     process::{Child, ChildStderr, ChildStdout, Command, ExitStatus, Stdio},
-    sync::mpsc::{self, TryRecvError},
+    sync::mpsc,
     thread::{self, JoinHandle},
     time::{Duration, Instant},
 };
 
-use crate::code::CodeIndexError;
+use crate::code::{CodeIndexError, source::change_status::diff_status_code};
+
+use super::{PipeWait, read_only_git_command};
 
 const PROCESS_POLL_INTERVAL: Duration = Duration::from_millis(10);
 
-/// Resource limits for one NUL-framed `git diff --name-status` command.
+/// Resource limits for one NUL-framed Git raw or name-status diff.
 #[derive(Debug, Clone, Copy)]
 pub(in crate::code) struct GitNameStatusBudget {
     pub(in crate::code) max_paths: usize,
@@ -58,7 +60,7 @@ struct GitCommandPurpose {
     recovery_guidance: &'static str,
 }
 
-/// Collects a bounded Git name-status stream and terminates the child on overflow.
+/// Collects a bounded Git diff record stream and terminates the child on overflow.
 pub(in crate::code) fn git_name_status_z_bounded(
     root: &Path,
     args: &[&str],
@@ -68,10 +70,11 @@ pub(in crate::code) fn git_name_status_z_bounded(
         .iter()
         .map(|argument| (*argument).to_owned())
         .collect::<Vec<_>>();
-    let mut command = Command::new("git");
+    let mut command = read_only_git_command();
     command.arg("-C").arg(root).args(args);
 
     run_name_status_command(command, error_args, budget)
+        .map_err(|error| super::git_process_error(args, error))
 }
 
 /// Collects stdout for a Git identity command without allowing output growth.
@@ -85,10 +88,11 @@ pub(in crate::code) fn git_small_output_bounded(
         .iter()
         .map(|argument| (*argument).to_owned())
         .collect::<Vec<_>>();
-    let mut command = Command::new("git");
+    let mut command = read_only_git_command();
     command.arg("-C").arg(root).args(args);
 
     run_small_output_command(command, error_args, budget, operation)
+        .map_err(|error| super::git_process_error(args, error))
 }
 
 /// Streams NUL-framed stdout until a record matches or the bounded command ends.
@@ -104,10 +108,11 @@ pub(in crate::code) fn git_nul_records_match_bounded(
         .iter()
         .map(|argument| (*argument).to_owned())
         .collect::<Vec<_>>();
-    let mut command = Command::new("git");
+    let mut command = read_only_git_command();
     command.arg("-C").arg(root).args(args);
 
     run_nul_record_match_command(command, error_args, budget, record_matches, operation)
+        .map_err(|error| super::git_process_error(args, error))
 }
 
 fn validate_command_budget(budget: GitCommandBudget) -> Result<(), CodeIndexError> {
@@ -202,32 +207,31 @@ fn run_nul_record_match_command(
         recovery_guidance: "",
     };
     let mut completed_scan = None;
+    let mut wait = PipeWait::default();
 
     let status = loop {
-        if completed_scan.is_none() {
-            match stdout_receiver.try_recv() {
-                Ok(Ok(true)) => {
-                    terminate_child(&mut child);
-                    join_stdout_reader(stdout_reader)?;
-                    let _ = join_stderr_reader(stderr_reader)?;
-                    return Ok(true);
-                }
-                Ok(Ok(false)) => completed_scan = Some(false),
-                Ok(Err(error)) => {
-                    terminate_child(&mut child);
-                    join_stdout_reader(stdout_reader)?;
-                    let _ = join_stderr_reader(stderr_reader)?;
-                    return Err(nul_record_read_error(error, operation));
-                }
-                Err(TryRecvError::Empty) => {}
-                Err(TryRecvError::Disconnected) => {
-                    terminate_child(&mut child);
-                    join_stdout_reader(stdout_reader)?;
-                    let _ = join_stderr_reader(stderr_reader)?;
-                    return Err(CodeIndexError::InvalidInput(
-                        "Git NUL-record reader stopped without a result".to_owned(),
-                    ));
-                }
+        match wait.next(&stdout_receiver, deadline, PROCESS_POLL_INTERVAL) {
+            Ok(Some(Ok(true))) => {
+                terminate_child(&mut child);
+                join_stdout_reader(stdout_reader)?;
+                let _ = join_stderr_reader(stderr_reader)?;
+                return Ok(true);
+            }
+            Ok(Some(Ok(false))) => completed_scan = Some(false),
+            Ok(Some(Err(error))) => {
+                terminate_child(&mut child);
+                join_stdout_reader(stdout_reader)?;
+                let _ = join_stderr_reader(stderr_reader)?;
+                return Err(nul_record_read_error(error, operation));
+            }
+            Ok(None) => {}
+            Err(mpsc::RecvError) => {
+                terminate_child(&mut child);
+                join_stdout_reader(stdout_reader)?;
+                let _ = join_stderr_reader(stderr_reader)?;
+                return Err(CodeIndexError::InvalidInput(
+                    "Git NUL-record reader stopped without a result".to_owned(),
+                ));
             }
         }
 
@@ -251,7 +255,6 @@ fn run_nul_record_match_command(
                 message: timeout_message(purpose, budget.timeout, &stderr),
             });
         }
-        thread::sleep(PROCESS_POLL_INTERVAL.min(deadline.saturating_duration_since(now)));
     };
 
     let matched = match completed_scan {
@@ -315,26 +318,25 @@ fn run_bounded_command(
     let stderr_reader = thread::spawn(move || read_bounded_stderr(stderr, budget.max_stderr_bytes));
     let deadline = Instant::now() + budget.timeout;
     let mut completed_stdout = None;
+    let mut wait = PipeWait::default();
 
     let status = loop {
-        if completed_stdout.is_none() {
-            match stdout_receiver.try_recv() {
-                Ok(Ok(stdout)) => completed_stdout = Some(stdout),
-                Ok(Err(error)) => {
-                    terminate_child(&mut child);
-                    join_stdout_reader(stdout_reader)?;
-                    let _ = join_stderr_reader(stderr_reader)?;
-                    return Err(stdout_read_error(error, purpose));
-                }
-                Err(TryRecvError::Empty) => {}
-                Err(TryRecvError::Disconnected) => {
-                    terminate_child(&mut child);
-                    join_stdout_reader(stdout_reader)?;
-                    let _ = join_stderr_reader(stderr_reader)?;
-                    return Err(CodeIndexError::InvalidInput(
-                        "Git stdout reader stopped without a result".to_owned(),
-                    ));
-                }
+        match wait.next(&stdout_receiver, deadline, PROCESS_POLL_INTERVAL) {
+            Ok(Some(Ok(stdout))) => completed_stdout = Some(stdout),
+            Ok(Some(Err(error))) => {
+                terminate_child(&mut child);
+                join_stdout_reader(stdout_reader)?;
+                let _ = join_stderr_reader(stderr_reader)?;
+                return Err(stdout_read_error(error, purpose));
+            }
+            Ok(None) => {}
+            Err(mpsc::RecvError) => {
+                terminate_child(&mut child);
+                join_stdout_reader(stdout_reader)?;
+                let _ = join_stderr_reader(stderr_reader)?;
+                return Err(CodeIndexError::InvalidInput(
+                    "Git stdout reader stopped without a result".to_owned(),
+                ));
             }
         }
 
@@ -358,7 +360,6 @@ fn run_bounded_command(
                 message: timeout_message(purpose, budget.timeout, &stderr),
             });
         }
-        thread::sleep(PROCESS_POLL_INTERVAL.min(deadline.saturating_duration_since(now)));
     };
 
     let stdout = match completed_stdout {
@@ -480,7 +481,7 @@ fn read_name_status_stdout(
                 continue;
             }
             if paths_remaining == 0 {
-                paths_remaining = if matches!(token.first(), Some(b'R' | b'C')) {
+                paths_remaining = if matches!(diff_status_code(token), Some(b'R' | b'C')) {
                     2
                 } else {
                     1
@@ -582,10 +583,14 @@ fn stdout_read_error(error: StdoutReadError, purpose: GitCommandPurpose) -> Code
     match error {
         StdoutReadError::Io(error) => CodeIndexError::Io(error),
         StdoutReadError::ChangedPathLimit { observed, limit } => {
-            CodeIndexError::InvalidInput(format!(
-                "{} reached {observed} changed paths, exceeding the bounded limit of {limit}{}",
-                purpose.operation, purpose.recovery_guidance
-            ))
+            if purpose.operation == "incremental Git diff" {
+                CodeIndexError::incremental_changed_path_limit(observed, limit)
+            } else {
+                CodeIndexError::InvalidInput(format!(
+                    "{} reached {observed} changed paths, exceeding the bounded limit of {limit}{}",
+                    purpose.operation, purpose.recovery_guidance
+                ))
+            }
         }
         StdoutReadError::ByteLimit { limit } => CodeIndexError::InvalidInput(format!(
             "{} output exceeds the bounded limit of {limit} bytes{}",

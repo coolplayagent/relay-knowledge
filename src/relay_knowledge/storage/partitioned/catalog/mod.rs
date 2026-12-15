@@ -4,7 +4,7 @@ use std::{
     collections::HashMap,
     path::{Path, PathBuf},
     sync::{Arc, Mutex},
-    time::{Duration, SystemTime, UNIX_EPOCH},
+    time::Duration,
 };
 
 use rusqlite::{Connection, OpenFlags, OptionalExtension, Transaction, params};
@@ -13,6 +13,7 @@ use crate::storage::sqlite::code::lifecycle::publication_fence::{
     PartitionedPublicationTarget, prepare_partitioned_target,
 };
 use crate::{
+    clock::system_now_millis_or_zero as now_millis,
     domain::{CodeIndexPublicationFence, CodeRepositoryStatus},
     paths::RuntimePaths,
     storage::{
@@ -23,17 +24,33 @@ use crate::{
 
 const CATALOG_READ_BUSY_TIMEOUT: Duration = Duration::from_millis(50);
 
+mod read_access;
+mod retirement;
+mod schema;
+mod store_access;
+
+use store_access::open_cached_repository_store;
+pub(super) use store_access::open_control_store;
+
+pub(super) use schema::initialize_catalog_schema;
+
 #[derive(Debug)]
 pub(super) struct SqliteShardCatalog {
     control_path: PathBuf,
-    paths: RuntimePaths,
+    control: Arc<SqliteGraphStore>,
+    pub(super) paths: RuntimePaths,
     cache: Arc<Mutex<HashMap<String, Arc<SqliteGraphStore>>>>,
 }
 
 impl SqliteShardCatalog {
-    pub(super) fn new(control_path: PathBuf, paths: RuntimePaths) -> Self {
+    pub(super) fn new(
+        control_path: PathBuf,
+        paths: RuntimePaths,
+        control: Arc<SqliteGraphStore>,
+    ) -> Self {
         Self {
             control_path,
+            control,
             paths,
             cache: Arc::new(Mutex::new(HashMap::new())),
         }
@@ -46,8 +63,9 @@ impl SqliteShardCatalog {
         let db_path = self.paths.repository_shard_database_file(&repository_id);
         let cache = Arc::clone(&self.cache);
         let control_path = self.control_path.clone();
+        let paths = self.paths.clone();
         tokio::task::spawn_blocking(move || {
-            open_cached_repository_store(&cache, repository_id, db_path, control_path)
+            open_cached_repository_store(&cache, repository_id, db_path, control_path, &paths)
         })
         .await?
     }
@@ -68,7 +86,8 @@ impl SqliteShardCatalog {
             if !db_path.exists() {
                 return Ok(None);
             }
-            open_cached_repository_store(&cache, repository_id, db_path, control_path).map(Some)
+            open_cached_repository_store(&cache, repository_id, db_path, control_path, &paths)
+                .map(Some)
         })
         .await?
     }
@@ -80,63 +99,35 @@ impl SqliteShardCatalog {
         let db_path = self.paths.repository_shard_database_file(&repository_id);
         let cache = Arc::clone(&self.cache);
         let control_path = self.control_path.clone();
-        tokio::task::spawn_blocking(move || {
-            if !db_path.exists() {
-                return Ok(None);
-            }
-            open_cached_repository_store(&cache, repository_id, db_path, control_path).map(Some)
-        })
-        .await?
-    }
-
-    pub(super) async fn existing_repository_store(
-        &self,
-        repository_id: String,
-    ) -> Result<Option<Arc<SqliteGraphStore>>, StorageError> {
-        let control_path = self.control_path.clone();
         let paths = self.paths.clone();
-        let cache = Arc::clone(&self.cache);
         tokio::task::spawn_blocking(move || {
-            let Some(db_path) = catalog_repository_path(&control_path, &paths, &repository_id)?
-            else {
-                return Ok(None);
-            };
             if !db_path.exists() {
-                return Err(StorageError::InvalidInput(format!(
-                    "repository shard '{}' is missing",
-                    db_path.display()
-                )));
+                return Ok(None);
             }
-
-            open_cached_repository_store(&cache, repository_id, db_path, control_path).map(Some)
+            open_cached_repository_store(&cache, repository_id, db_path, control_path, &paths)
+                .map(Some)
         })
         .await?
     }
 
-    pub(super) async fn import_control_repository(
+    pub(super) async fn import_control_repository_metadata(
         &self,
         shard: Arc<SqliteGraphStore>,
         repository_id: String,
-        source_scope: Option<String>,
     ) -> Result<(), StorageError> {
         shard
-            .import_code_repository_from_database(
-                self.control_path.clone(),
-                repository_id,
-                source_scope,
-            )
+            .import_code_repository_from_database(self.control_path.clone(), repository_id, None)
             .await
     }
 
     /// Persists the bounded control-plane handoff before the shard enters its
     /// publication transaction.
-    pub(super) async fn prepare_snapshot_target(
+    pub(super) async fn prepare_publication_target(
         &self,
-        snapshot: &crate::domain::CodeIndexSnapshot,
+        target: PartitionedPublicationTarget,
         fence: CodeIndexPublicationFence,
     ) -> Result<(), StorageError> {
         let control_path = self.control_path.clone();
-        let target = PartitionedPublicationTarget::from(snapshot);
         tokio::task::spawn_blocking(move || {
             let mut connection = open_catalog_connection(&control_path)?;
             prepare_partitioned_target(&mut connection, &target, fence)
@@ -171,21 +162,25 @@ impl SqliteShardCatalog {
         .await?
     }
 
-    pub(super) async fn record_scope_with_fence(
+    /// Atomically opens the control-plane read gate for one already-published
+    /// shard scope and mirrors the matching repository status.
+    pub(super) async fn publish_scope_status_with_fence(
         &self,
         repository_id: String,
         source_scope: String,
+        status: CodeRepositoryStatus,
         fence: CodeIndexPublicationFence,
     ) -> Result<(), StorageError> {
         let control_path = self.control_path.clone();
         let db_path = self.paths.repository_shard_database_file(&repository_id);
         let shard_locator = shard_locator(&self.paths, &db_path);
         tokio::task::spawn_blocking(move || {
-            record_catalog_scope_with_fence(
+            publish_catalog_scope_status_with_fence(
                 &control_path,
                 &repository_id,
                 &source_scope,
                 &shard_locator,
+                &status,
                 fence,
             )
         })
@@ -227,6 +222,7 @@ impl SqliteShardCatalog {
         .await?
     }
 
+    #[cfg(test)]
     pub(super) async fn repository_for_scope(
         &self,
         source_scope: String,
@@ -238,53 +234,46 @@ impl SqliteShardCatalog {
         .await?
     }
 
-    pub(super) async fn remove_scope_route(
+    pub(super) async fn active_repository_for_scope(
+        &self,
+        source_scope: String,
+    ) -> Result<Option<String>, StorageError> {
+        let control_path = self.control_path.clone();
+        tokio::task::spawn_blocking(move || {
+            catalog_active_repository_for_scope(&control_path, &source_scope)
+        })
+        .await?
+    }
+
+    pub(super) async fn staged_scope_owned_by_task(
         &self,
         repository_id: String,
         source_scope: String,
-    ) -> Result<usize, StorageError> {
+        task_id: String,
+    ) -> Result<bool, StorageError> {
         let control_path = self.control_path.clone();
         tokio::task::spawn_blocking(move || {
-            let connection = open_catalog_connection(&control_path)?;
+            let connection = open_catalog_readonly_connection(&control_path)?;
             connection
-                .execute(
-                    "DELETE FROM storage_repository_shard_scopes
-                     WHERE repository_id = ?1 AND source_scope = ?2",
-                    params![repository_id, source_scope],
+                .query_row(
+                    "SELECT 1 FROM storage_repository_shard_scopes
+                     WHERE repository_id = ?1 AND source_scope = ?2
+                       AND state = 'staged' AND staged_task_id = ?3",
+                    params![repository_id, source_scope, task_id],
+                    |_| Ok(()),
                 )
+                .optional()
+                .map(|row| row.is_some())
                 .map_err(StorageError::from)
         })
         .await?
     }
 
-    pub(super) async fn repository_ids(&self) -> Result<Vec<String>, StorageError> {
-        let control_path = self.control_path.clone();
-        tokio::task::spawn_blocking(move || catalog_repository_ids(&control_path)).await?
-    }
-
-    pub(super) async fn active_repository_database_paths(
-        &self,
-    ) -> Result<Vec<(String, PathBuf)>, StorageError> {
-        let control_path = self.control_path.clone();
-        let paths = self.paths.clone();
-        tokio::task::spawn_blocking(move || {
-            let repository_ids = catalog_repository_ids(&control_path)?;
-            Ok(repository_ids
-                .into_iter()
-                .map(|repository_id| {
-                    let db_path = paths.repository_shard_database_file(&repository_id);
-                    (repository_id, db_path)
-                })
-                .collect())
-        })
-        .await?
-    }
-
     pub(super) async fn topology_snapshot(&self) -> Result<StorageTopologySnapshot, StorageError> {
-        let control_path = self.control_path.clone();
         let paths = self.paths.clone();
-        tokio::task::spawn_blocking(move || catalog_topology_snapshot(&control_path, &paths))
-            .await?
+        self.control
+            .run_read(move |connection| topology_from_connection(connection, &paths))
+            .await
     }
 
     pub(super) async fn remove_repository(
@@ -304,56 +293,12 @@ impl SqliteShardCatalog {
     }
 }
 
-fn open_cached_repository_store(
-    cache: &Arc<Mutex<HashMap<String, Arc<SqliteGraphStore>>>>,
-    repository_id: String,
-    db_path: PathBuf,
-    control_path: PathBuf,
-) -> Result<Arc<SqliteGraphStore>, StorageError> {
-    let mut cache = cache.lock().map_err(|_| StorageError::LockPoisoned)?;
-    if let Some(store) = cache.get(&repository_id) {
-        return Ok(Arc::clone(store));
-    }
-
-    let store = Arc::new(SqliteGraphStore::open_with_publication_authority(
-        &db_path,
-        control_path,
-    )?);
-    cache.insert(repository_id, Arc::clone(&store));
-    Ok(store)
-}
-
 fn shard_locator(paths: &RuntimePaths, db_path: &Path) -> String {
     db_path
         .strip_prefix(&paths.data_dir)
         .unwrap_or(db_path)
         .display()
         .to_string()
-}
-
-pub(super) fn initialize_catalog_schema(control_path: &Path) -> Result<(), StorageError> {
-    let connection = open_catalog_connection(control_path)?;
-    connection.execute_batch(
-        "
-        CREATE TABLE IF NOT EXISTS storage_repository_shards (
-            repository_id TEXT PRIMARY KEY,
-            db_path TEXT NOT NULL,
-            state TEXT NOT NULL,
-            created_at_ms INTEGER NOT NULL,
-            updated_at_ms INTEGER NOT NULL
-        );
-
-        CREATE TABLE IF NOT EXISTS storage_repository_shard_scopes (
-            source_scope TEXT PRIMARY KEY,
-            repository_id TEXT NOT NULL,
-            updated_at_ms INTEGER NOT NULL,
-            FOREIGN KEY (repository_id) REFERENCES storage_repository_shards(repository_id)
-                ON DELETE CASCADE
-        );
-        ",
-    )?;
-
-    Ok(())
 }
 
 fn upsert_catalog_repository(
@@ -411,32 +356,19 @@ fn record_catalog_scope(
     let connection = open_catalog_connection(control_path)?;
     connection.execute(
         "
-        INSERT INTO storage_repository_shard_scopes (source_scope, repository_id, updated_at_ms)
-        VALUES (?1, ?2, ?3)
+        INSERT INTO storage_repository_shard_scopes (
+            source_scope, repository_id, state, staged_task_id, updated_at_ms
+        )
+        VALUES (?1, ?2, 'active', NULL, ?3)
         ON CONFLICT(source_scope) DO UPDATE SET
             repository_id = excluded.repository_id,
+            state = excluded.state,
+            staged_task_id = NULL,
             updated_at_ms = excluded.updated_at_ms
         ",
         params![source_scope, repository_id, now_millis()],
     )?;
     Ok(())
-}
-
-fn record_catalog_scope_with_fence(
-    control_path: &Path,
-    repository_id: &str,
-    source_scope: &str,
-    shard_locator: &str,
-    fence: CodeIndexPublicationFence,
-) -> Result<(), StorageError> {
-    write_catalog_scope_with_fence(
-        control_path,
-        repository_id,
-        source_scope,
-        shard_locator,
-        "active",
-        fence,
-    )
 }
 
 fn stage_catalog_scope(
@@ -449,10 +381,21 @@ fn stage_catalog_scope(
     let connection = open_catalog_connection(control_path)?;
     connection.execute(
         "
-        INSERT INTO storage_repository_shard_scopes (source_scope, repository_id, updated_at_ms)
-        VALUES (?1, ?2, ?3)
+        INSERT INTO storage_repository_shard_scopes (
+            source_scope, repository_id, state, staged_task_id, updated_at_ms
+        )
+        VALUES (?1, ?2, 'staged', NULL, ?3)
         ON CONFLICT(source_scope) DO UPDATE SET
-            repository_id = excluded.repository_id,
+            repository_id = CASE
+                WHEN storage_repository_shard_scopes.state = 'active'
+                THEN storage_repository_shard_scopes.repository_id
+                ELSE excluded.repository_id
+            END,
+            state = CASE
+                WHEN storage_repository_shard_scopes.state = 'active'
+                THEN 'active'
+                ELSE excluded.state
+            END,
             updated_at_ms = excluded.updated_at_ms
         ",
         params![source_scope, repository_id, now_millis()],
@@ -497,13 +440,38 @@ fn write_catalog_scope_with_fence(
     upsert_catalog_repository_in_transaction(&transaction, repository_id, shard_locator, state)?;
     transaction.execute(
         "
-        INSERT INTO storage_repository_shard_scopes (source_scope, repository_id, updated_at_ms)
-        VALUES (?1, ?2, ?3)
+        INSERT INTO storage_repository_shard_scopes (
+            source_scope, repository_id, state, staged_task_id, updated_at_ms
+        )
+        VALUES (?1, ?2, ?3, ?4, ?5)
         ON CONFLICT(source_scope) DO UPDATE SET
-            repository_id = excluded.repository_id,
+            repository_id = CASE
+                WHEN storage_repository_shard_scopes.state = 'active'
+                    AND excluded.state = 'staged'
+                THEN storage_repository_shard_scopes.repository_id
+                ELSE excluded.repository_id
+            END,
+            state = CASE
+                WHEN storage_repository_shard_scopes.state = 'active'
+                    AND excluded.state = 'staged'
+                THEN 'active'
+                ELSE excluded.state
+            END,
+            staged_task_id = CASE
+                WHEN storage_repository_shard_scopes.state = 'active'
+                    AND excluded.state = 'staged'
+                THEN storage_repository_shard_scopes.staged_task_id
+                ELSE excluded.staged_task_id
+            END,
             updated_at_ms = excluded.updated_at_ms
         ",
-        params![source_scope, repository_id, now_millis()],
+        params![
+            source_scope,
+            repository_id,
+            state,
+            guard.task_id(),
+            now_millis()
+        ],
     )?;
     guard.validate_target_scope(&transaction, source_scope)?;
     guard.validate(&transaction)?;
@@ -538,11 +506,79 @@ fn upsert_catalog_repository_in_transaction(
     Ok(())
 }
 
+fn publish_catalog_scope_status_with_fence(
+    control_path: &Path,
+    repository_id: &str,
+    source_scope: &str,
+    shard_locator: &str,
+    status: &CodeRepositoryStatus,
+    fence: CodeIndexPublicationFence,
+) -> Result<(), StorageError> {
+    if status.repository_id != repository_id
+        || status.last_indexed_scope_id.as_deref() != Some(source_scope)
+        || status.stale
+        || status.state != "fresh"
+    {
+        return Err(StorageError::InvalidInput(format!(
+            "shard status for repository '{repository_id}' does not describe fresh scope '{source_scope}'"
+        )));
+    }
+    initialize_catalog_schema(control_path)?;
+    let mut connection = open_catalog_connection(control_path)?;
+    let guard = crate::storage::sqlite::code::lifecycle::publication_fence::prepare_guard(
+        &connection,
+        fence,
+        None,
+    )?;
+    guard.validate_repository(repository_id)?;
+    let transaction = connection.transaction()?;
+    guard.validate_target_scope(&transaction, source_scope)?;
+    guard.validate(&transaction)?;
+    let route_is_publishable = transaction
+        .query_row(
+            "SELECT 1 FROM storage_repository_shard_scopes
+             WHERE repository_id = ?1 AND source_scope = ?2
+               AND (state = 'active'
+                    OR (state = 'staged' AND staged_task_id = ?3))",
+            params![repository_id, source_scope, guard.task_id()],
+            |_| Ok(()),
+        )
+        .optional()?
+        .is_some();
+    if !route_is_publishable {
+        return Err(StorageError::InvalidInput(format!(
+            "catalog scope '{source_scope}' is not active or staged by task '{}'",
+            guard.task_id()
+        )));
+    }
+    upsert_catalog_repository_in_transaction(&transaction, repository_id, shard_locator, "active")?;
+    transaction.execute(
+        "
+        INSERT INTO storage_repository_shard_scopes (
+            source_scope, repository_id, state, staged_task_id, updated_at_ms
+        )
+        VALUES (?1, ?2, 'active', NULL, ?3)
+        ON CONFLICT(source_scope) DO UPDATE SET
+            repository_id = excluded.repository_id,
+            state = excluded.state,
+            staged_task_id = NULL,
+            updated_at_ms = excluded.updated_at_ms
+        ",
+        params![source_scope, repository_id, now_millis()],
+    )?;
+    mirror_repository_status(&transaction, status)?;
+    guard.validate_target_scope(&transaction, source_scope)?;
+    crate::storage::sqlite::code::record_receipt_from_active_fence(&transaction, source_scope)?;
+    guard.validate(&transaction)?;
+    transaction.commit()?;
+    Ok(())
+}
+
 fn catalog_repository_for_scope(
     control_path: &Path,
     source_scope: &str,
 ) -> Result<Option<String>, StorageError> {
-    let connection = open_catalog_connection(control_path)?;
+    let connection = open_catalog_readonly_connection(control_path)?;
     connection
         .query_row(
             "
@@ -557,39 +593,26 @@ fn catalog_repository_for_scope(
         .map_err(StorageError::from)
 }
 
-fn catalog_repository_path(
+fn catalog_active_repository_for_scope(
     control_path: &Path,
-    paths: &RuntimePaths,
-    repository_id: &str,
-) -> Result<Option<PathBuf>, StorageError> {
-    let connection = open_catalog_connection(control_path)?;
-    let is_active = connection
+    source_scope: &str,
+) -> Result<Option<String>, StorageError> {
+    let connection = open_catalog_readonly_connection(control_path)?;
+    connection
         .query_row(
             "
-            SELECT 1
-            FROM storage_repository_shards
-            WHERE repository_id = ?1 AND state = 'active'
+            SELECT scope.repository_id
+            FROM storage_repository_shard_scopes scope
+            JOIN storage_repository_shards shard
+              ON shard.repository_id = scope.repository_id
+            WHERE scope.source_scope = ?1
+              AND scope.state = 'active'
+              AND shard.state = 'active'
             ",
-            params![repository_id],
-            |_| Ok(()),
+            params![source_scope],
+            |row| row.get(0),
         )
-        .optional()?
-        .is_some();
-    Ok(is_active.then(|| paths.repository_shard_database_file(repository_id)))
-}
-
-fn catalog_repository_ids(control_path: &Path) -> Result<Vec<String>, StorageError> {
-    let connection = open_catalog_connection(control_path)?;
-    let mut statement = connection.prepare(
-        "
-        SELECT repository_id
-        FROM storage_repository_shards
-        WHERE state = 'active'
-        ORDER BY repository_id ASC
-        ",
-    )?;
-    let rows = statement.query_map([], |row| row.get::<_, String>(0))?;
-    rows.collect::<Result<Vec<_>, _>>()
+        .optional()
         .map_err(StorageError::from)
 }
 
@@ -597,7 +620,7 @@ pub(super) fn catalog_has_active_repositories(control_path: &Path) -> Result<boo
     if !control_path.exists() {
         return Ok(false);
     }
-    let connection = open_catalog_connection(control_path)?;
+    let connection = open_catalog_readonly_connection(control_path)?;
     let has_catalog = connection
         .query_row(
             "
@@ -638,6 +661,13 @@ pub(super) fn catalog_topology_snapshot(
         return Ok(StorageTopologySnapshot::default());
     }
     let connection = open_catalog_readonly_connection(control_path)?;
+    topology_from_connection(&connection, paths)
+}
+
+pub(super) fn topology_from_connection(
+    connection: &Connection,
+    paths: &RuntimePaths,
+) -> Result<StorageTopologySnapshot, StorageError> {
     let has_catalog = connection
         .query_row(
             "
@@ -707,12 +737,20 @@ fn remove_catalog_repository(control_path: &Path, repository_id: &str) -> Result
 }
 
 fn open_catalog_connection(control_path: &Path) -> Result<Connection, StorageError> {
+    crate::storage::sqlite::validate_new_database_access(
+        control_path,
+        crate::paths::StorageDirectoryAccess::ExistingOnly,
+    )?;
     let connection = Connection::open(control_path)?;
     configure_connection(&connection)?;
     Ok(connection)
 }
 
 fn open_catalog_readonly_connection(control_path: &Path) -> Result<Connection, StorageError> {
+    crate::storage::sqlite::validate_new_database_access(
+        control_path,
+        crate::paths::StorageDirectoryAccess::ExistingOnly,
+    )?;
     let connection = Connection::open_with_flags(control_path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
     configure_connection(&connection)?;
     connection.busy_timeout(CATALOG_READ_BUSY_TIMEOUT)?;
@@ -810,14 +848,10 @@ fn json<T: serde::Serialize>(value: &T) -> Result<String, StorageError> {
     serde_json::to_string(value).map_err(|error| StorageError::InvalidInput(error.to_string()))
 }
 
-fn now_millis() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_or(0, |duration| {
-            u64::try_from(duration.as_millis()).unwrap_or(u64::MAX)
-        })
-}
-
 #[cfg(test)]
 #[path = "mod_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "path_access_tests.rs"]
+mod path_access_tests;

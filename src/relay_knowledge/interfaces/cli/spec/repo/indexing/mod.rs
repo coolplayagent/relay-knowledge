@@ -5,8 +5,8 @@ use super::super::{CliCommandSpec, CommandEffect, arg, command_syntax, opt};
 pub(in crate::interfaces::cli::spec) fn repo_index() -> CliCommandSpec {
     command!(
         &["repo", "index"],
-        "relay-knowledge repo index <alias> [--ref <ref>] [--dry-run|--reset]",
-        "Index a registered repository ref.",
+        "relay-knowledge repo index <alias> [--ref <ref>] [--dry-run|--reset] [--reuse-historical]",
+        "Index a registered repository ref. Completed builds include summary.progress.phase_timings_ms when measured.",
         "code.repo.index",
         CommandEffect::WritesIndexes,
         &[arg(
@@ -45,18 +45,29 @@ pub(in crate::interfaces::cli::spec) fn repo_index() -> CliCommandSpec {
                 None,
                 &[],
             ),
+            opt(
+                "--reuse-historical",
+                None,
+                false,
+                false,
+                "Search historical indexed commits for incremental reuse; omit for a full index.",
+                None,
+                &[],
+            ),
         ],
         &[
             "relay-knowledge repo index core --ref HEAD --format json",
             "relay-knowledge repo index core --ref worktree --format json",
+            "relay-knowledge repo index core --reuse-historical --format json",
             "relay-knowledge repo index core --reset --format json",
         ],
         &[
-            "`--dry-run` returns a scope preview instead of writing index state.",
+            "`--dry-run` reads the selected snapshot using the indexing parser without writing index state. Previews return at most 50 expected_degraded_files and 50 excluded_paths, each with path and reason, plus independent expected_degraded_files_truncated and excluded_paths_truncated flags. Finding a 51st degraded file stops subsequent parser batches; exactly 50 requires checking the remaining scope. Scope statistics remain complete. Large previews may time out; narrow the registered scope and retry.",
             "`--ref worktree` indexes uncommitted and untracked files in the current Git worktree as a bounded overlay over the checked-out HEAD scope; queries that need those facts must also use `--ref worktree`.",
             "`--ref worktree` requires a matching checked-out HEAD base index; run `repo index <alias> --ref HEAD` before the first worktree overlay.",
             "`--ref worktree --dry-run` previews the checked-out HEAD scope used as the overlay base and does not write overlay index state.",
             "`--reset` clears stale task leases and retry state for unfinished repository tasks without deleting completed indexed scopes or reviving terminal dead-letter history.",
+            "`--reuse-historical` searches up to 10 first-parent ancestors for a published scope whose diff fits within the incremental changed-path budget; without this flag `repo index` always performs a full index.",
             "Cold full indexes return a durable task handle and the CLI runs one bounded worker attempt before returning; service mode continues unfinished background tasks and `repo status` reports checkpoints.",
         ],
     )
@@ -116,7 +127,9 @@ pub(in crate::interfaces::cli::spec) fn repo_scope_preview() -> CliCommandSpec {
             &[],
         )],
         &["relay-knowledge repo scope preview core --ref HEAD --format json"],
-        &[],
+        &[
+            "Previews return at most 50 expected_degraded_files and 50 excluded_paths, each with path and reason, plus independent expected_degraded_files_truncated and excluded_paths_truncated flags. Finding a 51st degraded file stops subsequent parser batches; exactly 50 requires checking the remaining scope. Scope statistics remain complete. Large previews may time out; narrow the registered scope and retry."
+        ],
     )
 }
 

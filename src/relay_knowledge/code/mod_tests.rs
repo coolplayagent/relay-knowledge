@@ -1,8 +1,67 @@
 use super::*;
+
+#[test]
+fn historical_reuse_budget_counts_both_rename_and_copy_paths() {
+    let changes = vec![
+        source::change_status::GitChange::Renamed {
+            old_path: "src/old.rs".to_owned(),
+            new_path: "src/new.rs".to_owned(),
+        },
+        source::change_status::GitChange::Copied {
+            old_path: "src/source.rs".to_owned(),
+            new_path: "src/copy.rs".to_owned(),
+        },
+        source::change_status::GitChange::Deleted {
+            path: "src/deleted.rs".to_owned(),
+        },
+    ];
+
+    assert_eq!(index::impacted_path_count(&changes), 5);
+}
+
+#[test]
+fn historical_reuse_budget_counts_files_expanded_from_gitlinks() {
+    let child = test_fixtures::TempGitRepo::create("historical-reuse-gitlink-child");
+    for index in 0..=index::MAX_HISTORICAL_REUSE_CHANGED_PATHS {
+        child.write(
+            &format!("src/file_{index:03}.rs"),
+            &format!("pub fn value_{index:03}() -> usize {{ {index} }}\n"),
+        );
+    }
+    child.git(["add", "."]);
+    child.git(["commit", "-m", "child files"]);
+
+    let parent = test_fixtures::TempGitRepo::create("historical-reuse-gitlink-parent");
+    parent.write("src/lib.rs", "pub fn parent() {}\n");
+    parent.git(["add", "."]);
+    parent.git(["commit", "-m", "base"]);
+    let base = parent.git_text(["rev-parse", "HEAD"]);
+    let child_path = child.path.to_str().expect("child path should be unicode");
+    parent.git([
+        "-c",
+        "protocol.file.allow=always",
+        "submodule",
+        "add",
+        child_path,
+        "external_deps/rust_sdk",
+    ]);
+    parent.git(["commit", "-m", "add large submodule"]);
+
+    let fits = index::historical_reuse_diff_fits_budget(
+        &parent.path,
+        &base,
+        "HEAD",
+        &[],
+        &["rust".to_owned()],
+    )
+    .expect("gitlink expansion should be measured");
+
+    assert!(!fits);
+}
 use crate::domain::CodeIndexResourceBudget;
 use std::fs;
 
-use super::changes::{GitChange, parse_name_status_z, tracked_entries};
+use super::changes::{GitChange, parse_diff_z, tracked_entries};
 use super::git::git_batch_blobs;
 use super::source::{
     reset_source_read_counts_for_root, source_language_filter_allows, source_read_counts_for_root,
@@ -52,6 +111,16 @@ fn detects_supported_languages_and_filters_paths() {
     assert_eq!(language_id("schema/main.sql"), Some("sql"));
     assert_eq!(language_id("scripts/app.sh"), Some("bash"));
     assert_eq!(language_id(".bashrc"), Some("bash"));
+    for path in [
+        ".env",
+        "src/.env",
+        "config/app.env",
+        "config/APP.ENV",
+        "src/.env.example",
+        "src/.env.production",
+    ] {
+        assert_eq!(language_id(path), Some("bash"));
+    }
     assert!(path_is_selected("src/lib.rs", &registration, &selector));
     assert!(path_is_selected(
         "src/lib.rs",
@@ -426,7 +495,8 @@ fn incremental_deletions_survive_new_gitignore_rules() {
 }
 
 #[test]
-fn incremental_regular_changes_use_a_bounded_batch_blob_read() {
+fn code_index_persistence_performance_suite_incremental_edits_batch_blobs_without_path_probes() {
+    use source::gitlink::commands::TREE_PATH_PROBES;
     let repo = TempGitRepo::create("incremental-batch-blob-read");
     for index in 0..48 {
         repo.write(
@@ -446,6 +516,9 @@ fn incremental_regular_changes_use_a_bounded_batch_blob_read() {
     repo.git(["add", "."]);
     repo.git(["commit", "-m", "update files"]);
     reset_source_read_counts_for_root(repo.path.clone());
+    TREE_PATH_PROBES.set(0);
+    assert!(index::historical_reuse_diff_fits_budget(&repo.path, &base, "HEAD", &[], &[]).unwrap());
+    assert_eq!(TREE_PATH_PROBES.get(), 0);
 
     let snapshot = build_index_snapshot(
         &repo.registration(),
@@ -456,6 +529,10 @@ fn incremental_regular_changes_use_a_bounded_batch_blob_read() {
     .expect("incremental changes should index");
 
     assert_eq!(snapshot.files.len(), 48);
+    for (index, file) in snapshot.files.iter().enumerate() {
+        assert_eq!(file.path, format!("src/file_{index:02}.rs"));
+    }
+    assert_eq!(TREE_PATH_PROBES.get(), 0);
     assert_eq!(source_read_counts_for_root(&repo.path), (0, 1));
 }
 
@@ -705,7 +782,7 @@ fn diff_refs_reject_dash_prefixed_values() {
 #[test]
 fn parses_git_name_status_for_rename_copy_and_delete() {
     let changes =
-        parse_name_status_z(b"M\0src/lib.rs\0R100\0old.rs\0new.rs\0C100\0a.py\0b.py\0D\0gone.ts\0")
+        parse_diff_z(b"M\0src/lib.rs\0R100\0old.rs\0new.rs\0C100\0a.py\0b.py\0D\0gone.ts\0")
             .expect("name-status should parse");
 
     assert_eq!(

@@ -9,7 +9,9 @@ use crate::{
         RepositoryCodeChunkRecord, RepositoryCodeFileRecord, RepositoryCodeRange,
         RepositoryCodeSymbolRecord,
     },
-    storage::CodeRepositoryStore,
+    storage::CodeIndexPublicationStore as _,
+    storage::CodeQueryReadStore as _,
+    storage::RepositoryCatalogStore as _,
     storage::SqliteGraphStore,
 };
 
@@ -68,6 +70,8 @@ async fn callees_rank_receiver_qualified_member_call_sites() {
         calls: vec![member_call, helper_call],
         dependencies: Vec::new(),
         feature_flags: Vec::new(),
+        framework_nodes: Vec::new(),
+        framework_edges: Vec::new(),
         routes: Vec::new(),
         chunks: vec![caller_chunk],
         workspaces: Vec::new(),
@@ -148,6 +152,8 @@ async fn callees_use_widest_caller_chunk_and_resolved_callee_body() {
         calls: vec![call],
         dependencies: Vec::new(),
         feature_flags: Vec::new(),
+        framework_nodes: Vec::new(),
+        framework_edges: Vec::new(),
         routes: Vec::new(),
         chunks: vec![narrow_caller_chunk, callee_chunk, wide_caller_chunk],
         workspaces: Vec::new(),
@@ -241,6 +247,8 @@ async fn callees_preserve_execution_order_inside_matched_caller() {
         calls: vec![read, unlock, lock, open, validate],
         dependencies: Vec::new(),
         feature_flags: Vec::new(),
+        framework_nodes: Vec::new(),
+        framework_edges: Vec::new(),
         routes: Vec::new(),
         chunks: vec![caller_chunk],
         workspaces: Vec::new(),
@@ -328,6 +336,8 @@ async fn callees_rank_local_callable_declaration_before_lambda_body_calls() {
         calls: vec![pipeline, insert, append_event],
         dependencies: Vec::new(),
         feature_flags: Vec::new(),
+        framework_nodes: Vec::new(),
+        framework_edges: Vec::new(),
         routes: Vec::new(),
         chunks: vec![caller_chunk],
         workspaces: Vec::new(),
@@ -384,6 +394,8 @@ async fn callees_match_scoped_caller_query_from_symbol_signature() {
         calls: vec![read_block_call],
         dependencies: Vec::new(),
         feature_flags: Vec::new(),
+        framework_nodes: Vec::new(),
+        framework_edges: Vec::new(),
         routes: Vec::new(),
         chunks: Vec::new(),
         workspaces: Vec::new(),
@@ -433,6 +445,8 @@ async fn callers_match_scoped_callee_query_from_symbol_signature() {
         calls: vec![read_block_call],
         dependencies: Vec::new(),
         feature_flags: Vec::new(),
+        framework_nodes: Vec::new(),
+        framework_edges: Vec::new(),
         routes: Vec::new(),
         chunks: Vec::new(),
         workspaces: Vec::new(),
@@ -451,13 +465,16 @@ async fn callers_match_scoped_callee_query_from_symbol_signature() {
 
 #[tokio::test]
 async fn callees_apply_direction_before_candidate_limit() {
-    let mut files = Vec::new();
+    let noise_file_id = "noise-file";
+    let noise_path = "noise/callee.py";
+    let mut files = vec![file(noise_file_id, noise_path, "python")];
     let mut calls = Vec::new();
     for index in 0..520 {
-        let file_id = format!("noise-file-{index}");
-        let path = format!("noise/callee_{index}.py");
-        files.push(file(&file_id, &path, "python"));
-        let mut call = call(&format!("aa-noise-call-{index:04}"), &file_id, &path);
+        let mut call = call(
+            &format!("aa-noise-call-{index:04}"),
+            noise_file_id,
+            noise_path,
+        );
         call.caller_name = Some("NoiseCaller".to_owned());
         call.callee_name = "TargetThing".to_owned();
         calls.push(call);
@@ -487,6 +504,8 @@ async fn callees_apply_direction_before_candidate_limit() {
         calls,
         dependencies: Vec::new(),
         feature_flags: Vec::new(),
+        framework_nodes: Vec::new(),
+        framework_edges: Vec::new(),
         routes: Vec::new(),
         chunks: Vec::new(),
         workspaces: Vec::new(),
@@ -505,13 +524,16 @@ async fn callees_apply_direction_before_candidate_limit() {
 
 #[tokio::test]
 async fn callees_use_exact_caller_identity_before_fts_candidate_window() {
-    let mut files = Vec::new();
+    let noise_file_id = "noise-file";
+    let noise_path = "noise/caller.py";
+    let mut files = vec![file(noise_file_id, noise_path, "python")];
     let mut calls = Vec::new();
     for index in 0..1050 {
-        let file_id = format!("noise-file-{index}");
-        let path = format!("noise/caller_{index}.py");
-        files.push(file(&file_id, &path, "python"));
-        let mut call = call(&format!("aa-noise-call-{index:04}"), &file_id, &path);
+        let mut call = call(
+            &format!("aa-noise-call-{index:04}"),
+            noise_file_id,
+            noise_path,
+        );
         call.caller_name = Some("TargetThingNoise".to_owned());
         call.callee_name = "TargetThing".to_owned();
         calls.push(call);
@@ -541,6 +563,8 @@ async fn callees_use_exact_caller_identity_before_fts_candidate_window() {
         calls,
         dependencies: Vec::new(),
         feature_flags: Vec::new(),
+        framework_nodes: Vec::new(),
+        framework_edges: Vec::new(),
         routes: Vec::new(),
         chunks: Vec::new(),
         workspaces: Vec::new(),
@@ -624,6 +648,8 @@ async fn callers_rank_target_named_surface_above_generic_transport_wrappers() {
         calls: vec![executor_call, redactor_call],
         dependencies: Vec::new(),
         feature_flags: Vec::new(),
+        framework_nodes: Vec::new(),
+        framework_edges: Vec::new(),
         routes: Vec::new(),
         chunks: vec![executor_chunk, redactor_chunk],
         workspaces: Vec::new(),
@@ -728,6 +754,8 @@ async fn callers_rank_assigned_result_sites_above_plain_invocations() {
         calls: vec![plain_call, test_call, assigned_call],
         dependencies: Vec::new(),
         feature_flags: Vec::new(),
+        framework_nodes: Vec::new(),
+        framework_edges: Vec::new(),
         routes: Vec::new(),
         chunks: vec![plain_chunk, test_chunk, assigned_chunk],
         workspaces: Vec::new(),
@@ -794,6 +822,8 @@ async fn callers_rank_high_confidence_inferred_target_bindings() {
         calls: vec![transitive_call, local_call],
         dependencies: Vec::new(),
         feature_flags: Vec::new(),
+        framework_nodes: Vec::new(),
+        framework_edges: Vec::new(),
         routes: Vec::new(),
         chunks: vec![local_binding],
         workspaces: Vec::new(),
@@ -822,6 +852,7 @@ fn request(query: &str, kind: CodeQueryKind) -> crate::domain::CodeRetrievalRequ
 
 fn file(file_id: &str, path: &str, language_id: &str) -> RepositoryCodeFileRecord {
     RepositoryCodeFileRecord {
+        okf_projection_v1: None,
         repository_id: "repo".to_owned(),
         source_scope: TEST_SOURCE_SCOPE.to_owned(),
         file_id: file_id.to_owned(),
@@ -843,6 +874,7 @@ fn symbol(
     name: &str,
 ) -> RepositoryCodeSymbolRecord {
     RepositoryCodeSymbolRecord {
+        type_owner: None,
         repository_id: "repo".to_owned(),
         source_scope: TEST_SOURCE_SCOPE.to_owned(),
         symbol_snapshot_id: symbol_snapshot_id.to_owned(),
@@ -863,6 +895,7 @@ fn symbol(
 
 fn call(call_id: &str, file_id: &str, path: &str) -> CodeCallRecord {
     CodeCallRecord {
+        byte_range: None,
         repository_id: "repo".to_owned(),
         source_scope: TEST_SOURCE_SCOPE.to_owned(),
         call_id: call_id.to_owned(),

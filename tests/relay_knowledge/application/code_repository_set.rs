@@ -19,8 +19,8 @@ use relay_knowledge::{
     },
     env::{EnvironmentConfig, PlatformKind},
     storage::{
-        CodeRepositorySetMemberSeed, CodeRepositorySetSeed, CodeRepositoryStore, KnowledgeStore,
-        SqliteGraphStore,
+        CodeIndexPublicationStore as _, CodeRepositorySetMemberSeed, CodeRepositorySetSeed,
+        CodeRepositorySetStore as _, KnowledgeStore, RepositoryCatalogStore as _, SqliteGraphStore,
     },
 };
 
@@ -368,6 +368,7 @@ pub fn hidden_target() -> u32 {
                 mode: CodeIndexMode::Full,
                 workspace_detection: Default::default(),
                 freshness_policy: FreshnessPolicy::WaitUntilFresh,
+                reuse_historical: false,
             },
             context("index-non-git-broad-member"),
         )
@@ -537,7 +538,7 @@ async fn repository_set_refresh_persists_fact_version_member_scope_before_overla
 }
 
 #[tokio::test]
-async fn repository_set_import_query_reports_external_dependency_source_fallback() {
+async fn complete_import_graph_surface_skips_redundant_source_fallback() {
     let repo = FixtureRepo::create("repo-set-external-import");
     repo.write(
         "src/lib.rs",
@@ -592,20 +593,20 @@ pub struct Event {
             result.member.repository_alias == "app"
                 && result.hit.edge_kind.as_deref() == Some("import")
                 && result.hit.edge_resolution_state.as_deref() == Some("unresolved")
+                && result
+                    .hit
+                    .retrieval_layers
+                    .contains(&CodeRetrievalLayer::ImportGraph)
         }),
         "expected unresolved import graph evidence: {:?}",
         response.results
     );
     assert!(
-        response.results.iter().any(|result| {
-            result.member.repository_alias == "app"
-                && result.hit.excerpt.contains("serde")
-                && result
-                    .hit
-                    .retrieval_layers
-                    .contains(&CodeRetrievalLayer::TextFallback)
-        }),
-        "expected current-repository text fallback evidence: {:?}",
+        response.results.iter().all(|result| !result
+            .hit
+            .retrieval_layers
+            .contains(&CodeRetrievalLayer::TextFallback)),
+        "complete import-graph source evidence must not add redundant text fallback: {:?}",
         response.results
     );
 }
@@ -628,6 +629,7 @@ async fn register_with_filters_and_index(
                 mode: CodeIndexMode::Full,
                 workspace_detection: Default::default(),
                 freshness_policy: FreshnessPolicy::WaitUntilFresh,
+                reuse_historical: false,
             },
             context(&format!("index-{alias}")),
         )
@@ -735,6 +737,7 @@ fn snapshot_for_scope(
         deleted_paths: Vec::new(),
         tombstones: Vec::new(),
         files: vec![RepositoryCodeFileRecord {
+            okf_projection_v1: None,
             repository_id: repository_id.to_owned(),
             source_scope: source_scope.to_owned(),
             file_id: format!("file-{source_scope}"),
@@ -753,6 +756,8 @@ fn snapshot_for_scope(
         calls: Vec::new(),
         dependencies: Vec::new(),
         feature_flags: Vec::new(),
+        framework_nodes: Vec::new(),
+        framework_edges: Vec::new(),
         routes: Vec::new(),
         chunks: vec![RepositoryCodeChunkRecord {
             repository_id: repository_id.to_owned(),

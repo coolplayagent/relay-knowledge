@@ -1,6 +1,8 @@
 use crate::{
-    code::{simple_source_identifier, source_line_defines_identity},
-    domain::{CodeRetrievalHit, CodeRetrievalLayer, CodeRetrievalRequest},
+    code::{
+        SourceGrepMatch, path_filter_allows, simple_source_identifier, source_line_defines_identity,
+    },
+    domain::{CodeRepositoryStatus, CodeRetrievalHit, CodeRetrievalLayer, CodeRetrievalRequest},
 };
 
 const MAX_DEFINITION_SOURCE_CANDIDATE_PATHS: usize = 8;
@@ -35,15 +37,16 @@ pub(super) fn definition_source_candidate_paths(
     request: &CodeRetrievalRequest,
     results: &[CodeRetrievalHit],
     identity: &str,
+    path_filters: &[String],
 ) -> Vec<String> {
     let mut paths = Vec::new();
     for hit in results {
-        if hit_mentions_identity(hit, identity) {
+        if path_filter_allows(&hit.path, path_filters) && hit_mentions_identity(hit, identity) {
             push_candidate_path(&mut paths, &hit.path);
         }
     }
     for path in &request.repository.path_filters {
-        if exact_file_filter(path) {
+        if path_filter_allows(path, path_filters) && exact_file_filter(path) {
             push_candidate_path(&mut paths, path);
         }
     }
@@ -76,6 +79,114 @@ pub(super) fn hybrid_results_cover_identity(results: &[CodeRetrievalHit], identi
                 .lines()
                 .any(|line| source_identifier_ranges(line, identity).next().is_some()))
     })
+}
+
+pub(super) fn same_publication(status: &CodeRepositoryStatus, hit: &CodeRetrievalHit) -> bool {
+    hit.repository_id == status.repository_id
+        && Some(&hit.scope_id) == status.last_indexed_scope_id.as_ref()
+        && Some(&hit.resolved_commit_sha) == status.last_indexed_commit.as_ref()
+        && Some(&hit.tree_hash) == status.tree_hash.as_ref()
+}
+
+fn indexed_declaration_id<'a>(
+    status: &CodeRepositoryStatus,
+    hit: &'a CodeRetrievalHit,
+) -> Option<&'a str> {
+    if same_publication(status, hit)
+        && hit.symbol_snapshot_id.is_some()
+        && hit.retrieval_layers.contains(&CodeRetrievalLayer::Symbol)
+        && hit
+            .retrieval_layers
+            .contains(&CodeRetrievalLayer::Definition)
+    {
+        hit.canonical_symbol_id.as_deref()
+    } else {
+        None
+    }
+}
+
+pub(super) fn exact_definition_score(
+    status: &CodeRepositoryStatus,
+    results: &[CodeRetrievalHit],
+    query: &str,
+) -> Option<f64> {
+    if !simple_source_identifier(query) {
+        return None;
+    }
+    results
+        .iter()
+        .filter(|hit| {
+            indexed_declaration_id(status, hit)
+                .is_some_and(|id| canonical_symbol_leaf_matches(id, query))
+        })
+        .map(|hit| hit.score)
+        .max_by(f64::total_cmp)
+}
+
+/// A leaf-only search cannot establish the owner of another declaration.
+/// Require complete name segments so that `Pool.get` never matches `FastPool.get`.
+pub(super) fn has_qualified_definition(
+    status: &CodeRepositoryStatus,
+    results: &[CodeRetrievalHit],
+    query: &str,
+) -> bool {
+    if !(query.contains('.') || query.contains("::"))
+        || !query
+            .split("::")
+            .flat_map(|part| part.split('.'))
+            .all(simple_source_identifier)
+    {
+        return false;
+    }
+    results
+        .iter()
+        .filter_map(|hit| indexed_declaration_id(status, hit))
+        .any(|id| {
+            let Some((repository, qualified)) = id
+                .strip_prefix("repo://")
+                .and_then(|value| value.split_once('/'))
+            else {
+                return false;
+            };
+            if repository != status.repository_id {
+                return false;
+            }
+            let mut segments = qualified.rsplit("::").flat_map(|part| part.rsplit('.'));
+            query
+                .rsplit("::")
+                .flat_map(|part| part.rsplit('.'))
+                .all(|name| segments.next() == Some(name))
+        })
+}
+
+/// A source search can return an identifier where the index holds a whole
+/// declaration. Only combine them when one symbol accounts for that location.
+pub(super) fn indexed_definition_for_match<'a>(
+    status: &CodeRepositoryStatus,
+    results: &'a mut [CodeRetrievalHit],
+    matched: &SourceGrepMatch,
+    identity: &str,
+) -> Option<&'a mut CodeRetrievalHit> {
+    if identity.is_empty()
+        || matched.line_range.start != matched.line_range.end
+        || matched
+            .byte_range
+            .end
+            .checked_sub(matched.byte_range.start)? as usize
+            != identity.len()
+    {
+        return None;
+    }
+    let mut candidates = results.iter_mut().filter(|hit| {
+        hit.path == matched.path
+            && hit.line_range.start == matched.line_range.start
+            && hit.byte_range.start <= matched.byte_range.start
+            && matched.byte_range.end <= hit.byte_range.end
+            && indexed_declaration_id(status, hit)
+                .is_some_and(|id| canonical_symbol_leaf_matches(id, identity))
+    });
+    let candidate = candidates.next()?;
+    candidates.next().is_none().then_some(candidate)
 }
 
 fn canonical_symbol_leaf_matches(canonical_symbol_id: &str, identity: &str) -> bool {

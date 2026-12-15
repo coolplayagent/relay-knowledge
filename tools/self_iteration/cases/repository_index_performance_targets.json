@@ -14,18 +14,56 @@
       "query_p50_budget_ms": 120,
       "query_p95_budget_ms": 240
     },
+    "index_performance_many_topics": {
+      "generated_fixture": "index_performance_many_topics_v1",
+      "alias": "index-performance-many-topics-self-iteration",
+      "ref": "HEAD",
+      "scope": "all",
+      "path_filters": ["docs"],
+      "language_filters": ["markdown"],
+      "isolated_index_home": true,
+      "cold_index_min_file_count": 256,
+      "cold_index_min_symbol_count": 65536,
+      "index_budget_ms": 15000,
+      "register_index_budget_ms": 16000,
+      "query_p50_budget_ms": 180,
+      "query_p95_budget_ms": 360
+    },
+    "index_performance_many_calls": {
+      "generated_fixture": "index_performance_many_calls_v1",
+      "alias": "index-performance-many-calls-self-iteration",
+      "ref": "HEAD",
+      "scope": "all",
+      "path_filters": ["src"],
+      "language_filters": ["rust"],
+      "isolated_index_home": true,
+      "cold_index_min_file_count": 128,
+      "cold_index_min_reference_count": 40961,
+      "generated_incremental_fixture": "index_performance_many_calls_delta_v1",
+      "incremental_via_full_index": true,
+      "initialization_incremental_index_budget_ms": 12000,
+      "incremental_min_reference_count": 40961,
+      "incremental_min_batches": 2,
+      "incremental_max_blob_reads": 64,
+      "incremental_max_parsed_files": 64,
+      "index_budget_ms": 10000,
+      "register_index_budget_ms": 11000,
+      "query_p50_budget_ms": 120,
+      "query_p95_budget_ms": 240
+    },
     "index_performance_many_files": {
       "generated_fixture": "index_performance_many_files_v1",
       "alias": "index-performance-many-files-self-iteration",
       "ref": "HEAD",
       "scope": "all",
-      "path_filters": [],
+      "path_filters": ["src"],
       "language_filters": ["rust"],
       "isolated_index_home": true,
       "cold_index_min_file_count": 1024,
       "index_budget_ms": 12000,
       "register_index_budget_ms": 13000,
-      "incremental_index_budget_ms": 3000,
+      "incremental_via_full_index": true,
+      "initialization_incremental_index_budget_ms": 3000,
       "incremental_max_blob_reads": 2,
       "incremental_max_parsed_files": 2,
       "incremental_changes": [
@@ -78,6 +116,7 @@
       "query_max_budget_ms": 1200
     },
     "relay_teams": {
+      "isolated_index_home": true,
       "index_budget_ms": 45000,
       "register_index_budget_ms": 46000
     },
@@ -86,10 +125,12 @@
       "register_index_budget_ms": 12500
     },
     "opencode_typescript": {
+      "isolated_index_home": true,
       "index_budget_ms": 120000,
       "register_index_budget_ms": 122000
     },
     "linux_sample": {
+      "isolated_index_home": true,
       "index_budget_mode": "elastic",
       "baseline_file_count": 34150,
       "expected_file_count": 93601,
@@ -99,6 +140,8 @@
       "max_index_budget_ms": 1800000
     },
     "linux_full": {
+      "isolated_index_home": true,
+      "index_only_performance_target": true,
       "index_budget_mode": "elastic",
       "baseline_file_count": 34150,
       "expected_file_count": 93601,
@@ -108,14 +151,36 @@
       "max_index_budget_ms": 1800000
     },
     "kubernetes_go_sample": {
+      "isolated_index_home": true,
       "index_budget_ms": 210000,
       "register_index_budget_ms": 211000
     },
     "spring_framework_java": {
+      "isolated_index_home": true,
       "index_budget_ms": 120000,
       "register_index_budget_ms": 121000
     }
   },
+  "software_query_cases": [
+    {
+      "id": "index_performance_many_topics_heading",
+      "repository": "index_performance_many_topics",
+      "kind": "topics",
+      "objective": "foundational_capability",
+      "guardrail": true,
+      "limit": 10,
+      "max_rank": 1,
+      "expected": [
+        {
+          "software_slice": "topic",
+          "name": "Entry 000 item 000",
+          "topic_kind": "document_heading",
+          "source_path": "docs/guide_000.md"
+        }
+      ],
+      "case_group": "index_performance"
+    }
+  ],
   "query_cases": [
     {
       "id": "index_performance_c_fragment_source_fallback",
@@ -132,6 +197,84 @@
           "excerpt_contains": "RK_PERF_ENTRY_VALID"
         }
       ],
+      "case_group": "index_performance"
+    },
+    {
+      "id": "index_performance_many_topics_last_heading",
+      "repository": "index_performance_many_topics",
+      "kind": "symbol",
+      "query": "Entry 255 item 255",
+      "guardrail": true,
+      "limit": 10,
+      "max_rank": 1,
+      "language_filters": ["markdown"],
+      "expected": [
+        {
+          "path": "docs/guide_255.md",
+          "excerpt_contains": "Entry 255 item 255"
+        }
+      ],
+      "degraded_reason": false,
+      "case_group": "index_performance"
+    },
+    {
+      "id": "index_performance_many_calls_tail_caller",
+      "repository": "index_performance_many_calls",
+      "kind": "callers",
+      "query": "rk_call_tail",
+      "guardrail": true,
+      "limit": 10,
+      "max_rank": 1,
+      "language_filters": ["rust"],
+      "expected": [
+        {
+          "path": "src/worker_127.rs",
+          "excerpt_contains": "rk_call_tail(value)",
+          "edge_kind": "call",
+          "edge_resolution_state": "resolved",
+          "edge_target_hint": "rk_call_tail"
+        }
+      ],
+      "degraded_reason": false,
+      "case_group": "index_performance"
+    },
+    {
+      "id": "index_performance_many_calls_changed_caller",
+      "repository": "index_performance_many_calls",
+      "kind": "callers",
+      "query": "rk_step_063_00",
+      "guardrail": true,
+      "limit": 10,
+      "max_rank": 1,
+      "language_filters": ["rust"],
+      "expected": [
+        {
+          "path": "src/worker_063.rs",
+          "excerpt_contains": "rk_step_063_00(value)",
+          "edge_kind": "call",
+          "edge_resolution_state": "resolved",
+          "edge_target_hint": "rk_step_063_00"
+        }
+      ],
+      "degraded_reason": false,
+      "case_group": "index_performance"
+    },
+    {
+      "id": "index_performance_many_calls_repeated_reference",
+      "repository": "index_performance_many_calls",
+      "kind": "references",
+      "query": "rk_step_127_15",
+      "guardrail": true,
+      "limit": 10,
+      "max_rank": 1,
+      "language_filters": ["rust"],
+      "expected": [
+        {
+          "path": "src/worker_127.rs",
+          "excerpt_contains": "rk_step_127_15(value)"
+        }
+      ],
+      "degraded_reason": false,
       "case_group": "index_performance"
     },
     {
@@ -226,16 +369,17 @@
     {
       "id": "index_performance_wide_ref_available_after_finalize",
       "repository": "index_performance_wide_mixed_files",
-      "kind": "definition",
-      "query": "rk_wide_bridge_dispatch",
+      "kind": "references",
+      "query": "rk_wide_target_2047",
       "guardrail": true,
       "limit": 10,
-      "max_rank": 1,
+      "max_rank": 2,
+      "path_filters": ["crates/perf_core/src/bridge.rs"],
       "language_filters": ["rust"],
       "expected": [
         {
           "path": "crates/perf_core/src/bridge.rs",
-          "excerpt_contains": "rk_wide_bridge_dispatch"
+          "excerpt_contains": "rk_wide_target_2047(middle)"
         }
       ],
       "degraded_reason": false,

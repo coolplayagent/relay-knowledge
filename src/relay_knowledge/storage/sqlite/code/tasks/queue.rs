@@ -17,6 +17,8 @@ use super::scope_capacity::MAX_SCOPE_SLOTS_PER_REPOSITORY;
 const MAX_UNFINISHED_TASKS_PER_REPOSITORY: usize = 32;
 /// Maximum durable unfinished code-index work across the control database.
 const MAX_UNFINISHED_TASKS_GLOBAL: usize = 256;
+/// Reobserve a successfully published local I/O gap at most once per minute.
+const SOURCE_IO_RECHECK_DELAY_MS: u64 = 60_000;
 
 pub(in crate::storage::sqlite::code) fn queue_task(
     connection: &mut Connection,
@@ -48,7 +50,12 @@ fn queue_task_in_transaction(
     task: &CodeIndexTaskSeed,
 ) -> Result<CodeIndexTaskRecord, StorageError> {
     super::retention_gc::reject_retiring_scope(transaction, &task.source_scope)?;
-    if let Some(existing) =
+    super::scope_capacity::reject_unowned_checkpoint_conflict(
+        transaction,
+        &task.repository_id,
+        &task.source_scope,
+    )?;
+    let reset_terminal_task_id = if let Some(existing) =
         task_by_fingerprint(transaction, &task.repository_id, &task.input_fingerprint)?
     {
         if existing.state.is_unfinished() {
@@ -58,7 +65,7 @@ fn queue_task_in_transaction(
         }
         if existing.state == CodeIndexTaskState::Succeeded
             && existing.payload_json == task.payload_json
-            && periodic_worktree_reconcile_payload(&task.payload_json)
+            && retain_completed_periodic_observation(&existing, task)
         {
             return Ok(existing);
         }
@@ -70,7 +77,10 @@ fn queue_task_in_transaction(
             }
             return Ok(existing);
         }
-    }
+        Some(existing.task_id)
+    } else {
+        None
+    };
     require_compatible_non_retiring_bases(transaction, task)?;
     reject_worktree_behind_unfinished_commit(transaction, task)?;
     supersede_pending_worktree_tasks(transaction, task, None)?;
@@ -138,22 +148,42 @@ fn queue_task_in_transaction(
             created_at_ms,
         ],
     )?;
+    if let Some(task_id) = reset_terminal_task_id {
+        // A terminal row is reused for the new durable attempt. Receipts belong
+        // to the publication represented by the old terminal row and must not
+        // authorize completion after its attempt/generation state is reset.
+        transaction.execute(
+            "DELETE FROM code_repository_publication_receipts WHERE task_id = ?1",
+            [&task_id],
+        )?;
+    }
 
     task_by_fingerprint(transaction, &task.repository_id, &task.input_fingerprint)?
         .ok_or_else(|| StorageError::InvalidInput("code index task was not persisted".to_owned()))
 }
 
-fn periodic_worktree_reconcile_payload(payload: &str) -> bool {
-    serde_json::from_str::<serde_json::Value>(payload)
-        .ok()
-        .and_then(|value| {
-            value
-                .pointer("/watcher/kind")
-                .and_then(serde_json::Value::as_str)
-                .map(str::to_owned)
-        })
-        .as_deref()
-        == Some("periodic_worktree_reconcile")
+fn retain_completed_periodic_observation(
+    existing: &CodeIndexTaskRecord,
+    task: &CodeIndexTaskSeed,
+) -> bool {
+    let Ok(payload) = serde_json::from_str::<serde_json::Value>(&task.payload_json) else {
+        return false;
+    };
+    if payload
+        .pointer("/watcher/kind")
+        .and_then(serde_json::Value::as_str)
+        != Some("periodic_worktree_reconcile")
+    {
+        return false;
+    }
+    payload
+        .pointer("/watcher/source_io_recheck")
+        .and_then(serde_json::Value::as_bool)
+        != Some(true)
+        || task.now_ms
+            < existing
+                .updated_at_ms
+                .saturating_add(SOURCE_IO_RECHECK_DELAY_MS)
 }
 
 fn reject_worktree_behind_unfinished_commit(
@@ -229,7 +259,7 @@ fn require_compatible_non_retiring_bases(
         .is_empty()
         {
             return Err(StorageError::InvalidInput(format!(
-                "code index task base commit '{base_commit}' has no compatible non-retiring scope for repository '{}'; wait for bounded maintenance to complete, then retry or run a full index",
+                "code index task base commit '{base_commit}' has no compatible fresh, non-retiring scope for repository '{}'; wait for bounded maintenance to complete, then retry or run a full index",
                 task.alias
             )));
         }
@@ -369,3 +399,7 @@ fn json<T: serde::Serialize>(value: &T) -> Result<String, StorageError> {
 #[cfg(test)]
 #[path = "queue_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "queue_receipt_tests.rs"]
+mod receipt_tests;

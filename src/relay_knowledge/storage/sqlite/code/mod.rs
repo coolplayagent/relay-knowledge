@@ -1,25 +1,38 @@
+mod diagnostic_counts;
 use std::path::Path;
 
-use rusqlite::Connection;
+use rusqlite::{Connection, OptionalExtension};
 
-use super::{scope_filters as code_query_scope, software};
+use super::{business, scope_filters as code_query_scope, software};
 
 mod batch;
+mod checkpoint_receipt;
 mod documents;
 mod feature_flags;
+mod frameworks;
 mod generated;
 mod impact;
 pub(in crate::storage) mod lifecycle;
+pub(in crate::storage::sqlite) mod publication;
 mod query;
+mod repository_set_store;
 mod routes;
-mod schema;
+pub(in crate::storage::sqlite) mod schema;
 mod search;
+mod semantic_modules;
+mod session_finalization;
 mod set;
 mod snapshot;
+mod software_projection_store;
+mod source_replan;
+mod source_store;
 mod symbols;
 mod tasks;
 mod views;
 mod workspace;
+
+#[cfg(test)]
+pub(in crate::storage) use schema::ensure_code_query_indexes;
 
 #[cfg(test)]
 #[path = "tests/mod_tests.rs"]
@@ -45,16 +58,25 @@ mod code_query_accuracy_tests;
 #[path = "tests/metadata.rs"]
 mod code_metadata_tests;
 
+#[cfg(test)]
+#[path = "tests/unfenced_authority.rs"]
+mod code_unfenced_authority_tests;
+
 use crate::{
     domain::{
-        CodeFeatureFlagGraph, CodeFeatureFlagRequest, CodeFileFingerprint, CodeImpactRequest,
-        CodeIndexBatch, CodeIndexCheckpoint, CodeIndexPublicationFence, CodeIndexSession,
-        CodeIndexSnapshot, CodeIndexSummary, CodeRepositoryRegistration, CodeRepositoryReport,
-        CodeRepositoryStatus, CodeRepositoryTotals, CodeRetrievalHit, CodeRetrievalRequest,
-        CodeSymbolGenerationCounts, CodebaseViewRequest, CodebaseViewSnapshot,
-        IndexedRepositoryDocument, SoftwareGlobalProjection, SoftwareGlobalRequest,
+        BusinessKnowledgeProjection, BusinessKnowledgeProjectionInput,
+        BusinessKnowledgeQueryRequest, BusinessKnowledgeStatus, CodeFeatureFlagGraph,
+        CodeFeatureFlagRequest, CodeImpactRequest, CodeIndexBatch, CodeIndexCheckpoint,
+        CodeIndexPublicationFence, CodeIndexSession, CodeIndexSnapshot, CodeIndexSummary,
+        CodeRepositoryRegistration, CodeRepositoryReport, CodeRepositoryStatus,
+        CodeRepositoryTotals, CodeRetrievalHit, CodeRetrievalRequest, CodeSymbolGenerationCounts,
+        CodebaseViewRequest, CodebaseViewSnapshot,
     },
-    storage::{CodeImpactChanges, CodeRepositoryStore, StorageError, StorageFuture},
+    storage::{
+        BusinessKnowledgeStore, CodeImpactChanges, CodeIndexPublicationInput,
+        CodeIndexPublicationStore, CodeIndexTaskStore, CodeQueryReadStore, CodeScopeRetentionStore,
+        RepositoryCatalogStore, StorageError, StorageFuture,
+    },
 };
 
 use super::SqliteGraphStore;
@@ -62,15 +84,63 @@ pub(in crate::storage) use lifecycle::commit_scope::{
     preserve_existing_scope_commit, record as record_commit_scope,
 };
 use lifecycle::{cleanup, removal, report, status};
+pub(in crate::storage) use publication::record_receipt_from_active_fence;
 pub(super) use search::SearchDocumentInserter;
 #[cfg(test)]
 pub(in crate::storage) use tasks::MAX_SCOPE_SLOTS_PER_REPOSITORY;
 
-const MAX_SYMBOL_SIGNATURE_LOOKUP_IDS_PER_STATEMENT: usize = 500;
+impl SqliteGraphStore {
+    pub(in crate::storage) fn code_query_indexes_ready_for_publication(
+        &self,
+    ) -> StorageFuture<'_, bool> {
+        self.run_read(|connection| schema::query_indexes_ready_for_fact_publication(connection))
+    }
+
+    pub(in crate::storage) fn materialize_partitioned_completed_checkpoint(
+        &self,
+        expected: CodeIndexCheckpoint,
+        fence: Option<CodeIndexPublicationFence>,
+    ) -> StorageFuture<'_, CodeIndexCheckpoint> {
+        let authority_path = self.publication_authority_path.clone();
+        self.run(move |connection| {
+            let guard = fence
+                .map(|fence| {
+                    lifecycle::publication_fence::prepare_guard(
+                        connection,
+                        fence,
+                        authority_path.as_deref(),
+                    )
+                })
+                .transpose()?;
+            batch::materialize_partitioned_completed_checkpoint(
+                connection,
+                expected,
+                guard.as_ref(),
+            )
+        })
+    }
+
+    pub(in crate::storage) fn reopen_completed_checkpoint_for_partitioned_repair(
+        &self,
+        expected: CodeIndexCheckpoint,
+        fence: CodeIndexPublicationFence,
+    ) -> StorageFuture<'_, CodeIndexCheckpoint> {
+        let authority_path = self.publication_authority_path.clone();
+        self.run(move |connection| {
+            let guard = lifecycle::publication_fence::prepare_guard(
+                connection,
+                fence,
+                authority_path.as_deref(),
+            )?;
+            batch::reopen_completed_checkpoint_for_partitioned_repair(connection, expected, &guard)
+        })
+    }
+}
 
 pub(super) fn initialize_code_schema(connection: &Connection) -> Result<(), StorageError> {
     schema::initialize_code_schema(connection)?;
-    software::initialize_schema(connection)
+    software::initialize_schema(connection)?;
+    business::initialize_schema(connection)
 }
 
 pub(super) fn import_repository_from_database(
@@ -97,17 +167,65 @@ pub(super) fn prune_scopes_with_retained(
     tasks::prune_scopes_with_retained(connection, request, extra_retained_scopes)
 }
 
+pub(super) fn complete_repository_retention(
+    connection: &mut Connection,
+    repository_id: &str,
+    cutoff_ms: u64,
+) -> Result<bool, StorageError> {
+    tasks::complete_repository_retention(connection, repository_id, cutoff_ms)
+}
+
+pub(super) fn repository_retention_republished_initial_scope(
+    connection: &Connection,
+    repository_id: &str,
+    initial_scope: &str,
+    cutoff_ms: u64,
+    cutoff_publication_generation: u64,
+) -> Result<Option<String>, StorageError> {
+    tasks::repository_retention_republished_initial_scope(
+        connection,
+        repository_id,
+        initial_scope,
+        cutoff_ms,
+        cutoff_publication_generation,
+    )
+}
+
 fn ensure_queryable_code_scope(
     connection: &Connection,
     source_scope: &str,
 ) -> Result<(), StorageError> {
     tasks::retention_gc::reject_retiring_scope(connection, source_scope)?;
+    let stale = connection
+        .query_row(
+            "SELECT stale FROM code_repository_scopes WHERE source_scope = ?1",
+            [source_scope],
+            |row| row.get::<_, bool>(0),
+        )
+        .optional()?
+        .ok_or_else(|| {
+            StorageError::InvalidInput(format!(
+                "code repository scope '{source_scope}' is unavailable"
+            ))
+        })?;
+    if stale {
+        return Err(StorageError::InvalidInput(format!(
+            "code repository scope '{source_scope}' is not published"
+        )));
+    }
     #[cfg(test)]
     read_snapshot_test_hook::after_retiring_check();
     Ok(())
 }
 
-impl CodeRepositoryStore for SqliteGraphStore {
+impl RepositoryCatalogStore for SqliteGraphStore {
+    fn code_repository_at_root(
+        &self,
+        root: String,
+    ) -> StorageFuture<'_, Option<CodeRepositoryStatus>> {
+        self.run_read_snapshot(move |connection| status::repository_at_root(connection, &root))
+    }
+
     fn upsert_code_repository(
         &self,
         registration: CodeRepositoryRegistration,
@@ -167,7 +285,9 @@ impl CodeRepositoryStore for SqliteGraphStore {
             )
         })
     }
+}
 
+impl CodeIndexTaskStore for SqliteGraphStore {
     fn queue_code_index_task(
         &self,
         task: crate::storage::CodeIndexTaskSeed,
@@ -227,6 +347,49 @@ impl CodeRepositoryStore for SqliteGraphStore {
         self.run(move |connection| tasks::complete_task(connection, request))
     }
 
+    fn run_code_index_post_maintenance(
+        &self,
+        _repository_id: String,
+        _source_scope: String,
+    ) -> StorageFuture<'_, ()> {
+        let maintenance = self.maintenance.clone();
+        self.run(move |connection| {
+            super::connection_runtime::maintenance::run_post_index_maintenance(
+                connection,
+                &maintenance,
+            );
+            Ok(())
+        })
+    }
+
+    fn code_index_publication_receipt(
+        &self,
+        task_id: String,
+        repository_id: String,
+        source_scope: String,
+        now_ms: u64,
+    ) -> StorageFuture<'_, bool> {
+        self.run_read(move |connection| {
+            tasks::publication_receipt(connection, &task_id, &repository_id, &source_scope, now_ms)
+        })
+    }
+
+    fn reconcile_code_index_publication_with_fence(
+        &self,
+        target: crate::storage::CodeIndexPublicationTarget,
+        fence: CodeIndexPublicationFence,
+    ) -> StorageFuture<'_, bool> {
+        let authority_path = self.publication_authority_path.clone();
+        self.run(move |connection| {
+            let guard = lifecycle::publication_fence::prepare_guard(
+                connection,
+                fence,
+                authority_path.as_deref(),
+            )?;
+            publication::adopt_active_target(connection, &target, &guard)
+        })
+    }
+
     fn fail_code_index_task(
         &self,
         request: crate::storage::CodeIndexTaskFailure,
@@ -253,23 +416,9 @@ impl CodeRepositoryStore for SqliteGraphStore {
     ) -> StorageFuture<'_, crate::domain::CodeIndexTaskQueueStatus> {
         self.run_read(tasks::queue_status)
     }
+}
 
-    fn code_index_checkpoint(
-        &self,
-        source_scope: String,
-    ) -> StorageFuture<'_, Option<crate::domain::CodeIndexCheckpoint>> {
-        self.run_read(move |connection| tasks::checkpoint(connection, &source_scope))
-    }
-
-    fn latest_code_index_checkpoint(
-        &self,
-        repository_id: String,
-    ) -> StorageFuture<'_, Option<crate::domain::CodeIndexCheckpoint>> {
-        self.run_read(move |connection| {
-            tasks::latest_checkpoint_for_repository(connection, &repository_id)
-        })
-    }
-
+impl CodeScopeRetentionStore for SqliteGraphStore {
     fn code_scope_retention(
         &self,
         repository_id: String,
@@ -286,94 +435,54 @@ impl CodeRepositoryStore for SqliteGraphStore {
         self.run(move |connection| tasks::prune_scopes(connection, request))
     }
 
-    fn code_file_fingerprints(
+    fn schedule_code_repository_retention(
+        &self,
+        max_indexed_repositories: usize,
+        now_ms: u64,
+    ) -> StorageFuture<'_, Option<String>> {
+        self.run(move |connection| {
+            tasks::schedule_repository_retention(connection, max_indexed_repositories, now_ms)
+        })
+    }
+
+    fn code_repository_retention_scan_pending(&self) -> StorageFuture<'_, bool> {
+        self.run_read(|connection| tasks::repository_retention_scan_pending(connection))
+    }
+}
+
+impl CodeIndexPublicationStore for SqliteGraphStore {
+    fn cleanup_source_replan_with_fence(
+        &self,
+        source_scope: String,
+        fence: CodeIndexPublicationFence,
+        resume_only: bool,
+    ) -> StorageFuture<'_, bool> {
+        let authority_path = self.publication_authority_path.clone();
+        self.run(move |connection| {
+            let guard = lifecycle::publication_fence::prepare_guard(
+                connection,
+                fence,
+                authority_path.as_deref(),
+            )?;
+            super::connection_runtime::retry::retry_sqlite_transient(|| {
+                source_replan::advance(connection, &source_scope, &guard, resume_only)
+            })
+        })
+    }
+
+    fn code_index_checkpoint(
+        &self,
+        source_scope: String,
+    ) -> StorageFuture<'_, Option<CodeIndexCheckpoint>> {
+        self.run_read(move |connection| tasks::checkpoint(connection, &source_scope))
+    }
+
+    fn latest_code_index_checkpoint(
         &self,
         repository_id: String,
-    ) -> StorageFuture<'_, Vec<CodeFileFingerprint>> {
-        self.run_read(move |connection| snapshot::file_fingerprints(connection, &repository_id))
-    }
-
-    fn code_file_fingerprints_for_scope(
-        &self,
-        source_scope: String,
-    ) -> StorageFuture<'_, Vec<CodeFileFingerprint>> {
-        self.run_read_snapshot(move |connection| {
-            ensure_queryable_code_scope(connection, &source_scope)?;
-            snapshot::file_fingerprints_for_scope(connection, &source_scope)
-        })
-    }
-
-    fn code_file_fingerprints_for_paths(
-        &self,
-        source_scope: String,
-        paths: Vec<String>,
-    ) -> StorageFuture<'_, Vec<CodeFileFingerprint>> {
-        self.run_read_snapshot(move |connection| {
-            ensure_queryable_code_scope(connection, &source_scope)?;
-            snapshot::file_fingerprints_for_paths(connection, &source_scope, &paths)
-        })
-    }
-
-    fn code_file_candidate_paths_for_scope(
-        &self,
-        source_scope: String,
-        path_filters: Vec<String>,
-        language_filters: Vec<String>,
-        exclude_generated: bool,
-        limit: usize,
-    ) -> StorageFuture<'_, Vec<String>> {
-        self.run_read_snapshot(move |connection| {
-            ensure_queryable_code_scope(connection, &source_scope)?;
-            snapshot::file_candidate_paths_for_scope(
-                connection,
-                &source_scope,
-                &path_filters,
-                &language_filters,
-                exclude_generated,
-                limit,
-            )
-        })
-    }
-
-    fn code_file_candidate_paths_for_query_scope(
-        &self,
-        source_scope: String,
-        query: String,
-        path_filters: Vec<String>,
-        language_filters: Vec<String>,
-        exclude_generated: bool,
-        limit: usize,
-    ) -> StorageFuture<'_, Vec<String>> {
-        self.run_read_snapshot(move |connection| {
-            ensure_queryable_code_scope(connection, &source_scope)?;
-            snapshot::file_candidate_paths_for_query_scope(
-                connection,
-                &source_scope,
-                &query,
-                &path_filters,
-                &language_filters,
-                exclude_generated,
-                limit,
-            )
-        })
-    }
-
-    fn repository_documents_for_scope(
-        &self,
-        source_scope: String,
-        path_filters: Vec<String>,
-        max_files: usize,
-        max_bytes: usize,
-    ) -> StorageFuture<'_, Vec<IndexedRepositoryDocument>> {
-        self.run_read_snapshot(move |connection| {
-            ensure_queryable_code_scope(connection, &source_scope)?;
-            documents::read_indexed_markdown_in_snapshot(
-                connection,
-                &source_scope,
-                &path_filters,
-                max_files,
-                max_bytes,
-            )
+    ) -> StorageFuture<'_, Option<CodeIndexCheckpoint>> {
+        self.run_read(move |connection| {
+            tasks::latest_checkpoint_for_repository(connection, &repository_id)
         })
     }
 
@@ -381,14 +490,12 @@ impl CodeRepositoryStore for SqliteGraphStore {
         &self,
         snapshot: CodeIndexSnapshot,
     ) -> StorageFuture<'_, CodeIndexSummary> {
-        let maintenance = self.maintenance.clone();
-        self.run(move |connection| {
-            let summary = snapshot::apply_snapshot(connection, snapshot)?;
-            super::connection_runtime::maintenance::run_post_index_maintenance(
-                connection,
-                &maintenance,
-            );
-
+        let this = self.clone();
+        Box::pin(async move {
+            let summary = this
+                .run(move |connection| snapshot::apply_snapshot(connection, snapshot))
+                .await?;
+            session_finalization::run_best_effort_maintenance(&this).await;
             Ok(summary)
         })
     }
@@ -398,7 +505,14 @@ impl CodeRepositoryStore for SqliteGraphStore {
         snapshot: CodeIndexSnapshot,
         fence: CodeIndexPublicationFence,
     ) -> StorageFuture<'_, CodeIndexSummary> {
-        let maintenance = self.maintenance.clone();
+        self.apply_code_index_snapshot_page(snapshot.into(), fence)
+    }
+
+    fn apply_code_index_snapshot_page(
+        &self,
+        snapshot: CodeIndexPublicationInput,
+        fence: CodeIndexPublicationFence,
+    ) -> StorageFuture<'_, CodeIndexSummary> {
         let authority_path = self.publication_authority_path.clone();
         self.run(move |connection| {
             let guard = lifecycle::publication_fence::prepare_guard(
@@ -406,12 +520,7 @@ impl CodeRepositoryStore for SqliteGraphStore {
                 fence,
                 authority_path.as_deref(),
             )?;
-            let summary = snapshot::apply_snapshot_with_fence(connection, snapshot, Some(&guard))?;
-            super::connection_runtime::maintenance::run_post_index_maintenance(
-                connection,
-                &maintenance,
-            );
-            Ok(summary)
+            snapshot::apply_snapshot_with_fence(connection, &snapshot, &guard)
         })
     }
 
@@ -422,6 +531,15 @@ impl CodeRepositoryStore for SqliteGraphStore {
     ) -> StorageFuture<'_, ()> {
         self.run(move |connection| {
             workspace::clear_auto_workspace_state(connection, &repository_id, &source_scope)
+        })
+    }
+
+    fn code_repository_auto_workspace_state_exists(
+        &self,
+        repository_id: String,
+    ) -> StorageFuture<'_, bool> {
+        self.run_read(move |connection| {
+            workspace::has_auto_workspace_state(connection, &repository_id)
         })
     }
 
@@ -470,6 +588,38 @@ impl CodeRepositoryStore for SqliteGraphStore {
         })
     }
 
+    fn begin_code_index_session_at_checkpoint(
+        &self,
+        session: CodeIndexSession,
+        expected_checkpoint: Option<CodeIndexCheckpoint>,
+    ) -> StorageFuture<'_, CodeIndexCheckpoint> {
+        self.run(move |connection| {
+            batch::begin_session_at_checkpoint(connection, session, expected_checkpoint)
+        })
+    }
+
+    fn begin_code_index_session_at_checkpoint_with_fence(
+        &self,
+        session: CodeIndexSession,
+        expected_checkpoint: Option<CodeIndexCheckpoint>,
+        fence: CodeIndexPublicationFence,
+    ) -> StorageFuture<'_, CodeIndexCheckpoint> {
+        let authority_path = self.publication_authority_path.clone();
+        self.run(move |connection| {
+            let guard = lifecycle::publication_fence::prepare_guard(
+                connection,
+                fence,
+                authority_path.as_deref(),
+            )?;
+            batch::begin_session_at_checkpoint_with_fence(
+                connection,
+                session,
+                expected_checkpoint,
+                Some(&guard),
+            )
+        })
+    }
+
     fn apply_code_index_batch(
         &self,
         batch: CodeIndexBatch,
@@ -497,16 +647,7 @@ impl CodeRepositoryStore for SqliteGraphStore {
         &self,
         session: CodeIndexSession,
     ) -> StorageFuture<'_, CodeIndexSummary> {
-        let maintenance = self.maintenance.clone();
-        self.run(move |connection| {
-            let summary = batch::finalize_session(connection, session)?;
-            super::connection_runtime::maintenance::run_post_index_maintenance(
-                connection,
-                &maintenance,
-            );
-
-            Ok(summary)
-        })
+        session_finalization::finalize_session(self, session)
     }
 
     fn finalize_code_index_session_with_fence(
@@ -514,23 +655,19 @@ impl CodeRepositoryStore for SqliteGraphStore {
         session: CodeIndexSession,
         fence: CodeIndexPublicationFence,
     ) -> StorageFuture<'_, CodeIndexSummary> {
-        let maintenance = self.maintenance.clone();
-        let authority_path = self.publication_authority_path.clone();
-        self.run(move |connection| {
-            let guard = lifecycle::publication_fence::prepare_guard(
-                connection,
-                fence,
-                authority_path.as_deref(),
-            )?;
-            let summary = batch::finalize_session_with_fence(connection, session, Some(&guard))?;
-            super::connection_runtime::maintenance::run_post_index_maintenance(
-                connection,
-                &maintenance,
-            );
-            Ok(summary)
-        })
+        session_finalization::finalize_session_with_fence(self, session, fence)
     }
 
+    fn advance_code_index_session_with_fence(
+        &self,
+        session: CodeIndexSession,
+        fence: CodeIndexPublicationFence,
+    ) -> StorageFuture<'_, crate::storage::CodeIndexFinalizationStep> {
+        session_finalization::advance_session_with_fence(self, session, fence)
+    }
+}
+
+impl CodeQueryReadStore for SqliteGraphStore {
     fn search_code(
         &self,
         request: CodeRetrievalRequest,
@@ -605,6 +742,13 @@ impl CodeRepositoryStore for SqliteGraphStore {
         self.run_read(report::repository_totals)
     }
 
+    fn code_repository_diagnostics(
+        &self,
+        request: crate::domain::CodeDiagnosticsPageRequest,
+    ) -> StorageFuture<'_, crate::domain::CodeDiagnosticsPage> {
+        self.run_read(move |connection| lifecycle::diagnostics::page(connection, request))
+    }
+
     fn code_repository_report(
         &self,
         repository: String,
@@ -625,22 +769,21 @@ impl CodeRepositoryStore for SqliteGraphStore {
             })
         })
     }
+}
 
-    fn refresh_software_global_projection(
+impl BusinessKnowledgeStore for SqliteGraphStore {
+    fn replace_business_knowledge_projection(
         &self,
-        source_scope: String,
-    ) -> StorageFuture<'_, SoftwareGlobalProjection> {
-        self.run(move |connection| {
-            ensure_queryable_code_scope(connection, &source_scope)?;
-            software::refresh_projection(connection, &source_scope)
-        })
+        input: BusinessKnowledgeProjectionInput,
+    ) -> StorageFuture<'_, BusinessKnowledgeStatus> {
+        self.run(move |connection| business::replace_projection(connection, input, None))
     }
 
-    fn refresh_software_global_projection_with_fence(
+    fn replace_business_knowledge_projection_with_fence(
         &self,
-        source_scope: String,
+        input: BusinessKnowledgeProjectionInput,
         fence: CodeIndexPublicationFence,
-    ) -> StorageFuture<'_, SoftwareGlobalProjection> {
+    ) -> StorageFuture<'_, BusinessKnowledgeStatus> {
         let authority_path = self.publication_authority_path.clone();
         self.run(move |connection| {
             let guard = lifecycle::publication_fence::prepare_guard(
@@ -648,117 +791,28 @@ impl CodeRepositoryStore for SqliteGraphStore {
                 fence,
                 authority_path.as_deref(),
             )?;
-            software::refresh_projection_with_fence(connection, &source_scope, Some(&guard))
+            business::replace_projection(connection, input, Some(&guard))
         })
     }
 
-    fn software_global_projection(
-        &self,
-        request: SoftwareGlobalRequest,
-    ) -> StorageFuture<'_, SoftwareGlobalProjection> {
-        self.run_read_snapshot(move |connection| software::projection(connection, request))
-    }
-
-    fn software_global_projection_for_scope(
+    fn business_knowledge_projection_for_scope(
         &self,
         source_scope: String,
-        request: SoftwareGlobalRequest,
-    ) -> StorageFuture<'_, SoftwareGlobalProjection> {
+        request: BusinessKnowledgeQueryRequest,
+    ) -> StorageFuture<'_, BusinessKnowledgeProjection> {
         self.run_read_snapshot(move |connection| {
             ensure_queryable_code_scope(connection, &source_scope)?;
-            software::projection_for_scope(connection, &source_scope, request)
+            business::projection_for_scope(connection, &source_scope, request)
         })
     }
 
-    fn create_code_repository_set(
+    fn business_knowledge_status(
         &self,
-        seed: crate::storage::CodeRepositorySetSeed,
-    ) -> StorageFuture<'_, crate::domain::CodeRepositorySet> {
-        self.run(move |connection| set::create_set(connection, seed))
-    }
-
-    fn add_code_repository_set_member(
-        &self,
-        seed: crate::storage::CodeRepositorySetMemberSeed,
-    ) -> StorageFuture<'_, crate::domain::CodeRepositorySetMember> {
-        self.run(move |connection| set::add_member(connection, seed))
-    }
-
-    fn remove_code_repository_set_member(
-        &self,
-        set_alias: String,
-        repository_alias: String,
-    ) -> StorageFuture<'_, crate::domain::CodeRepositorySetMember> {
-        self.run(move |connection| set::remove_member(connection, &set_alias, &repository_alias))
-    }
-
-    fn code_repository_set(
-        &self,
-        set_alias: String,
-    ) -> StorageFuture<'_, Option<crate::domain::CodeRepositorySet>> {
-        self.run_read(move |connection| set::set_by_alias(connection, &set_alias))
-    }
-
-    fn code_repository_set_status(
-        &self,
-        set_alias: String,
-    ) -> StorageFuture<'_, Option<crate::domain::CodeRepositorySetStatus>> {
-        self.run_read_snapshot(move |connection| set::set_status(connection, &set_alias))
-    }
-
-    fn refresh_code_repository_set_overlay(
-        &self,
-        set_alias: String,
-        publication: crate::storage::CodeRepositorySetRefreshPublication,
-    ) -> StorageFuture<'_, crate::domain::CodeRepositorySetRefreshSummary> {
-        self.run(move |connection| {
-            set::refresh_overlay_for_task(connection, &set_alias, publication)
-        })
-    }
-
-    fn code_repository_set_cross_edges(
-        &self,
-        set_id: String,
-    ) -> StorageFuture<'_, Vec<crate::domain::CodeRepositoryCrossEdge>> {
-        self.run_read_snapshot(move |connection| set::cross_edges_for_set(connection, &set_id))
-    }
-
-    fn code_repository_set_cross_edges_for_selector(
-        &self,
-        set_id: String,
-        selector: crate::storage::CodeRepositorySetEdgeSelector,
-    ) -> StorageFuture<'_, Vec<crate::domain::CodeRepositoryCrossEdge>> {
+        source_scope: String,
+    ) -> StorageFuture<'_, Option<BusinessKnowledgeStatus>> {
         self.run_read_snapshot(move |connection| {
-            set::cross_edges_for_selector(connection, &set_id, &selector)
+            business::status_for_scope(connection, &source_scope)
         })
-    }
-
-    fn queue_code_repository_set_refresh_task(
-        &self,
-        task: crate::storage::CodeRepositorySetRefreshTaskSeed,
-    ) -> StorageFuture<'_, crate::domain::CodeRepositorySetRefreshTaskRecord> {
-        self.run(move |connection| set::refresh_tasks::queue_refresh_task(connection, task))
-    }
-
-    fn claim_code_repository_set_refresh_task(
-        &self,
-        request: crate::storage::CodeRepositorySetRefreshTaskClaimRequest,
-    ) -> StorageFuture<'_, Option<crate::domain::CodeRepositorySetRefreshTaskRecord>> {
-        self.run(move |connection| set::refresh_tasks::claim_refresh_task(connection, request))
-    }
-
-    fn complete_code_repository_set_refresh_task(
-        &self,
-        request: crate::storage::CodeRepositorySetRefreshTaskCompletion,
-    ) -> StorageFuture<'_, crate::domain::CodeRepositorySetRefreshTaskRecord> {
-        self.run(move |connection| set::refresh_tasks::complete_refresh_task(connection, request))
-    }
-
-    fn fail_code_repository_set_refresh_task(
-        &self,
-        request: crate::storage::CodeRepositorySetRefreshTaskFailure,
-    ) -> StorageFuture<'_, crate::domain::CodeRepositorySetRefreshTaskRecord> {
-        self.run(move |connection| set::refresh_tasks::fail_refresh_task(connection, request))
     }
 }
 

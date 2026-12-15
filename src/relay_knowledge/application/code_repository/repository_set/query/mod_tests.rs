@@ -154,7 +154,12 @@ fn ranking_helpers_keep_existing_merge_policy() {
             score: 0.80,
         },
     ];
-    assert!(dedupe_sort_truncate(&mut results, 1, ""));
+    assert!(dedupe_sort_truncate(
+        &mut results,
+        1,
+        "",
+        CodeQueryKind::Hybrid
+    ));
     assert_eq!(results.len(), 1);
     assert_eq!(results[0].score, 0.90);
 
@@ -304,7 +309,12 @@ fn repository_set_ties_prefer_less_specialized_paths() {
         },
     ];
 
-    assert!(!dedupe_sort_truncate(&mut results, 2, ""));
+    assert!(!dedupe_sort_truncate(
+        &mut results,
+        2,
+        "",
+        CodeQueryKind::Hybrid
+    ));
 
     assert_eq!(results[0].hit.path, "samples/client.rs");
 }
@@ -322,7 +332,12 @@ fn repository_set_top_k_diversifies_relevant_members() {
         set_hit(&sdk, 11, 8.7),
     ];
 
-    assert!(dedupe_sort_truncate(&mut results, 5, ""));
+    assert!(dedupe_sort_truncate(
+        &mut results,
+        5,
+        "",
+        CodeQueryKind::Hybrid
+    ));
 
     assert_eq!(results[0].member.repository_alias, "app");
     assert_eq!(
@@ -429,4 +444,24 @@ fn returned_overlay_evidence_prunes_origin_only_file_noise() {
     prune_returned_overlay_evidence(&mut results);
 
     assert!(results[0].overlay_evidence.is_empty());
+}
+
+#[test]
+fn repository_set_merges_exact_copies_without_losing_same_window_call_sites() {
+    let member = member_status("app", "scope-app", 0);
+    let mut first = set_hit(&member, 7, 5.0);
+    first.hit.edge_kind = Some("call".to_owned());
+    first.hit.retrieval_layers = vec![CodeRetrievalLayer::Reference];
+    first.hit.byte_range = crate::domain::RepositoryCodeRange { start: 11, end: 15 };
+    let mut second = first.clone();
+    second.hit.byte_range = crate::domain::RepositoryCodeRange { start: 20, end: 24 };
+    let mut results = vec![first.clone(), second, first];
+    assert!(!dedupe_sort_truncate(
+        &mut results,
+        3,
+        "",
+        CodeQueryKind::References
+    ));
+    assert_eq!(results.len(), 2);
+    assert_ne!(results[0].hit.byte_range, results[1].hit.byte_range);
 }

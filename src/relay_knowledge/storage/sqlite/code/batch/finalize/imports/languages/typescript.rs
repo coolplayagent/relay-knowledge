@@ -1,6 +1,7 @@
+use crate::storage::StorageError;
 use std::collections::{BTreeMap, BTreeSet};
 
-use super::super::super::symbols::{self, SymbolKey};
+use super::super::super::symbols::{ImportMatch, ImportSymbols};
 use super::super::{ImportResolution, module_paths, specifier::quoted};
 
 const MODULE_EXTENSIONS: [&str; 8] = ["ts", "tsx", "mts", "cts", "js", "jsx", "mjs", "cjs"];
@@ -8,11 +9,6 @@ const MODULE_EXTENSIONS: [&str; 8] = ["ts", "tsx", "mts", "cts", "js", "jsx", "m
 #[cfg(test)]
 #[path = "typescript_tests.rs"]
 mod tests;
-
-pub(in super::super) fn needs_symbol_index(import_path: &str, statement: &str) -> bool {
-    TypeScriptImportRequest::parse(import_path, statement)
-        .is_some_and(|request| !request.imported_names.is_empty())
-}
 
 pub(in super::super::super) struct NamedImportBinding {
     pub(in super::super::super) imported_name: String,
@@ -35,23 +31,27 @@ pub(super) fn resolve_import(
     import_path: &str,
     statement: &str,
     indexed_module_paths: &BTreeMap<String, Vec<String>>,
-    symbols_by_name: &BTreeMap<String, Vec<SymbolKey>>,
-) -> ImportResolution {
+    symbols: &mut ImportSymbols<'_>,
+) -> Result<ImportResolution, StorageError> {
     let Some(request) = TypeScriptImportRequest::parse(import_path, statement) else {
-        return ImportResolution::Unresolved;
+        return Ok(ImportResolution::Unresolved);
     };
     if request.module_paths.is_empty() {
-        return ImportResolution::Unresolved;
+        return Ok(ImportResolution::Unresolved);
     }
     if request.imported_names.is_empty() {
-        return module_paths::resolve_first_file(&request.module_paths, true, indexed_module_paths);
+        return Ok(module_paths::resolve_first_file(
+            &request.module_paths,
+            true,
+            indexed_module_paths,
+        ));
     }
 
     combined_named_import_resolution(
         request
             .imported_names
             .iter()
-            .map(|name| resolve_named_import_path(name, &request.module_paths, symbols_by_name)),
+            .map(|name| resolve_named_import_path(name, &request.module_paths, symbols)),
     )
 }
 
@@ -208,58 +208,44 @@ fn push_module_file_candidates(candidates: &mut Vec<String>, base_path: &str) {
 fn resolve_named_import_path(
     name: &str,
     module_paths: &[String],
-    symbols_by_name: &BTreeMap<String, Vec<SymbolKey>>,
-) -> ImportResolution {
-    let mut matched_path = None::<String>;
-    let mut match_count = 0usize;
-    let Some(symbols) = symbols_by_name.get(name) else {
-        return ImportResolution::Unresolved;
-    };
-    for symbol in symbols {
-        if module_paths
-            .iter()
-            .any(|module_path| symbols::path_matches_candidate(&symbol.path, module_path))
-        {
-            match_count += 1;
-            if match_count > 1 {
-                return ImportResolution::Ambiguous;
-            }
-            matched_path = Some(symbol.path.clone());
-        }
-    }
-
-    matched_path.map_or(ImportResolution::Unresolved, ImportResolution::Resolved)
+    symbols: &mut ImportSymbols<'_>,
+) -> Result<ImportResolution, StorageError> {
+    Ok(match symbols.lookup(name, module_paths)? {
+        ImportMatch::Unique { path, .. } => ImportResolution::Resolved(path),
+        ImportMatch::Ambiguous => ImportResolution::Ambiguous,
+        ImportMatch::Missing => ImportResolution::Unresolved,
+    })
 }
 
 fn combined_named_import_resolution(
-    results: impl IntoIterator<Item = ImportResolution>,
-) -> ImportResolution {
+    results: impl IntoIterator<Item = Result<ImportResolution, StorageError>>,
+) -> Result<ImportResolution, StorageError> {
     let mut total = 0usize;
     let mut resolved = 0usize;
     let mut target_paths = BTreeSet::<String>::new();
     for result in results {
         total += 1;
-        match result {
+        match result? {
             ImportResolution::Resolved(path) => {
                 resolved += 1;
                 target_paths.insert(path);
             }
-            ImportResolution::Ambiguous => return ImportResolution::Ambiguous,
+            ImportResolution::Ambiguous => return Ok(ImportResolution::Ambiguous),
             ImportResolution::Unresolved => {}
         }
     }
     if total == 0 {
-        return ImportResolution::Unresolved;
+        return Ok(ImportResolution::Unresolved);
     }
     if resolved == total
         && target_paths.len() == 1
         && let Some(path) = target_paths.into_iter().next()
     {
-        return ImportResolution::Resolved(path);
+        return Ok(ImportResolution::Resolved(path));
     }
     if resolved > 0 {
-        return ImportResolution::Ambiguous;
+        return Ok(ImportResolution::Ambiguous);
     }
 
-    ImportResolution::Unresolved
+    Ok(ImportResolution::Unresolved)
 }

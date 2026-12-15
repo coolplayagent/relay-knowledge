@@ -8,24 +8,41 @@
 - [Commit-driven Git update loop](#commit-driven-git-update-loop)
 - [Knowledge graph query flow](#knowledge-graph-query-flow)
 - [Diagnostics](#diagnostics)
+- [Partial code indexing diagnostics](#partial-code-indexing-diagnostics)
 - [Out of scope](#out-of-scope)
 
 ## Installation and Upgrade Checks
 
+Check only the matching asset for the active shell and platform. Examples
+assume the skill's root directory. Use the documented fallback below if the
+asset is unavailable.
+
+```bash
+./assets/linux-x86_64/relay-knowledge version --format json
+```
+
+```powershell
+& ".\assets\windows-x86_64\relay-knowledge.exe" version --format json
+```
+
+```cmd
+".\assets\windows-x86_64\relay-knowledge.exe" version --format json
+```
+
 Use the skill's bundled binary first for the current operating system, CPU, and
-active command runner. Released skill packages include
+active command runner. GitHub Release skill archives include
 `assets/linux-x86_64/relay-knowledge` and
-`assets/windows-x86_64/relay-knowledge.exe`. The Linux x64 asset is built and
-checked against a glibc 2.31 baseline. If that asset exists, is executable, and
-`version --format json` succeeds, run the workflow commands through that
-resolved executable. The examples below keep the command as `relay-knowledge`
-for readability; when executing them, substitute the bundled asset path if it
-was selected. Do not run the Windows bundled asset from POSIX shells; use
-PowerShell or cmd.exe for Windows `.exe` examples. Use `PATH` only when the
-asset is absent, unusable, unsupported on the current OS, CPU, or shell boundary,
-incompatible with the host Linux glibc version, or explicitly requested by the
-user. Treat version comparisons as diagnostics, not as the default selection
-rule.
+`assets/windows-x86_64/relay-knowledge.exe`; ClawHub packages omit them to stay
+within the registry's per-file limit. The Linux x64 asset is built and checked
+against a glibc 2.28 baseline. If that asset exists, is executable, and `version
+--format json` succeeds, run the workflow commands through that resolved
+executable. The examples below keep the command as `relay-knowledge` for
+readability; when executing them, substitute the bundled asset path if it was
+selected. Do not run the Windows bundled asset from POSIX shells; use PowerShell
+or cmd.exe for Windows `.exe` examples. Use `PATH` only when the asset is absent,
+unusable, unsupported on the current OS, CPU, or shell boundary, incompatible
+with the host Linux glibc version, or explicitly requested by the user. Treat
+version comparisons as diagnostics, not as the default selection rule.
 
 Use a GitHub Release archive when the bundled asset is absent, unusable, or the
 user requested a specific published version that is not available in the skill
@@ -132,6 +149,11 @@ the runtime cache directory.
 
 ## Code Repository Index Query Flow
 
+For an existing index, follow [snapshot and evidence checks](evidence-workflows.md)
+before deciding to update it. Status reads compare the latest publication with
+a caller-supplied Git SHA. Pin and verify a historical query through its own
+response. Never classify an empty result from a partial index as proof of absence.
+
 Inspect existing completed repository scopes before adding a registration:
 
 ```bash
@@ -164,6 +186,44 @@ relay-knowledge repo scope preview core --ref HEAD --format json
 relay-knowledge repo index core --ref HEAD --format json
 relay-knowledge repo status core --format json
 ```
+
+When a build seems slow, pin the commit and separate registration time from
+the time until the task publishes. Compare the same path filters, binary,
+resource budget and base history. For a new commit, `--reuse-historical` can
+reduce Git reads and parsing. It still validates the base, stages reusable
+facts and finalizes the target graph. A small diff can take longer than a
+clean build in a separate empty home. Check `task.mode`, `summary.progress`
+and `checkpoint` before reporting which path ran.
+
+For an attempt that returned a measured summary, rank the stages in
+`summary.progress.phase_timings_ms` by elapsed milliseconds. Keep `workflow`
+separate as the total from task claim through maintenance. `parse_and_write`
+counts the overlapping full-index workers once. Incremental parsing is part of
+`snapshot`, while `incremental_apply` includes the baseline copy. Compare
+`reference_groups`, `calls_and_search`, `other_finalization`,
+`business_projection`, `software_projection` and `maintenance` separately.
+Setup and lease work can leave a remainder. Treat missing timings on reuse,
+older clients or servers, queued work or recovered receipts as unavailable.
+Keep the elapsed CLI time and readiness check alongside the phase data.
+
+For a saved `repo index` JSON response, list up to three slowest nonzero
+stages in milliseconds. Missing timings produce no rows.
+
+```bash
+jq -r '.summary.progress.phase_timings_ms // empty |
+  del(.workflow) | to_entries | map(select(.value > 0)) |
+  sort_by(-.value) | .[:3][] | [.key, .value] | @tsv' index-result.json
+```
+
+- `staging:incremental_clone` covers source pages and search owners.
+- `indexing` includes parsing and persistence. A complete file count can
+  precede reference resolution and publication.
+- During finalization, a checkpoint records completed work. Time spent
+  seeing `finalizing:rebuild_reference_search` can include subsequent call
+  rebuilding. Check later transitions before assigning the delay to a step.
+- For a completed task, verify the intended commit and `readiness.reasons`.
+  A matching fresh scope may return immediately with zero parsed files and
+  zero index writes. Report this separately from rebuilding a new scope.
 
 Large-repository indexing uses elastic budgets by default. The 180-second value
 is a historical baseline only; the effective budget scales from authorized Git
@@ -237,7 +297,9 @@ query string, symbol surface, or code edge:
 
 - `hybrid`: natural-language discovery, broad concepts, or ambiguous code
   questions.
-- `symbol`: symbol, class, function, method, type, or constant name lookup.
+- Use `symbol` for a named declaration or heading. Quote the whole name when it
+  contains spaces. A complete name match can answer directly. A miss still
+  uses the lexical index. Use `hybrid` for broader exploratory searches.
 - `definition`: definitions, declarations, implementations, and API locations.
 - `references`: references, usages, and "where is this used" questions.
 - `callers`: incoming call edges and "who calls this" questions.
@@ -250,6 +312,18 @@ Use the selected kind directly when the user names it. If intent is ambiguous,
 start with `--kind hybrid`, then narrow based on the returned evidence. For
 call-chain prompts, expand `callers` or `callees` step by step and state that
 the CLI returns bounded one-hop edges when that limit matters.
+
+For supported short type names, `callers`/`callees` aggregates the type,
+constructors and direct methods in the requested direction. Names are
+case-sensitive; ownership is resolved within its language and module. An empty directional result
+does not justify broadening to text matches. Package-qualified class
+aggregation, inherited members and dynamic dispatch are not inferred.
+Path filters constrain call sites, so callers can lie outside the class file.
+Call-site byte ranges require current v56 facts; older imported records retain
+unknown ranges. Treat unresolved receiver hints as evidence gaps, not exact
+method targets. See [language capabilities](language-capabilities.md) for reader,
+Flow, shebang and cross-file constant boundaries.
+For `class call query incomplete`, narrow to a member such as `B.process`.
 
 ### `repo software --kind`
 
@@ -264,6 +338,7 @@ software inventory, or "代码图关系":
 - `relationships`: cross-domain relationships between files, topics, configs,
   dependencies, SDK/API usages, build targets, IaC resources, and design facts.
 - `build`: build target and build-manifest facts.
+- `modules`: Maven reactor module targets and declared POM dependency edges.
 - `iac`: infrastructure-as-code resource facts.
 - `design`: design documentation and design element facts.
 - `all`: all software graph slices for broad repository overviews.
@@ -281,7 +356,63 @@ relay-knowledge repo software core \
   --format json
 ```
 
+For Maven inventories, `dependencies` includes package components, source
+usages, module targets and POM edges; `modules` selects the reactor graph.
+`--path` narrows module/file prefixes. Both kinds share one page limit across
+their returned arrays (1–500). Accumulate `next_cursor` pages with the same
+immutable ref, kind and filters until the cursor is absent. Other kinds do not
+accept continuation cursors, and `graph-only` cannot continue a page. A missing retained snapshot requires a new read
+after indexing; do not silently combine pages from different snapshots.
+
+```bash
+relay-knowledge repo software core --kind modules --path services --ref "$pinned_head" --limit 100 --format json
+relay-knowledge repo software core --kind modules --path services --ref "$pinned_head" --limit 100 --cursor "$next_cursor" --format json
+```
+
+Set `next_cursor` from the preceding JSON response. `repo impact --base ...
+--head ...` also returns default-profile downstream module evidence chains;
+these are declared Maven dependencies, not proof of runtime call reachability.
+
+### `repo business --kind`
+
+Read `map route business-knowledge --type knowledge --format json` first, then use `repo
+business` for authored domain terms, aliases/acronyms, semantics, conflicting
+definitions, and technical mappings. The command-local kinds are `terms`,
+`mappings`, and `all`. Pin the same immutable `--ref` used by context and
+software queries. Supply a unique domain ID with `--domain` for homonyms; do not guess when `result.status`
+is `ambiguous`. Preserve unresolved `target_hint` values as bounded follow-up
+seeds rather than treating them as parser or repository degradation.
+
+Read `result.status` (`matched`, `no_match`, `ambiguous`, `unavailable`)
+separately from `knowledge.state` (`no_sources`, `empty_glossary`, `terms_only`,
+`mapped`, or `unknown`). The old top-level `resolution` and business `status`
+are removed. `request.mode` is derived from query presence as list/search;
+`result.match_type` is exact/partial only for matching searches. `mapped` means
+at least one declared mapping, not complete coverage or resolved targets.
+`graph-only` returns unknown knowledge and unavailable results; `allow-stale`
+may return a match with `knowledge.stale=true`. Use reason-specific diagnostic
+`next_steps` and [glossary authoring](knowledge-map-workflows.md) rather than
+reindexing an unchanged empty glossary. Check `truncated` before claiming that
+the returned terms/mappings exhaust the scope.
+
+```bash
+relay-knowledge repo business core \
+  --kind all \
+  --query "conversion rate" \
+  --domain sales \
+  --ref "$pinned_head" \
+  --freshness wait-until-fresh \
+  --limit 20 \
+  --format json
+```
+
 ### `repo context` and OKF `repo graph`
+
+The service reuses the primary query's resolved scope and expands each
+distinct seed from the top three entries once. Check `budget.context_bytes`
+against `budget.max_context_bytes` and keep graph paths paired with their
+impact hints. See [bounded reads](evidence-workflows.md#build-and-verify-a-small-evidence-set)
+for a small first query and for interpreting unresolved or inferred links.
 
 Use `repo context` to build one bounded coding-agent context pack from a fresh,
 committed snapshot. Pin `--ref` to an immutable commit after an update; the
@@ -318,7 +449,7 @@ search is a fallback rather than the preferred code graph path.
 
 ### Feature Flag Query Flow
 
-For prompts about feature flags, config keys, environment-variable gates,
+For prompts about configuration definitions, reads, consistency, feature flags, config keys, environment-variable gates,
 settings gates, gray-release switches, or code guarded by runtime configuration,
 use `repo feature-flags` instead of `repo query --kind`. Feature flags are a
 separate indexed graph surface; do not pass `feature_flag` or `feature-flags` as
@@ -339,6 +470,28 @@ sources, paths, and excerpts. It does not recursively grep the repository at
 query time; after adding flags or changing extraction rules, refresh the scope
 with `repo index` or `repo update`.
 
+The registry connects supported-language property/environment reads, key constants and
+zero-argument getters with properties, INI, Consul `.ctmpl`, dotenv and Shell
+definitions. Use explicit metadata filters and consistency analysis:
+
+```bash
+relay-knowledge repo feature-flags core --query checkout --domain payments --source properties --hot-reload true --ref "$pinned_head" --format json
+relay-knowledge repo feature-flags core --query checkout --consistency --ref "$pinned_head" --freshness wait-until-fresh --format json
+```
+
+Domain and hot-reload support are authored metadata, not inferred runtime
+behavior. Source filters select groups while retaining linked usages. Request
+path/language filters narrow displayed usages; connected consistency evidence
+may lie outside that display filter but must stay inside the registered scope.
+Inspect `read_without_definition`, `missing_from_format`, and
+`conflicting_defaults`; `conflicting_default_sources` locates conflicting
+values. Missing or unresolved evidence is not proof of a production value or
+definite absence. Stale/degraded scopes suppress definitive consistency
+diagnostics; incomplete binding/flow analysis suppresses absence conclusions.
+Budget exhaustion is an explicit error, not a successful complete analysis.
+See [language capabilities](language-capabilities.md) for type applicability,
+source identifiers, static binding limits and upgrade behavior.
+
 Use `grep`, `ripgrep`, `rg`, or another raw text search for feature flag prompts
 only when the CLI is unavailable, the target repository cannot be indexed, or
 the user explicitly asks for raw text or regular-expression matching.
@@ -358,6 +511,48 @@ Use `repo update` as explicit recovery, replay, CI/hook ingress, or a manual
 commit event. It shares the durable task path with managed reconciliation. A
 local invocation may drain one bounded worker attempt; remote mode may return a
 queued task for the service to drain.
+
+### Full code-index queue
+
+On `qos_rejected` for unfinished code-index tasks, capture `repo status <alias>`
+and `service doctor`. The per-repository and global capacities remain enforced;
+repeated `repo update` calls do not make an existing task advance.
+
+If the managed service is running, follow its task/checkpoint progress. On the
+local service host with the service disabled, run one `repo index-worker
+--task-id <active-task-id> --format json` attempt, then re-read status. Respect
+lease expiry and retry backoff. Continue only when a checkpoint advances or a
+task finishes; diagnose repeated identical capacity/invariant errors and
+dead-letter tasks. Do not delete task rows, reset leases, enlarge budgets, or
+remove the repository registration to empty the queue.
+
+After capacity is available, submit the latest immutable head once and follow
+that task until `last_indexed_commit` equals the requested head and `stale` is
+false. Also inspect `content_integrity`: a current commit can still contain
+reported parser or source-I/O gaps. A historical scope's `fresh` flag alone
+does not establish that the requested head was indexed.
+
+### Permanent frozen-budget failures
+
+`resource_budget_exceeded` means an immutable delta file's owned facts cannot
+fit one frozen writer quantum, even after deferred edge accounting. This is
+not queue pressure. The worker records `last_error_kind=resource_budget_exceeded`
+and moves that attempt directly to `dead_letter`, releases its lease, and
+preserves the last published scope plus bounded failure history. Canonical
+incremental-clone checkpoints retain their durable origin after failure and
+audit pruning; they must not be mistaken for unfinished direct writers when a
+new target is submitted. Genuine direct checkpoints still require resume or
+adoption. Confirm the terminal state with `repo status` before following a
+newer task.
+
+Repair or split the oversized source artifact in a new commit while preserving
+its content and provenance, then submit that immutable head once. A task already
+pinned to the old commit cannot benefit from edits in the current worktree.
+`repo index <alias> --reset` only requeues unfinished tasks; it does not cancel
+or supersede their pinned input, change budgets, or revive dead letters. Do not
+use it for this error. On older binaries that report the same condition as
+`qos_rejected`, update the runtime before one bounded attempt of the existing
+task, then verify the terminal record. Do not drain unrelated repository tasks.
 
 ### Ref resolution contract
 
@@ -409,15 +604,21 @@ service is draining it, run a bounded single-shot attempt. Then inspect status:
 
 ```bash
 relay-knowledge repo index-worker --task-id "$task_id" --format json
-status_json="$(relay-knowledge repo status core --format json)"
+status_json="$(relay-knowledge repo status core --expect-commit "$pinned_head" --format json)" || exit 1
 printf '%s\n' "$status_json"
 printf '%s' "$status_json" | jq -e --arg head "$pinned_head" \
-  '.status.last_indexed_commit == $head and (.status.stale == false)'
+  '.status.last_indexed_commit == $head and .readiness.ready == true'
 ```
 
 Repeat the bounded status/worker sequence only while the task is queued or
 retrying. Stop and diagnose failed/dead-letter state. Once the exact target is
-fresh, use the already pinned pair directly. Run impact first, then build coding
+fresh, use the already pinned pair directly. Impact queries batch path and symbol
+seeds under SQLite's bind limit while considering all batches for final ranking.
+Result rows stream through a bounded top-k merge instead of accumulating the
+whole changeset in memory.
+A `too many SQL variables` error is a query defect; increasing the indexing queue
+or resubmitting the completed update cannot repair it. Keep the pinned pair and
+retry impact after an authorized runtime fix. Run impact first, then build coding
 context at the immutable head:
 
 ```bash
@@ -433,7 +634,8 @@ relay-knowledge repo context core \
   --format json
 ```
 
-When Markdown, specifications, or `.knowledge/knowledge-map.yaml` changed,
+When Markdown, specifications, `codespec/codespec-map.yaml`, or
+`knowledge/knowledge-map.yaml` changed,
 include topic/relationship projections and the focused OKF neighborhood:
 
 ```bash
@@ -460,8 +662,8 @@ service is draining the task, run one bounded attempt. Re-check exact freshness:
 
 ```powershell
 relay-knowledge repo index-worker --task-id $taskId --format json
-$status = relay-knowledge repo status core --format json | ConvertFrom-Json
-if ($status.status.last_indexed_commit -ne $pinnedHead -or $status.status.stale) { throw "queued commit is not fresh" }
+$status = relay-knowledge repo status core --expect-commit $pinnedHead --format json | ConvertFrom-Json
+if ($LASTEXITCODE -ne 0 -or $status.readiness.ready -ne $true) { $status.readiness; throw "Check publication, scope and content" }
 ```
 
 Use the immutable values for downstream reads:
@@ -543,7 +745,7 @@ instead.
 
 For the repository knowledge navigation contract, use
 `references/knowledge-map-workflows.md`. The contract lives at
-`.knowledge/knowledge-map.yaml` and should be maintained through
+`knowledge/knowledge-map.yaml` and should be maintained through
 `relay-knowledge map` commands rather than direct YAML edits.
 
 Ingest scoped evidence:
@@ -632,6 +834,44 @@ relay-knowledge service operator resume --format json
 
 Use platform service managers for long-running operation. Do not replace them
 with unmanaged CLI loops.
+
+## Partial code indexing diagnostics
+
+Freshness and content completeness are independent. Inspect `content_integrity` on repository status/report and query freshness. `partial` warns about missing facts even when the returned hits are healthy; `unknown` is not complete. Do not repeatedly index solely because legacy `degraded_reason` is present.
+
+```powershell
+relay-knowledge repo diagnostics core --ref HEAD --limit 50 --format json
+relay-knowledge repo diagnostics core --ref HEAD --limit 50 --cursor $nextCursor --format json
+```
+
+Set `$nextCursor` from the preceding JSON `next_cursor` and continue until it
+is null. Retain the same ref and path filters across pages. The cursor pins
+the served scope even when HEAD moves; removed snapshots fail explicitly.
+The default page limit is 50, with a maximum of 200. `repo report` contains only
+the first 20 diagnostics and reports truncation plus a pinned diagnostics
+command. Use that command to inspect the report's exact snapshot. Multiple
+diagnostics may refer to one file; `degraded_file_count` counts distinct files.
+Read `content_integrity.state` as complete/partial/unknown independently from
+freshness. Query/read-model failures still report degradation; partial file
+content alone does not require repeatedly refreshing an already fresh index.
+
+Before indexing, `repo scope preview` or `repo index --dry-run` can estimate
+degraded files using the actual indexing parser:
+
+```bash
+relay-knowledge repo scope preview core --ref "$pinned_head" --format json
+relay-knowledge repo index core --ref "$pinned_head" --dry-run --format json
+```
+
+`expected_degraded_file_count` counts each diagnostic file once, including
+syntax errors, invalid UTF-8, binary content, unsupported grammars and oversized
+files. Missing out-of-scope external dependency source is unresolved edge
+metadata, not file degradation. Preview reads/parses files but writes no index
+facts, tasks or checkpoints. It has two worker permits, a five-second admission
+wait and a 120-second response deadline; incomplete counts are not successful
+previews. Narrow the registered scope after a timeout. Compare the estimate
+only with a full index at the same resolved ref and scope; incremental or
+worktree summaries can cover different file sets.
 
 ## Out of Scope
 

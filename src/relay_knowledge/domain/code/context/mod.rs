@@ -105,6 +105,10 @@ pub struct CodeGraphCodeExcerpt {
 pub struct CodeGraphImpactHint {
     pub path: String,
     pub line_range: RepositoryCodeRange,
+    /// Exact lines of a resolved reference folded into its matching caller.
+    /// The enclosing caller range above and the graph hit's byte span stay intact.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub call_site_line_range: Option<RepositoryCodeRange>,
     pub relationship: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub symbol_snapshot_id: Option<String>,
@@ -126,6 +130,8 @@ pub struct CodeGraphContextBudget {
 /// Internal context packing input grouped by structural role.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct CodeGraphContextPack {
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub business_context: Vec<crate::domain::BusinessTerm>,
     pub entry_points: Vec<CodeRetrievalHit>,
     pub related_symbols: Vec<CodeRetrievalHit>,
     pub graph_paths: Vec<CodeRetrievalHit>,

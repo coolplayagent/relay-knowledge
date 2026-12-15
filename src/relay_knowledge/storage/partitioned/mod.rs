@@ -2,37 +2,38 @@ use std::{path::Path, sync::Arc};
 
 mod catalog;
 mod control_plane;
-mod diagnostics;
+pub(super) mod diagnostics;
+mod framework;
 mod indexing;
+mod publication_store;
 mod repository;
+mod repository_set_store;
 mod routing;
 mod status;
 mod totals;
 
 use crate::{
+    clock::system_now_millis_or_zero as now_millis,
     domain::{
-        CodeFeatureFlagGraph, CodeFeatureFlagRequest, CodeIndexBatch, CodeIndexCheckpoint,
-        CodeIndexPublicationFence, CodeIndexSession, CodeIndexSnapshot, CodeIndexSummary,
-        CodeRepositoryCrossEdge, CodeRepositoryRegistration, CodeRepositoryRemovalSummary,
-        CodeRepositoryReport, CodeRepositorySet, CodeRepositorySetMember,
-        CodeRepositorySetRefreshSummary, CodeRepositorySetStatus, CodeRepositoryStatus,
-        CodeRepositoryTotals, CodeRetrievalHit, CodeRetrievalRequest, CodeSymbolGenerationCounts,
-        SoftwareGlobalProjection, SoftwareGlobalRequest,
+        CodeFeatureFlagGraph, CodeFeatureFlagRequest, CodeIndexPublicationFence,
+        CodeRepositoryRegistration, CodeRepositoryRemovalSummary, CodeRepositoryReport,
+        CodeRepositoryStatus, CodeRepositoryTotals, CodeRetrievalHit, CodeRetrievalRequest,
+        CodeSymbolGenerationCounts, SoftwareGlobalProjection, SoftwareGlobalRequest,
+        SoftwareGlobalStatus,
     },
     paths::RuntimePaths,
     storage::{
-        CodeImpactChanges, CodeIndexTaskClaimRequest, CodeIndexTaskCompletion,
+        BusinessKnowledgeStore, CodeImpactChanges, CodeIndexPublicationTarget,
+        CodeIndexSourceStore, CodeIndexTaskClaimRequest, CodeIndexTaskCompletion,
         CodeIndexTaskFailure, CodeIndexTaskLeaseRecord, CodeIndexTaskLeaseRecovery,
-        CodeIndexTaskLeaseRenewal, CodeRepositorySetMemberSeed,
-        CodeRepositorySetRefreshTaskClaimRequest, CodeRepositorySetRefreshTaskCompletion,
-        CodeRepositorySetRefreshTaskFailure, CodeRepositorySetRefreshTaskSeed,
-        CodeRepositorySetSeed, CodeRepositoryStore, CodeScopeRetentionRequest, SqliteGraphStore,
-        StorageError, StorageFuture,
+        CodeIndexTaskLeaseRenewal, CodeIndexTaskStore, CodeQueryReadStore,
+        CodeScopeRetentionRequest, CodeScopeRetentionStore, RepositoryCatalogStore,
+        SoftwareProjectionStore, SqliteGraphStore, StorageError, StorageFuture,
     },
 };
 
-use catalog::{SqliteShardCatalog, initialize_catalog_schema};
-use routing::{is_missing_code_scope_error, repository_store_for_selector, source_scope_store};
+use catalog::SqliteShardCatalog;
+use routing::source_scope_store;
 
 /// SQLite topology that keeps global control state in one DB and code facts in
 /// one DB per registered repository.
@@ -43,19 +44,31 @@ pub struct PartitionedSqliteKnowledgeStore {
 }
 
 impl PartitionedSqliteKnowledgeStore {
+    /// Blocking open; async applications should use `SqliteKnowledgeStoreFactory`.
     pub fn open(control_path: impl AsRef<Path>, paths: RuntimePaths) -> Result<Self, StorageError> {
         let control_path = control_path.as_ref().to_path_buf();
-        let control = Arc::new(SqliteGraphStore::open(&control_path)?);
-        initialize_catalog_schema(&control_path)?;
-
+        let control = catalog::open_control_store(&control_path)?;
         Ok(Self {
-            control,
-            catalog: Arc::new(SqliteShardCatalog::new(control_path, paths)),
+            control: Arc::clone(&control),
+            catalog: Arc::new(SqliteShardCatalog::new(control_path, paths, control)),
         })
     }
 }
 
-impl CodeRepositoryStore for PartitionedSqliteKnowledgeStore {
+impl RepositoryCatalogStore for PartitionedSqliteKnowledgeStore {
+    fn code_repository_at_root(
+        &self,
+        root: String,
+    ) -> StorageFuture<'_, Option<CodeRepositoryStatus>> {
+        let this = self.clone();
+        Box::pin(async move {
+            let Some(status) = this.control.code_repository_at_root(root).await? else {
+                return Ok(None);
+            };
+            repository::status(&this, status.repository_id).await
+        })
+    }
+
     fn upsert_code_repository(
         &self,
         registration: CodeRepositoryRegistration,
@@ -106,7 +119,9 @@ impl CodeRepositoryStore for PartitionedSqliteKnowledgeStore {
     ) -> StorageFuture<'_, Option<CodeRepositoryStatus>> {
         repository::latest_scope_status(self, repository, path_filters, language_filters)
     }
+}
 
+impl CodeIndexTaskStore for PartitionedSqliteKnowledgeStore {
     fn queue_code_index_task(
         &self,
         task: crate::storage::CodeIndexTaskSeed,
@@ -164,6 +179,58 @@ impl CodeRepositoryStore for PartitionedSqliteKnowledgeStore {
         self.control.complete_code_index_task(request)
     }
 
+    fn run_code_index_post_maintenance(
+        &self,
+        repository_id: String,
+        source_scope: String,
+    ) -> StorageFuture<'_, ()> {
+        let this = self.clone();
+        Box::pin(async move {
+            let active = this
+                .catalog
+                .active_repository_for_scope(source_scope.clone())
+                .await?
+                .as_deref()
+                == Some(repository_id.as_str());
+            let shard = if active {
+                this.catalog
+                    .existing_repository_store(repository_id.clone())
+                    .await?
+            } else {
+                this.catalog
+                    .checkpoint_repository_store(repository_id.clone())
+                    .await?
+            }
+            .ok_or_else(|| {
+                StorageError::InvalidInput(format!(
+                    "repository shard for '{repository_id}' is unavailable for post-index maintenance"
+                ))
+            })?;
+            shard
+                .run_code_index_post_maintenance(repository_id, source_scope)
+                .await
+        })
+    }
+
+    fn code_index_publication_receipt(
+        &self,
+        task_id: String,
+        repository_id: String,
+        source_scope: String,
+        now_ms: u64,
+    ) -> StorageFuture<'_, bool> {
+        self.control
+            .code_index_publication_receipt(task_id, repository_id, source_scope, now_ms)
+    }
+
+    fn reconcile_code_index_publication_with_fence(
+        &self,
+        target: CodeIndexPublicationTarget,
+        fence: CodeIndexPublicationFence,
+    ) -> StorageFuture<'_, bool> {
+        indexing::publication::reconcile(self, target, fence)
+    }
+
     fn fail_code_index_task(
         &self,
         request: CodeIndexTaskFailure,
@@ -190,20 +257,9 @@ impl CodeRepositoryStore for PartitionedSqliteKnowledgeStore {
     ) -> StorageFuture<'_, crate::domain::CodeIndexTaskQueueStatus> {
         self.control.code_index_task_queue_status()
     }
-    fn code_index_checkpoint(
-        &self,
-        source_scope: String,
-    ) -> StorageFuture<'_, Option<CodeIndexCheckpoint>> {
-        indexing::checkpoint::by_scope(self, source_scope)
-    }
+}
 
-    fn latest_code_index_checkpoint(
-        &self,
-        repository_id: String,
-    ) -> StorageFuture<'_, Option<CodeIndexCheckpoint>> {
-        indexing::checkpoint::latest(self, repository_id)
-    }
-
+impl CodeScopeRetentionStore for PartitionedSqliteKnowledgeStore {
     fn code_scope_retention(
         &self,
         repository_id: String,
@@ -216,6 +272,38 @@ impl CodeRepositoryStore for PartitionedSqliteKnowledgeStore {
         request: CodeScopeRetentionRequest,
     ) -> StorageFuture<'_, crate::domain::CodeScopeRetentionSummary> {
         indexing::retention::prune(self, request)
+    }
+
+    fn schedule_code_repository_retention(
+        &self,
+        max_indexed_repositories: usize,
+        now_ms: u64,
+    ) -> StorageFuture<'_, Option<String>> {
+        self.control
+            .schedule_code_repository_retention(max_indexed_repositories, now_ms)
+    }
+
+    fn code_repository_retention_scan_pending(&self) -> StorageFuture<'_, bool> {
+        self.control.code_repository_retention_scan_pending()
+    }
+}
+
+impl CodeIndexSourceStore for PartitionedSqliteKnowledgeStore {
+    fn indexed_code_paths_for_scope(
+        &self,
+        source_scope: String,
+        paths: Vec<String>,
+    ) -> StorageFuture<'_, Vec<String>> {
+        Box::pin(async move {
+            if let Some(shard) = source_scope_store(&self.catalog, source_scope.clone()).await? {
+                return shard
+                    .indexed_code_paths_for_scope(source_scope, paths)
+                    .await;
+            }
+            self.control
+                .indexed_code_paths_for_scope(source_scope, paths)
+                .await
+        })
     }
 
     fn code_file_fingerprints(
@@ -270,98 +358,57 @@ impl CodeRepositoryStore for PartitionedSqliteKnowledgeStore {
         )
     }
 
-    fn apply_code_index_snapshot(
+    fn repository_graph_input_for_scope(
         &self,
-        snapshot: CodeIndexSnapshot,
-    ) -> StorageFuture<'_, CodeIndexSummary> {
-        indexing::lifecycle::apply_snapshot(self, snapshot)
-    }
-
-    fn apply_code_index_snapshot_with_fence(
-        &self,
-        snapshot: CodeIndexSnapshot,
-        fence: CodeIndexPublicationFence,
-    ) -> StorageFuture<'_, CodeIndexSummary> {
-        indexing::lifecycle::apply_snapshot_with_fence(self, snapshot, fence)
-    }
-
-    fn clear_code_workspace_state(
-        &self,
-        repository_id: String,
         source_scope: String,
-    ) -> StorageFuture<'_, ()> {
-        indexing::lifecycle::clear_workspace(self, repository_id, source_scope)
+        bundle_root: String,
+    ) -> StorageFuture<'_, crate::domain::IndexedRepositoryGraphInput> {
+        Box::pin(async move {
+            if let Some(shard) = source_scope_store(&self.catalog, source_scope.clone()).await? {
+                return shard
+                    .repository_graph_input_for_scope(source_scope, bundle_root)
+                    .await;
+            }
+            self.control
+                .repository_graph_input_for_scope(source_scope, bundle_root)
+                .await
+        })
     }
 
-    fn clear_code_workspace_state_with_fence(
+    fn repository_documents_for_scope(
         &self,
-        repository_id: String,
         source_scope: String,
-        fence: CodeIndexPublicationFence,
-    ) -> StorageFuture<'_, ()> {
-        indexing::lifecycle::clear_workspace_with_fence(self, repository_id, source_scope, fence)
+        path_filters: Vec<String>,
+        max_files: usize,
+        max_bytes: usize,
+    ) -> StorageFuture<'_, Vec<crate::domain::IndexedRepositoryDocument>> {
+        routing::repository_documents_for_scope(
+            self.clone(),
+            source_scope,
+            path_filters,
+            max_files,
+            max_bytes,
+        )
     }
-    fn begin_code_index_session(
-        &self,
-        session: CodeIndexSession,
-    ) -> StorageFuture<'_, CodeIndexCheckpoint> {
-        indexing::lifecycle::begin_session(self, session)
-    }
+}
 
-    fn begin_code_index_session_with_fence(
-        &self,
-        session: CodeIndexSession,
-        fence: CodeIndexPublicationFence,
-    ) -> StorageFuture<'_, CodeIndexCheckpoint> {
-        indexing::lifecycle::begin_session_with_fence(self, session, fence)
-    }
-
-    fn apply_code_index_batch(
-        &self,
-        batch: CodeIndexBatch,
-    ) -> StorageFuture<'_, CodeIndexCheckpoint> {
-        indexing::lifecycle::apply_batch(self, batch)
-    }
-
-    fn apply_code_index_batch_with_fence(
-        &self,
-        batch: CodeIndexBatch,
-        fence: CodeIndexPublicationFence,
-    ) -> StorageFuture<'_, CodeIndexCheckpoint> {
-        indexing::lifecycle::apply_batch_with_fence(self, batch, fence)
-    }
-
-    fn finalize_code_index_session(
-        &self,
-        session: CodeIndexSession,
-    ) -> StorageFuture<'_, CodeIndexSummary> {
-        indexing::lifecycle::finalize_session(self, session)
-    }
-
-    fn finalize_code_index_session_with_fence(
-        &self,
-        session: CodeIndexSession,
-        fence: CodeIndexPublicationFence,
-    ) -> StorageFuture<'_, CodeIndexSummary> {
-        indexing::lifecycle::finalize_session_with_fence(self, session, fence)
-    }
-
+impl CodeQueryReadStore for PartitionedSqliteKnowledgeStore {
     fn search_code(
         &self,
         request: CodeRetrievalRequest,
     ) -> StorageFuture<'_, Vec<CodeRetrievalHit>> {
         let this = self.clone();
         Box::pin(async move {
-            if let Some(shard) = repository_store_for_selector(
+            if let Some(shard) = routing::repository_store_for_selector(
                 &this.control,
                 &this.catalog,
-                request.repository.repository.clone(),
+                request.repository.clone(),
             )
             .await?
             {
                 return match shard.search_code(request.clone()).await {
                     Ok(hits) => Ok(hits),
-                    Err(error) if is_missing_code_scope_error(&error) => {
+                    Err(error) if routing::is_missing_code_scope_error(&error) => {
                         this.control.search_code(request).await
                     }
                     Err(error) => Err(error),
@@ -377,16 +424,16 @@ impl CodeRepositoryStore for PartitionedSqliteKnowledgeStore {
     ) -> StorageFuture<'_, Vec<CodeFeatureFlagGraph>> {
         let this = self.clone();
         Box::pin(async move {
-            if let Some(shard) = repository_store_for_selector(
+            if let Some(shard) = routing::repository_store_for_selector(
                 &this.control,
                 &this.catalog,
-                request.repository.repository.clone(),
+                request.repository.clone(),
             )
             .await?
             {
                 return match shard.search_code_feature_flags(request.clone()).await {
                     Ok(flags) => Ok(flags),
-                    Err(error) if is_missing_code_scope_error(&error) => {
+                    Err(error) if routing::is_missing_code_scope_error(&error) => {
                         this.control.search_code_feature_flags(request).await
                     }
                     Err(error) => Err(error),
@@ -419,10 +466,10 @@ impl CodeRepositoryStore for PartitionedSqliteKnowledgeStore {
     ) -> StorageFuture<'_, Vec<CodeRetrievalHit>> {
         let this = self.clone();
         Box::pin(async move {
-            if let Some(shard) = repository_store_for_selector(
+            if let Some(shard) = routing::repository_store_for_selector(
                 &this.control,
                 &this.catalog,
-                request.repository.repository.clone(),
+                request.repository.clone(),
             )
             .await?
             {
@@ -431,7 +478,7 @@ impl CodeRepositoryStore for PartitionedSqliteKnowledgeStore {
                     .await
                 {
                     Ok(hits) => Ok(hits),
-                    Err(error) if is_missing_code_scope_error(&error) => {
+                    Err(error) if routing::is_missing_code_scope_error(&error) => {
                         this.control.analyze_code_impact(request, changes).await
                     }
                     Err(error) => Err(error),
@@ -459,41 +506,31 @@ impl CodeRepositoryStore for PartitionedSqliteKnowledgeStore {
         routing::codebase_view_snapshot(self.clone(), source_scope, request, row_limit)
     }
 
-    fn repository_documents_for_scope(
-        &self,
-        source_scope: String,
-        path_filters: Vec<String>,
-        max_files: usize,
-        max_bytes: usize,
-    ) -> StorageFuture<'_, Vec<crate::domain::IndexedRepositoryDocument>> {
-        routing::repository_documents_for_scope(
-            self.clone(),
-            source_scope,
-            path_filters,
-            max_files,
-            max_bytes,
-        )
-    }
-
     fn code_repository_totals(&self) -> StorageFuture<'_, CodeRepositoryTotals> {
         let this = self.clone();
         Box::pin(async move { totals::code_repository_totals(this.control, this.catalog).await })
+    }
+
+    fn code_repository_diagnostics(
+        &self,
+        request: crate::domain::CodeDiagnosticsPageRequest,
+    ) -> StorageFuture<'_, crate::domain::CodeDiagnosticsPage> {
+        let this = self.clone();
+        Box::pin(async move {
+            if let Some(shard) =
+                source_scope_store(&this.catalog, request.source_scope.clone()).await?
+            {
+                return shard.code_repository_diagnostics(request).await;
+            }
+            this.control.code_repository_diagnostics(request).await
+        })
     }
 
     fn code_repository_report(
         &self,
         repository: String,
     ) -> StorageFuture<'_, CodeRepositoryReport> {
-        let this = self.clone();
-        Box::pin(async move {
-            if let Some(shard) =
-                repository_store_for_selector(&this.control, &this.catalog, repository.clone())
-                    .await?
-            {
-                return shard.code_repository_report(repository).await;
-            }
-            this.control.code_repository_report(repository).await
-        })
+        repository::report(self, repository)
     }
 
     fn code_repository_scope_symbol_generation_counts(
@@ -505,7 +542,52 @@ impl CodeRepositoryStore for PartitionedSqliteKnowledgeStore {
             totals::scope_symbol_generation_counts(this.control, this.catalog, source_scope).await
         })
     }
+}
 
+impl PartitionedSqliteKnowledgeStore {
+    /// Both result shapes cross the same shard and catalog publication barriers.
+    fn publish_fenced_software<T: Send + 'static>(
+        &self,
+        source_scope: String,
+        fence: CodeIndexPublicationFence,
+        refresh: fn(&SqliteGraphStore, String, CodeIndexPublicationFence) -> StorageFuture<'_, T>,
+    ) -> StorageFuture<'_, T> {
+        let this = self.clone();
+        Box::pin(async move {
+            let shard = this
+                .catalog
+                .checkpoint_repository_store(fence.repository_id.clone())
+                .await?
+                .ok_or_else(|| {
+                    StorageError::InvalidInput(format!(
+                        "repository shard for fenced software projection '{}' is missing",
+                        fence.repository_id
+                    ))
+                })?;
+            let result = refresh(shard.as_ref(), source_scope.clone(), fence.clone()).await?;
+            let status = shard
+                .code_repository_status(fence.repository_id.clone())
+                .await?
+                .ok_or_else(|| {
+                    StorageError::InvalidInput(
+                        "sharded code repository status is missing after software publication"
+                            .to_owned(),
+                    )
+                })?;
+            this.catalog
+                .publish_scope_status_with_fence(
+                    fence.repository_id.clone(),
+                    source_scope,
+                    status,
+                    fence,
+                )
+                .await?;
+            Ok(result)
+        })
+    }
+}
+
+impl SoftwareProjectionStore for PartitionedSqliteKnowledgeStore {
     fn refresh_software_global_projection(
         &self,
         source_scope: String,
@@ -526,17 +608,23 @@ impl CodeRepositoryStore for PartitionedSqliteKnowledgeStore {
         source_scope: String,
         fence: CodeIndexPublicationFence,
     ) -> StorageFuture<'_, SoftwareGlobalProjection> {
-        let this = self.clone();
-        Box::pin(async move {
-            if let Some(shard) = source_scope_store(&this.catalog, source_scope.clone()).await? {
-                return shard
-                    .refresh_software_global_projection_with_fence(source_scope, fence)
-                    .await;
-            }
-            this.control
-                .refresh_software_global_projection_with_fence(source_scope, fence)
-                .await
-        })
+        self.publish_fenced_software(
+            source_scope,
+            fence,
+            SqliteGraphStore::refresh_software_global_projection_with_fence,
+        )
+    }
+
+    fn refresh_software_global_status_with_fence(
+        &self,
+        source_scope: String,
+        fence: CodeIndexPublicationFence,
+    ) -> StorageFuture<'_, SoftwareGlobalStatus> {
+        self.publish_fenced_software(
+            source_scope,
+            fence,
+            SqliteGraphStore::refresh_software_global_status_with_fence,
+        )
     }
 
     fn software_global_projection(
@@ -545,16 +633,16 @@ impl CodeRepositoryStore for PartitionedSqliteKnowledgeStore {
     ) -> StorageFuture<'_, SoftwareGlobalProjection> {
         let this = self.clone();
         Box::pin(async move {
-            if let Some(shard) = repository_store_for_selector(
+            if let Some(shard) = routing::repository_store_for_selector(
                 &this.control,
                 &this.catalog,
-                request.repository.repository.clone(),
+                request.repository.clone(),
             )
             .await?
             {
                 return match shard.software_global_projection(request.clone()).await {
                     Ok(projection) => Ok(projection),
-                    Err(error) if is_missing_code_scope_error(&error) => {
+                    Err(error) if routing::is_missing_code_scope_error(&error) => {
                         this.control.software_global_projection(request).await
                     }
                     Err(error) => Err(error),
@@ -581,107 +669,88 @@ impl CodeRepositoryStore for PartitionedSqliteKnowledgeStore {
                 .await
         })
     }
+}
 
-    fn create_code_repository_set(
+impl BusinessKnowledgeStore for PartitionedSqliteKnowledgeStore {
+    fn replace_business_knowledge_projection(
         &self,
-        seed: CodeRepositorySetSeed,
-    ) -> StorageFuture<'_, CodeRepositorySet> {
-        self.control.create_code_repository_set(seed)
-    }
-
-    fn add_code_repository_set_member(
-        &self,
-        seed: CodeRepositorySetMemberSeed,
-    ) -> StorageFuture<'_, CodeRepositorySetMember> {
-        self.control.add_code_repository_set_member(seed)
-    }
-
-    fn remove_code_repository_set_member(
-        &self,
-        set_alias: String,
-        repository_alias: String,
-    ) -> StorageFuture<'_, CodeRepositorySetMember> {
-        self.control
-            .remove_code_repository_set_member(set_alias, repository_alias)
-    }
-
-    fn code_repository_set(
-        &self,
-        set_alias: String,
-    ) -> StorageFuture<'_, Option<CodeRepositorySet>> {
-        self.control.code_repository_set(set_alias)
-    }
-
-    fn code_repository_set_status(
-        &self,
-        set_alias: String,
-    ) -> StorageFuture<'_, Option<CodeRepositorySetStatus>> {
-        self.control.code_repository_set_status(set_alias)
-    }
-
-    fn refresh_code_repository_set_overlay(
-        &self,
-        set_alias: String,
-        _publication: crate::storage::CodeRepositorySetRefreshPublication,
-    ) -> StorageFuture<'_, CodeRepositorySetRefreshSummary> {
+        input: crate::domain::BusinessKnowledgeProjectionInput,
+    ) -> StorageFuture<'_, crate::domain::BusinessKnowledgeStatus> {
+        let this = self.clone();
         Box::pin(async move {
-            Err(StorageError::InvalidInput(format!(
-                "repository set overlay refresh for '{set_alias}' requires the single_sqlite topology until cross-shard import/export aggregation is implemented"
-            )))
+            if let Some(shard) =
+                source_scope_store(&this.catalog, input.source_scope.clone()).await?
+            {
+                return shard.replace_business_knowledge_projection(input).await;
+            }
+            this.control
+                .replace_business_knowledge_projection(input)
+                .await
         })
     }
 
-    fn code_repository_set_cross_edges(
+    fn replace_business_knowledge_projection_with_fence(
         &self,
-        set_id: String,
-    ) -> StorageFuture<'_, Vec<CodeRepositoryCrossEdge>> {
-        self.control.code_repository_set_cross_edges(set_id)
-    }
-
-    fn code_repository_set_cross_edges_for_selector(
-        &self,
-        set_id: String,
-        selector: crate::storage::CodeRepositorySetEdgeSelector,
-    ) -> StorageFuture<'_, Vec<CodeRepositoryCrossEdge>> {
-        self.control
-            .code_repository_set_cross_edges_for_selector(set_id, selector)
-    }
-
-    fn queue_code_repository_set_refresh_task(
-        &self,
-        task: CodeRepositorySetRefreshTaskSeed,
-    ) -> StorageFuture<'_, crate::domain::CodeRepositorySetRefreshTaskRecord> {
+        input: crate::domain::BusinessKnowledgeProjectionInput,
+        fence: CodeIndexPublicationFence,
+    ) -> StorageFuture<'_, crate::domain::BusinessKnowledgeStatus> {
+        let this = self.clone();
         Box::pin(async move {
-            Err(StorageError::InvalidInput(format!(
-                "repository set overlay refresh task for '{}' requires the single_sqlite topology until cross-shard import/export aggregation is implemented",
-                task.set_alias
-            )))
+            let shard = this
+                .catalog
+                .checkpoint_repository_store(fence.repository_id.clone())
+                .await?
+                .ok_or_else(|| {
+                    StorageError::InvalidInput(format!(
+                        "repository shard for fenced business projection '{}' is missing",
+                        fence.repository_id
+                    ))
+                })?;
+            shard
+                .replace_business_knowledge_projection_with_fence(input, fence)
+                .await
         })
     }
 
-    fn claim_code_repository_set_refresh_task(
+    fn business_knowledge_projection_for_scope(
         &self,
-        request: CodeRepositorySetRefreshTaskClaimRequest,
-    ) -> StorageFuture<'_, Option<crate::domain::CodeRepositorySetRefreshTaskRecord>> {
-        self.control.claim_code_repository_set_refresh_task(request)
+        source_scope: String,
+        request: crate::domain::BusinessKnowledgeQueryRequest,
+    ) -> StorageFuture<'_, crate::domain::BusinessKnowledgeProjection> {
+        let this = self.clone();
+        Box::pin(async move {
+            if let Some(shard) = source_scope_store(&this.catalog, source_scope.clone()).await? {
+                return shard
+                    .business_knowledge_projection_for_scope(source_scope, request)
+                    .await;
+            }
+            this.control
+                .business_knowledge_projection_for_scope(source_scope, request)
+                .await
+        })
     }
 
-    fn complete_code_repository_set_refresh_task(
+    fn business_knowledge_status(
         &self,
-        request: CodeRepositorySetRefreshTaskCompletion,
-    ) -> StorageFuture<'_, crate::domain::CodeRepositorySetRefreshTaskRecord> {
-        self.control
-            .complete_code_repository_set_refresh_task(request)
-    }
-
-    fn fail_code_repository_set_refresh_task(
-        &self,
-        request: CodeRepositorySetRefreshTaskFailure,
-    ) -> StorageFuture<'_, crate::domain::CodeRepositorySetRefreshTaskRecord> {
-        self.control.fail_code_repository_set_refresh_task(request)
+        source_scope: String,
+    ) -> StorageFuture<'_, Option<crate::domain::BusinessKnowledgeStatus>> {
+        let this = self.clone();
+        Box::pin(async move {
+            if let Some(shard) = source_scope_store(&this.catalog, source_scope.clone()).await? {
+                return shard.business_knowledge_status(source_scope).await;
+            }
+            this.control.business_knowledge_status(source_scope).await
+        })
     }
 }
 
 #[cfg(test)]
 #[path = "mod_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "post_maintenance_tests.rs"]
+mod post_maintenance_tests;
+
+#[cfg(test)]
+use crate::storage::CodeIndexPublicationStore;

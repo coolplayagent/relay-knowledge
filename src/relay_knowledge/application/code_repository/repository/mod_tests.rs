@@ -7,12 +7,16 @@ use crate::{
     },
     code::{reset_tracked_entries_call_count_for_root, tracked_entries_call_count_for_root},
     domain::{
-        CodeFeatureFlagRequest, CodeImpactRequest, CodeIndexMode, CodeIndexRequest,
-        CodeIndexResourceBudget, CodeIndexSession, CodeQueryKind, CodeRepositorySelector,
-        CodeRetrievalHit, CodeRetrievalLayer, CodeRetrievalRequest, FreshnessPolicy,
-        RepositoryCodeRange, SoftwareGlobalKind, SoftwareGlobalRequest, StalenessHint,
+        CodeFeatureFlagRequest, CodeImpactRequest, CodeIndexMode, CodeIndexPublicationFence,
+        CodeIndexRequest, CodeIndexResourceBudget, CodeIndexSession, CodeQueryKind,
+        CodeRepositorySelector, CodeRetrievalHit, CodeRetrievalLayer, CodeRetrievalRequest,
+        FreshnessPolicy, RepositoryCodeRange, SoftwareGlobalKind, SoftwareGlobalRequest,
+        StalenessHint,
     },
-    storage::{CodeRepositoryStore, SqliteGraphStore},
+    storage::{
+        CodeIndexPublicationStore as _, CodeIndexTaskClaimRequest, CodeIndexTaskStore as _,
+        SqliteGraphStore,
+    },
 };
 
 use super::test_support::*;
@@ -81,6 +85,7 @@ async fn git_fresh_filtered_full_index_uses_scope_generated_symbol_counts() {
         mode: CodeIndexMode::Full,
         workspace_detection: Default::default(),
         freshness_policy: FreshnessPolicy::WaitUntilFresh,
+        reuse_historical: false,
     };
 
     register_fixture_repo(&service, &repo, "register-git-filtered-counts").await;
@@ -132,6 +137,7 @@ async fn duplicate_active_full_index_start_skips_tracked_entry_plan_build() {
         mode: CodeIndexMode::Full,
         workspace_detection: Default::default(),
         freshness_policy: FreshnessPolicy::AllowStale,
+        reuse_historical: false,
     };
 
     register_fixture_repo(&service, &repo, "register-git-active-duplicate-fast-path").await;
@@ -185,6 +191,7 @@ async fn duplicate_active_full_index_start_skips_tracked_entry_plan_build() {
         mode: CodeIndexMode::Full,
         workspace_detection: Default::default(),
         freshness_policy: FreshnessPolicy::AllowStale,
+        reuse_historical: false,
     };
     reset_tracked_entries_call_count_for_root(observed_root.clone());
     service
@@ -207,6 +214,7 @@ async fn duplicate_active_filesystem_full_index_resolves_live_snapshot_before_re
         mode: CodeIndexMode::Full,
         workspace_detection: Default::default(),
         freshness_policy: FreshnessPolicy::AllowStale,
+        reuse_historical: false,
     };
 
     register_fixture_source(&service, &source, "register-filesystem-active-current-ref").await;
@@ -262,6 +270,7 @@ async fn queued_worktree_overlay_task_pins_payload_to_queued_base() {
                 mode: CodeIndexMode::WorktreeOverlay,
                 workspace_detection: Default::default(),
                 freshness_policy: FreshnessPolicy::WaitUntilFresh,
+                reuse_historical: false,
             },
             context("start-queued-overlay-pinned-base"),
         )
@@ -300,6 +309,7 @@ async fn worktree_overlay_requires_indexed_head_base_scope() {
                 mode: CodeIndexMode::WorktreeOverlay,
                 workspace_detection: Default::default(),
                 freshness_policy: FreshnessPolicy::WaitUntilFresh,
+                reuse_historical: false,
             },
             context("index-worktree-without-base"),
         )
@@ -339,6 +349,7 @@ async fn clean_worktree_overlay_query_uses_persisted_worktree_scope() {
                 mode: CodeIndexMode::WorktreeOverlay,
                 workspace_detection: Default::default(),
                 freshness_policy: FreshnessPolicy::WaitUntilFresh,
+                reuse_historical: false,
             },
             context("index-clean-worktree-overlay"),
         )
@@ -393,6 +404,7 @@ async fn start_worktree_overlay_queues_task_and_query_revalidates_worktree() {
                 mode: CodeIndexMode::WorktreeOverlay,
                 workspace_detection: Default::default(),
                 freshness_policy: FreshnessPolicy::AllowStale,
+                reuse_historical: false,
             },
             context("start-worktree-overlay-task"),
         )
@@ -492,6 +504,7 @@ async fn worktree_overlay_freshness_uses_persisted_scope_filters() {
                 mode: CodeIndexMode::Full,
                 workspace_detection: Default::default(),
                 freshness_policy: FreshnessPolicy::WaitUntilFresh,
+                reuse_historical: false,
             },
             context("index-filtered-worktree-base"),
         )
@@ -508,6 +521,7 @@ async fn worktree_overlay_freshness_uses_persisted_scope_filters() {
                 mode: CodeIndexMode::WorktreeOverlay,
                 workspace_detection: Default::default(),
                 freshness_policy: FreshnessPolicy::WaitUntilFresh,
+                reuse_historical: false,
             },
             context("index-filtered-worktree-overlay"),
         )
@@ -633,6 +647,7 @@ async fn allow_stale_query_reports_pending_freshness_and_source_read_requirement
                 mode: CodeIndexMode::Full,
                 workspace_detection: Default::default(),
                 freshness_policy: FreshnessPolicy::AllowStale,
+                reuse_historical: false,
             },
             context("start-code-query-pending-refresh"),
         )
@@ -719,32 +734,55 @@ async fn fresh_ref_query_ignores_unmatched_active_task_checkpoint() {
                 mode: CodeIndexMode::Full,
                 workspace_detection: Default::default(),
                 freshness_policy: FreshnessPolicy::AllowStale,
+                reuse_historical: false,
             },
             context("start-unmatched-active-head"),
         )
         .await
         .expect("head refresh should queue");
-    let active_task = started.task.expect("active task should be queued");
-    store
-        .begin_code_index_session(CodeIndexSession {
-            repository_id: active_task.repository_id.clone(),
-            source_scope: active_task.source_scope.clone(),
-            base_resolved_commit_sha: Some(initial_commit.clone()),
-            resolved_commit_sha: active_task.resolved_commit_sha.clone(),
-            tree_hash: active_task.tree_hash.clone(),
-            path_filters: active_task.path_filters.clone(),
-            language_filters: active_task.language_filters.clone(),
-            full_replace: true,
-            total_path_count: 8,
-            changed_path_count: 8,
-            skipped_unchanged_count: 0,
-            deleted_paths: Vec::new(),
-            tombstones: Vec::new(),
-            workspaces: Vec::new(),
-            resource_budget: CodeIndexResourceBudget::default(),
+    let queued_task = started.task.expect("active task should be queued");
+    let running_task = store
+        .claim_code_index_task(CodeIndexTaskClaimRequest {
+            task_id: Some(queued_task.task_id),
+            lease_owner: "unmatched-active-worker".to_owned(),
+            lease_duration_ms: 60_000,
+            max_attempts: 3,
+            now_ms: super::now_millis(),
         })
         .await
-        .expect("unmatched active checkpoint should begin");
+        .expect("active task claim should run")
+        .expect("queued active task should claim");
+    let fence = CodeIndexPublicationFence {
+        repository_id: running_task.repository_id.clone(),
+        task_id: running_task.task_id.clone(),
+        lease_owner: "unmatched-active-worker".to_owned(),
+        attempt_count: running_task.attempt_count,
+        generation: running_task.publication_generation,
+    };
+    store
+        .begin_code_index_session_with_fence(
+            CodeIndexSession {
+                repository_id: running_task.repository_id.clone(),
+                source_scope: running_task.source_scope.clone(),
+                base_resolved_commit_sha: Some(initial_commit.clone()),
+                resolved_commit_sha: running_task.resolved_commit_sha.clone(),
+                tree_hash: running_task.tree_hash.clone(),
+                path_filters: running_task.path_filters.clone(),
+                language_filters: running_task.language_filters.clone(),
+                full_replace: true,
+                total_path_count: 8,
+                changed_path_count: 8,
+                skipped_unchanged_count: 0,
+                deleted_paths: Vec::new(),
+                changed_paths: Vec::new(),
+                tombstones: Vec::new(),
+                workspaces: Vec::new(),
+                resource_budget: CodeIndexResourceBudget::default(),
+            },
+            fence,
+        )
+        .await
+        .expect("fenced unmatched active checkpoint should begin");
 
     let query = service
         .query_code_repository(
@@ -778,7 +816,7 @@ async fn fresh_ref_query_ignores_unmatched_active_task_checkpoint() {
             .cursor
             .as_ref()
             .map(|cursor| cursor.source_scope.as_str()),
-        Some(active_task.source_scope.as_str())
+        Some(running_task.source_scope.as_str())
     );
 }
 
@@ -797,6 +835,7 @@ fn freshness_with_active_match(
     direct_source_read_required: bool,
 ) -> CodeRepositoryFreshnessDiagnostics {
     CodeRepositoryFreshnessDiagnostics {
+        content_integrity: Default::default(),
         state: if direct_source_read_required {
             CodeRepositoryFreshnessState::Pending
         } else {
@@ -847,6 +886,7 @@ fn freshness_with_active_match(
 fn test_hit() -> CodeRetrievalHit {
     let range = RepositoryCodeRange { start: 1, end: 2 };
     CodeRetrievalHit {
+        query_degraded: false,
         repository_id: "repo".to_owned(),
         scope_id: "scope".to_owned(),
         resolved_commit_sha: "commit".to_owned(),

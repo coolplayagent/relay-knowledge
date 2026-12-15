@@ -1,5 +1,7 @@
 use std::path::{Path, PathBuf};
 
+use crate::identity::StableHasher64;
+
 use super::WatchedRepository;
 
 /// Builds the single durable reconciliation slot for a repository's checked-out ref.
@@ -32,6 +34,7 @@ pub fn build_commit_task_seed(
         mode: mode.clone(),
         workspace_detection: Default::default(),
         freshness_policy: crate::domain::FreshnessPolicy::WaitUntilFresh,
+        reuse_historical: false,
     };
     let mut payload = serde_json::to_value(&request).ok()?;
     if let Some(object) = payload.as_object_mut() {
@@ -118,6 +121,7 @@ pub fn build_incremental_task_seed(
         mode: crate::domain::CodeIndexMode::WorktreeOverlay,
         workspace_detection: Default::default(),
         freshness_policy: crate::domain::FreshnessPolicy::WaitUntilFresh,
+        reuse_historical: false,
     };
     let mut payload = serde_json::to_value(&request).ok()?;
     if let Some(object) = payload.as_object_mut() {
@@ -174,16 +178,18 @@ pub fn build_worktree_reconcile_task_seed(
         mode: crate::domain::CodeIndexMode::WorktreeOverlay,
         workspace_detection: Default::default(),
         freshness_policy: crate::domain::FreshnessPolicy::WaitUntilFresh,
+        reuse_historical: false,
     };
     let mut payload = serde_json::to_value(&request).ok()?;
     if let Some(object) = payload.as_object_mut() {
-        object.insert(
-            "watcher".to_owned(),
-            serde_json::json!({
-                "kind": "periodic_worktree_reconcile",
-                "observation_fingerprint": format!("{observation_fingerprint:016x}"),
-            }),
-        );
+        let mut watcher = serde_json::json!({
+            "kind": "periodic_worktree_reconcile",
+            "observation_fingerprint": format!("{observation_fingerprint:016x}"),
+        });
+        if repository.requires_source_io_recheck {
+            watcher["source_io_recheck"] = serde_json::Value::Bool(true);
+        }
+        object.insert("watcher".to_owned(), watcher);
     }
     Some(crate::storage::CodeIndexTaskSeed {
         repository_id: repository.repository_id.clone(),
@@ -250,38 +256,23 @@ fn path_label(path: &Path) -> Option<String> {
 }
 
 fn stable_path_fingerprint(paths: &[String]) -> u64 {
-    const FNV_OFFSET_BASIS: u64 = 0xcbf29ce484222325;
-    const FNV_PRIME: u64 = 0x100000001b3;
-
-    let mut hash = FNV_OFFSET_BASIS;
+    let mut hasher = StableHasher64::new();
     for path in paths {
-        for byte in path.as_bytes().iter().copied().chain([0]) {
-            hash ^= u64::from(byte);
-            hash = hash.wrapping_mul(FNV_PRIME);
-        }
+        hasher.update(path.as_bytes());
+        hasher.update(&[0]);
     }
-    hash
+    hasher.finish()
 }
 
 fn stable_content_fingerprint(entries: &[(String, u64)]) -> u64 {
-    const FNV_OFFSET_BASIS: u64 = 0xcbf29ce484222325;
-    const FNV_PRIME: u64 = 0x100000001b3;
-
-    let mut hash = FNV_OFFSET_BASIS;
+    let mut hasher = StableHasher64::new();
     for (path, content_hash) in entries {
-        for byte in path
-            .as_bytes()
-            .iter()
-            .copied()
-            .chain([0])
-            .chain(content_hash.to_le_bytes())
-            .chain([0])
-        {
-            hash ^= u64::from(byte);
-            hash = hash.wrapping_mul(FNV_PRIME);
-        }
+        hasher.update(path.as_bytes());
+        hasher.update(&[0]);
+        hasher.update(&content_hash.to_le_bytes());
+        hasher.update(&[0]);
     }
-    hash
+    hasher.finish()
 }
 
 #[cfg(test)]

@@ -13,12 +13,44 @@ fn payload() -> Value {
 }
 
 #[test]
+fn accepts_maven_workspace_format() {
+    let mut input = payload();
+    input["workspace_detection"] = json!({"enabled": true, "supported_formats": ["maven"]});
+    let request = code_index_request(&input, CodeIndexMode::Full).unwrap();
+    assert_eq!(
+        request.workspace_detection.supported_formats,
+        [crate::domain::CodeMonorepoWorkspaceFormat::Maven]
+    );
+}
+
+#[test]
 fn defaults_workspace_detection_when_absent() {
     let request = code_index_request(&payload(), CodeIndexMode::Full).expect("request");
     assert_eq!(
         request.workspace_detection,
         CodeWorkspaceDetectionConfig::default()
     );
+    assert!(!request.reuse_historical);
+}
+
+#[test]
+fn parses_historical_reuse_flag() {
+    let mut payload = payload();
+    payload["reuse_historical"] = json!(true);
+
+    let request = code_index_request(&payload, CodeIndexMode::Full).expect("request");
+
+    assert!(request.reuse_historical);
+}
+
+#[test]
+fn rejects_non_boolean_historical_reuse_flag() {
+    let mut payload = payload();
+    payload["reuse_historical"] = json!("yes");
+
+    let error = code_index_request(&payload, CodeIndexMode::Full).expect_err("error");
+
+    assert!(error.message.contains("reuse_historical must be a boolean"));
 }
 
 #[test]

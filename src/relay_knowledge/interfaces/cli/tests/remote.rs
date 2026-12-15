@@ -267,6 +267,7 @@ async fn remote_repo_index_worktree_ref_posts_overlay_request() {
         alias: "fixture".to_owned(),
         ref_selector: "worktree".to_owned(),
         dry_run: false,
+        reuse_historical: false,
     });
 
     let output = remote::run_remote(
@@ -300,7 +301,8 @@ async fn remote_repo_software_posts_stable_code_api_and_kind() {
         assert!(request.starts_with("POST /api/v1/code/repositories/fixture/software HTTP/1.1"));
         assert!(request.contains("x-relay-trace-id: trace-remote-software"));
         assert!(request.contains("\"repository\":\"fixture\""));
-        assert!(request.contains("\"kind\":\"relationships\""));
+        assert!(request.contains("\"kind\":\"dependencies\""));
+        assert!(request.contains("\"cursor\":\"sw1:abcd\""));
         let response = json!({
             "metadata": {
                 "trace_id": "trace-remote-software",
@@ -370,9 +372,11 @@ async fn remote_repo_software_posts_stable_code_api_and_kind() {
             .expect("response body should write");
     });
     let action = CliAction::Repo(repo::RepoCommand::Software {
+        cursor: Some("sw1:abcd".into()),
+        path_filters: Vec::new(),
         alias: "fixture".to_owned(),
         ref_selector: "HEAD".to_owned(),
-        kind: SoftwareGlobalKind::Relationships,
+        kind: SoftwareGlobalKind::Dependencies,
         freshness: FreshnessPolicy::AllowStale,
         limit: 25,
     });
@@ -432,4 +436,89 @@ fn context(name: &str) -> RequestContext {
         format!("req-{name}"),
         format!("trace-{name}"),
     )
+}
+
+#[path = "remote_diagnostics.rs"]
+mod diagnostics_tests;
+
+#[tokio::test]
+async fn remote_status_requires_the_requested_revision_and_encoded_files() {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let commit = "a".repeat(40);
+    let path = "src/file & more.rs";
+    let check = crate::domain::CodeRepositoryStatusRequest::new(
+        "fixture",
+        Some(commit.clone()),
+        vec![path.into()],
+    )
+    .unwrap();
+    let server = tokio::spawn(async move {
+        let scope = crate::domain::code_snapshot_scope_id("repo", "tree", &[], &[]);
+        let response = json!({
+            "metadata":{"trace_id":"trace-remote-status","request_id":"req-remote-status","graph_version":1,"stale":false},
+            "status":{
+                "repository_id":"repo", "alias":"fixture", "root_path":"/tmp/fixture",
+                "path_filters":[], "language_filters":[], "last_indexed_scope_id":scope,
+                "last_indexed_commit":commit, "tree_hash":"tree","state":"fresh",
+                "indexed_file_count":1,"symbol_count":0,"reference_count":0,"chunk_count":1,
+                "stale":false,"content_integrity":crate::domain::CodeContentIntegrity::measured(scope.clone(),0)
+            },
+            "retention":{"repository_id":"repo","retained_scope_count":1,"prunable_scope_count":0,
+                "pruned_scope_count":0,"retained_scopes":[scope],"prunable_scopes":[],"pruned_scopes":[]},
+            "readiness":{"ready":true,"expected_commit":commit,"reasons":[],"indexed_paths":[path],
+                "missing_paths":[],"outside_scope_paths":[],"unverified_paths":[]}
+        });
+        for case in ["complete", "other_repository", "omitted_path", "legacy"] {
+            let mut response = response.clone();
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut request = Vec::new();
+            while !request.ends_with(b"\r\n\r\n") && request.len() < 4096 {
+                let mut buffer = [0; 1024];
+                let count = stream.read(&mut buffer).await.unwrap();
+                assert!(count > 0);
+                request.extend_from_slice(&buffer[..count]);
+            }
+            let request = String::from_utf8(request).unwrap();
+            assert!(request.starts_with(&format!(
+                "GET /api/v1/code/repositories/fixture/status?ref=HEAD&expect_commit={commit}&required_paths=%5B%22src%2Ffile+%26+more.rs%22%5D HTTP/1.1"
+            )), "{request}");
+            if case == "other_repository" {
+                response["status"]["alias"] = json!("other-fork");
+            } else if case == "omitted_path" {
+                response["readiness"]["indexed_paths"] = json!([]);
+            } else if case == "legacy" {
+                response.as_object_mut().unwrap().remove("readiness");
+            }
+            let body = response.to_string();
+            let reply = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+                body.len()
+            );
+            stream.write_all(reply.as_bytes()).await.unwrap();
+        }
+    });
+    let action = CliAction::Repo(repo::RepoCommand::Status(check));
+    for supported in [true, false, false, false] {
+        let result = remote::run_remote(
+            &NetworkEnvOverrides::default(),
+            &format!("http://{addr}"),
+            &action,
+            context("remote-status"),
+            OutputFormat::Json,
+        )
+        .await;
+        if supported {
+            let body = result.unwrap().unwrap();
+            assert_eq!(
+                serde_json::from_str::<Value>(&body).unwrap()["readiness"]["ready"],
+                true
+            );
+        } else {
+            assert!(
+                matches!(result, Err(CliError::ApiFailed(message)) if message.contains("readiness"))
+            );
+        }
+    }
+    server.await.unwrap();
 }

@@ -28,7 +28,7 @@ pub(in crate::storage::sqlite::code::query) fn search_symbols(
     request: &CodeRetrievalRequest,
     direct_symbol_recovery_reason: Option<&str>,
 ) -> Result<Vec<CodeRetrievalHit>, StorageError> {
-    let identity = SymbolIdentityQuery::from_query(&request.query);
+    let identity = SymbolIdentityQuery::for_symbol_search(request);
     let api_identities = hybrid_api_symbol_identities(&request.query, request);
     let mut identity_hits = Vec::new();
     if let Some(identity) = &identity {
@@ -70,10 +70,10 @@ pub(in crate::storage::sqlite::code::query) fn search_symbols(
             filter_dedupe_sort_truncate(&mut identity_hits, request);
             return Ok(identity_hits);
         }
-        let field_filters_removed_identity_hits =
-            identity_gate_hit_count == 0 && !identity_hits.is_empty();
-        if identity_miss_can_answer_without_fts(request, saturated, identity)
-            && !field_filters_removed_identity_hits
+        // Only a genuinely empty direct lookup can prove a miss. Field
+        // filters may still admit other candidates from the lexical index.
+        if identity_hits.is_empty()
+            && identity_miss_can_answer_without_fts(request, saturated, identity)
         {
             return Ok(Vec::new());
         }

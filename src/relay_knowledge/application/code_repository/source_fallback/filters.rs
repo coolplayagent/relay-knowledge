@@ -1,4 +1,7 @@
-use crate::domain::CodeRetrievalRequest;
+use crate::{
+    code::path_filter_allows,
+    domain::{CodeRepositoryStatus, CodeRetrievalRequest},
+};
 
 pub(super) fn merged_filters(left: &[String], right: &[String]) -> Vec<String> {
     let mut merged = Vec::new();
@@ -15,6 +18,10 @@ pub(super) fn query_language_filters(
     base_filters: Vec<String>,
     query_filters: &[String],
 ) -> Vec<String> {
+    if crate::domain::code_language_filter_groups(&base_filters).len() > 1 {
+        return crate::domain::code_scope_language_filters(&base_filters, query_filters);
+    }
+
     const NO_MATCHING_LANGUAGE_FILTER: &str = "__relay_no_matching_language__";
     const C_CPP_HEADER_LANGUAGE_FILTER: &str = "__relay_c_cpp_header_only__";
 
@@ -51,11 +58,14 @@ fn c_cpp_header_language_overlap(base_filter: &str, query_filter: &str) -> bool 
 }
 
 pub(super) fn query_field_filters_allow_match(
+    status: &CodeRepositoryStatus,
     request: &CodeRetrievalRequest,
     path: &str,
     excerpt: &str,
 ) -> bool {
-    request.query_kind_filters.is_empty()
+    path_filter_allows(path, &status.path_filters)
+        && path_filter_allows(path, &request.repository.path_filters)
+        && request.query_kind_filters.is_empty()
         && filters_match_text(&request.query_path_substrings, path)
         && source_fallback_name_filters_match(request, excerpt)
 }

@@ -11,9 +11,10 @@ use std::{
     error::Error,
     fmt,
     sync::{Arc, RwLock},
+    time::Duration,
 };
 
-use crate::env::{EnvError, EnvironmentConfig, NetworkEnvOverrides};
+use crate::env::{EnvironmentConfig, NetworkEnvOverrides};
 
 pub mod http;
 pub mod qos;
@@ -39,6 +40,7 @@ impl NetworkConfig {
 #[derive(Debug, Clone)]
 pub struct NetworkRuntime {
     inner: Arc<RwLock<NetworkConfig>>,
+    request_timeout_floor: Arc<RwLock<Duration>>,
     qos: qos::QosRuntime,
 }
 
@@ -46,6 +48,7 @@ impl NetworkRuntime {
     /// Creates a refreshable handle from validated network configuration.
     pub fn from_config(config: NetworkConfig) -> Self {
         Self {
+            request_timeout_floor: Arc::new(RwLock::new(config.http.request_timeout)),
             inner: Arc::new(RwLock::new(config)),
             qos: qos::QosRuntime::default(),
         }
@@ -69,12 +72,29 @@ impl NetworkRuntime {
         self.qos.clone()
     }
 
+    /// Bounds diagnostics by every listener configuration issued by this runtime.
+    /// A refresh cannot extend a deadline retained by an already running listener.
+    pub fn request_timeout_floor(&self) -> Duration {
+        *self
+            .request_timeout_floor
+            .read()
+            .unwrap_or_else(|error| error.into_inner())
+    }
+
     /// Replaces the active network configuration after validating overrides.
     pub fn refresh_from_overrides(
         &self,
         overrides: &NetworkEnvOverrides,
     ) -> Result<NetworkConfig, NetworkConfigError> {
         let config = NetworkConfig::from_overrides(overrides)?;
+
+        {
+            let mut floor = self
+                .request_timeout_floor
+                .write()
+                .unwrap_or_else(|error| error.into_inner());
+            *floor = (*floor).min(config.http.request_timeout);
+        }
 
         *self
             .inner
@@ -90,15 +110,6 @@ impl NetworkRuntime {
         environment: &EnvironmentConfig,
     ) -> Result<NetworkConfig, NetworkConfigError> {
         self.refresh_from_overrides(&environment.network)
-    }
-
-    /// Re-reads the current process environment and applies network changes.
-    pub fn refresh_from_process_environment(&self) -> Result<NetworkConfig, NetworkRuntimeError> {
-        let environment =
-            EnvironmentConfig::from_process().map_err(NetworkRuntimeError::Environment)?;
-
-        self.refresh_from_environment(&environment)
-            .map_err(NetworkRuntimeError::Config)
     }
 }
 
@@ -119,24 +130,6 @@ impl fmt::Display for NetworkConfigError {
 }
 
 impl Error for NetworkConfigError {}
-
-/// Error raised while refreshing network config from live environment state.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum NetworkRuntimeError {
-    Environment(EnvError),
-    Config(NetworkConfigError),
-}
-
-impl fmt::Display for NetworkRuntimeError {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::Environment(error) => write!(formatter, "{error}"),
-            Self::Config(error) => write!(formatter, "{error}"),
-        }
-    }
-}
-
-impl Error for NetworkRuntimeError {}
 
 #[cfg(test)]
 #[path = "mod_tests.rs"]

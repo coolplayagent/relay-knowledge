@@ -334,3 +334,26 @@ fn bounded_subprocess_fixture() {
         other => panic!("unexpected bounded subprocess fixture mode: {other:?}"),
     }
 }
+
+#[test]
+fn code_index_persistence_performance_suite_raw_diff_limits_count_both_paths_across_reads() {
+    for status in ["C075", "R100"] {
+        // The second raw header straddles the reader's 8 KiB boundary.
+        let bytes = format!(
+            "M\0{}\0:100644 100644 abc def {status}\0before.rs\0after.rs\0",
+            "a".repeat(8_180)
+        );
+        let input = bytes.as_bytes();
+        assert_eq!(
+            read_name_status_stdout(input, 3, input.len()).unwrap(),
+            input
+        );
+        assert!(matches!(
+            read_name_status_stdout(input, 2, input.len()),
+            Err(StdoutReadError::ChangedPathLimit {
+                observed: 3,
+                limit: 2
+            })
+        ));
+    }
+}

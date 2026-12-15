@@ -7,8 +7,9 @@ use crate::{
     },
     application::service::RelayKnowledgeService,
     domain::{
-        CodeRepositorySelector, CodeRepositoryStatus, CodebaseViewKind, CodebaseViewRequest,
-        CodebaseViewSnapshot, FreshnessPolicy,
+        BusinessKnowledgeQueryKind, BusinessKnowledgeQueryRequest, CodeRepositorySelector,
+        CodeRepositoryStatus, CodebaseViewDeclaredBusinessDomain, CodebaseViewKind,
+        CodebaseViewRequest, CodebaseViewSnapshot, FreshnessPolicy,
     },
 };
 
@@ -37,6 +38,10 @@ use super::{
 const SNAPSHOT_LIMIT_MULTIPLIER: usize = 20;
 const SNAPSHOT_LIMIT_MAX: usize = 2_000;
 
+#[cfg(test)]
+#[path = "service_tests.rs"]
+mod tests;
+
 impl RelayKnowledgeService {
     /// Builds a deterministic, evidence-backed repository understanding view.
     pub async fn codebase_view(
@@ -45,7 +50,8 @@ impl RelayKnowledgeService {
         context: RequestContext,
     ) -> Result<CodebaseViewResponse, ApiError> {
         let store = self.store().await.map_err(storage_api_error)?;
-        let status = required_code_repository(&store, &request.repository.repository).await?;
+        let status =
+            required_code_repository(store.as_ref(), &request.repository.repository).await?;
         let requested_ref = request.repository.ref_selector.clone();
         let mut request = view_request_at_indexed_ref(request, &status).await?;
         if requested_ref == "worktree" {
@@ -99,10 +105,35 @@ impl RelayKnowledgeService {
             .limit
             .saturating_mul(SNAPSHOT_LIMIT_MULTIPLIER)
             .min(SNAPSHOT_LIMIT_MAX);
-        let snapshot = store
-            .codebase_view_snapshot(source_scope, request.clone(), row_limit)
+        let mut snapshot = store
+            .codebase_view_snapshot(source_scope.clone(), request.clone(), row_limit)
             .await
             .map_err(storage_api_error)?;
+        if request.view_kind == CodebaseViewKind::BusinessDomains {
+            let business_request = BusinessKnowledgeQueryRequest::new(
+                request.repository.clone(),
+                None,
+                None,
+                BusinessKnowledgeQueryKind::Terms,
+                request.freshness_policy,
+                request.limit,
+            )
+            .map_err(|error| ApiError::invalid_argument(error.to_string()))?;
+            let business = store
+                .business_knowledge_projection_for_scope(source_scope, business_request)
+                .await
+                .map_err(storage_api_error)?;
+            snapshot.declared_business_domains = business
+                .domains
+                .into_iter()
+                .map(|domain| CodebaseViewDeclaredBusinessDomain {
+                    id: domain.id,
+                    name: domain.name,
+                    source_path: domain.evidence.source_path,
+                    evidence_id: domain.evidence.evidence_id,
+                })
+                .collect();
+        }
         let derived = derive_view(&request, snapshot, row_limit);
         let direct_source_read_paths = view_source_read_paths(&request, &derived);
         let degraded_reason = scoped_status
@@ -220,7 +251,12 @@ async fn view_freshness(
         queue,
     );
     let checkpoint = if active_matches_request {
-        code_status_checkpoint(input.store, input.scoped_status, active_task.as_ref()).await?
+        code_status_checkpoint(
+            input.store.as_ref(),
+            input.scoped_status,
+            active_task.as_ref(),
+        )
+        .await?
     } else if let Some(scope) = input.scoped_status.last_indexed_scope_id.clone() {
         input
             .store
@@ -241,6 +277,9 @@ async fn view_freshness(
 
     Ok(CodeRepositoryFreshnessDiagnostics::code_query(
         CodeRepositoryFreshnessInput {
+            content_integrity: input.scoped_status.content_integrity.clone(),
+            query_degraded: input.degraded_reason.is_some()
+                && input.degraded_reason != input.scoped_status.degraded_reason,
             graph_version: input.graph_version,
             freshness_policy: input.request.freshness_policy,
             source_scope: indexed_source_scope(input.scoped_status),

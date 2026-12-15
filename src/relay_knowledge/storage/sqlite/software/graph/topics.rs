@@ -4,58 +4,70 @@ use crate::{
     domain::{
         GraphVersion, RepositoryCodeRange, SoftwareGlobalRequest, SoftwareTopic, SoftwareTopicInput,
     },
-    project::KNOWLEDGE_MAP_RELATIVE_PATH,
+    project::{KNOWLEDGE_MAP_RELATIVE_PATH, LEGACY_KNOWLEDGE_MAP_RELATIVE_PATH},
     storage::StorageError,
 };
 
-const TOPIC_PROJECTION_PAGE_SIZE: usize = 512;
+const MARKDOWN_HEADINGS: &str = "
+        SELECT repository_id, source_scope, path, name, line_start, line_end
+        FROM code_repository_symbols
+        WHERE source_scope = ?1
+          AND language_id = 'markdown'
+          AND kind = 'heading'
+        ORDER BY path ASC, line_start ASC
+        ";
+
+const KNOWLEDGE_MAP_TOPICS: &str = "
+        SELECT repository_id, source_scope, path, name, line_start, line_end
+        FROM (
+            SELECT legacy.repository_id, legacy.source_scope, legacy.path, legacy.name,
+                   legacy.line_start, legacy.line_end
+            FROM code_repository_symbols legacy
+            WHERE legacy.source_scope = ?1
+              AND legacy.path IN (?2, ?3)
+              AND legacy.kind = 'knowledge_map_topic'
+            UNION ALL
+            SELECT shards.repository_id, shards.source_scope, shards.path, shards.name,
+                   shards.line_start, shards.line_end
+            FROM code_repository_symbols refs
+            JOIN code_repository_symbols topics
+              ON topics.repository_id = refs.repository_id
+             AND topics.source_scope = refs.source_scope
+             AND topics.path = refs.path
+             AND topics.line_start = refs.line_start
+             AND topics.kind = 'knowledge_map_topic_shard_topic'
+            JOIN code_repository_symbols root_identity
+              ON root_identity.repository_id = refs.repository_id
+             AND root_identity.source_scope = refs.source_scope
+             AND root_identity.path = refs.path
+             AND root_identity.line_start = refs.line_start
+             AND root_identity.kind = 'knowledge_map_topic_shard_identity'
+            JOIN code_repository_symbols shards
+              ON shards.repository_id = refs.repository_id
+             AND shards.source_scope = refs.source_scope
+             AND shards.path = refs.name
+             AND shards.name = topics.name
+             AND shards.kind = 'knowledge_map_topic_shard'
+            JOIN code_repository_symbols shard_identity
+              ON shard_identity.repository_id = shards.repository_id
+             AND shard_identity.source_scope = shards.source_scope
+             AND shard_identity.path = shards.path
+             AND shard_identity.line_start = shards.line_start
+             AND shard_identity.kind = 'knowledge_map_topic_shard_identity'
+             AND shard_identity.name = root_identity.name
+            WHERE refs.source_scope = ?1
+              AND refs.path IN (?2, ?3)
+              AND refs.kind = 'knowledge_map_topic_shard_ref'
+        ) current_topics
+        ORDER BY path ASC, line_start ASC
+        ";
 
 pub(in crate::storage::sqlite::software) fn materialize_topics(
     connection: &Connection,
     source_scope: &str,
     graph_version: GraphVersion,
 ) -> Result<usize, StorageError> {
-    let mut offset = 0;
-    loop {
-        let topics = markdown_heading_topic_page(
-            connection,
-            source_scope,
-            graph_version,
-            TOPIC_PROJECTION_PAGE_SIZE,
-            offset,
-        )?;
-        if topics.is_empty() {
-            break;
-        }
-        for topic in &topics {
-            insert_topic(connection, topic)?;
-        }
-        offset += topics.len();
-    }
-
-    let mut offset = 0;
-    loop {
-        let topics = knowledge_map_topic_page(
-            connection,
-            source_scope,
-            graph_version,
-            TOPIC_PROJECTION_PAGE_SIZE,
-            offset,
-        )?;
-        if topics.is_empty() {
-            break;
-        }
-        for topic in &topics {
-            insert_topic(connection, topic)?;
-        }
-        offset += topics.len();
-    }
-
-    count_topics(connection, source_scope)
-}
-
-fn insert_topic(connection: &Connection, topic: &SoftwareTopic) -> Result<(), StorageError> {
-    connection.execute(
+    let mut insert = connection.prepare(
         "
         INSERT OR REPLACE INTO software_topics (
             topic_id, repository_id, source_scope, name, topic_kind, source_path,
@@ -63,7 +75,52 @@ fn insert_topic(connection: &Connection, topic: &SoftwareTopic) -> Result<(), St
         )
         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
         ",
-        params![
+    )?;
+    // Both cursors read only symbols. Writing to the separate projection table
+    // leaves the ordered source stable for the entire fenced transaction.
+    let mut headings = connection.prepare(MARKDOWN_HEADINGS)?;
+    project_topic_rows(
+        headings.query([source_scope])?,
+        &mut insert,
+        "document_heading",
+        graph_version,
+    )?;
+    let mut maps = connection.prepare(KNOWLEDGE_MAP_TOPICS)?;
+    project_topic_rows(
+        maps.query(params![
+            source_scope,
+            KNOWLEDGE_MAP_RELATIVE_PATH,
+            LEGACY_KNOWLEDGE_MAP_RELATIVE_PATH,
+        ])?,
+        &mut insert,
+        "knowledge_map_topic",
+        graph_version,
+    )?;
+
+    count_topics(connection, source_scope)
+}
+
+fn project_topic_rows(
+    mut rows: rusqlite::Rows<'_>,
+    insert: &mut rusqlite::Statement<'_>,
+    topic_kind: &str,
+    graph_version: GraphVersion,
+) -> Result<(), StorageError> {
+    while let Some(row) = rows.next()? {
+        let topic = SoftwareTopic::new(SoftwareTopicInput {
+            repository_id: row.get(0)?,
+            source_scope: row.get(1)?,
+            source_path: row.get(2)?,
+            name: row.get(3)?,
+            topic_kind: topic_kind.to_owned(),
+            line_range: RepositoryCodeRange {
+                start: row.get(4)?,
+                end: row.get(5)?,
+            },
+            created_graph_version: graph_version,
+        })
+        .map_err(|error| StorageError::InvalidInput(error.to_string()))?;
+        insert.execute(params![
             topic.topic_id,
             topic.repository_id,
             topic.source_scope,
@@ -73,9 +130,8 @@ fn insert_topic(connection: &Connection, topic: &SoftwareTopic) -> Result<(), St
             topic.line_range.start,
             topic.line_range.end,
             topic.created_graph_version.get(),
-        ],
-    )?;
-
+        ])?;
+    }
     Ok(())
 }
 
@@ -105,7 +161,16 @@ pub(in crate::storage::sqlite::software) fn topics_for_scope(
         WHERE topics.source_scope = ?1
         {path_filter}
         {language_filter}
-        ORDER BY topics.topic_kind ASC, topics.source_path ASC, topics.line_start ASC
+        ORDER BY
+            CASE
+                WHEN topics.topic_kind = 'document_heading'
+                 AND instr(topics.source_path, '/') > 0 THEN 0
+                WHEN topics.topic_kind = 'knowledge_map_topic' THEN 1
+                WHEN topics.topic_kind = 'document_heading' THEN 2
+                ELSE 3
+            END ASC,
+            topics.source_path ASC,
+            topics.line_start ASC
         LIMIT ?
         ",
     );
@@ -132,99 +197,6 @@ fn count_topics(connection: &Connection, source_scope: &str) -> Result<usize, St
     )?;
 
     Ok(count)
-}
-
-fn markdown_heading_topic_page(
-    connection: &Connection,
-    source_scope: &str,
-    graph_version: GraphVersion,
-    limit: usize,
-    offset: usize,
-) -> Result<Vec<SoftwareTopic>, StorageError> {
-    let mut statement = connection.prepare(
-        "
-        SELECT repository_id, source_scope, name, path, line_start, line_end
-        FROM code_repository_symbols
-        WHERE source_scope = ?1
-          AND language_id = 'markdown'
-          AND kind = 'heading'
-        ORDER BY path ASC, line_start ASC
-        LIMIT ?2 OFFSET ?3
-        ",
-    )?;
-    let rows = statement.query_map(params![source_scope, limit as i64, offset as i64], |row| {
-        Ok(SoftwareTopicInput {
-            repository_id: row.get(0)?,
-            source_scope: row.get(1)?,
-            name: row.get(2)?,
-            topic_kind: "document_heading".to_owned(),
-            source_path: row.get(3)?,
-            line_range: RepositoryCodeRange {
-                start: row.get(4)?,
-                end: row.get(5)?,
-            },
-            created_graph_version: graph_version,
-        })
-    })?;
-
-    rows.map(|row| {
-        row.map_err(StorageError::from).and_then(|input| {
-            SoftwareTopic::new(input).map_err(|error| StorageError::InvalidInput(error.to_string()))
-        })
-    })
-    .collect()
-}
-
-fn knowledge_map_topic_page(
-    connection: &Connection,
-    source_scope: &str,
-    graph_version: GraphVersion,
-    limit: usize,
-    offset: usize,
-) -> Result<Vec<SoftwareTopic>, StorageError> {
-    let mut statement = connection.prepare(
-        "
-        SELECT repository_id, source_scope, path, name, line_start, line_end
-        FROM code_repository_symbols
-        WHERE source_scope = ?1
-          AND path = ?2
-          AND kind = 'knowledge_map_topic'
-        ORDER BY line_start ASC
-        LIMIT ?3 OFFSET ?4
-        ",
-    )?;
-    let rows = statement.query_map(
-        params![
-            source_scope,
-            KNOWLEDGE_MAP_RELATIVE_PATH,
-            limit as i64,
-            offset as i64
-        ],
-        |row| {
-            Ok(SoftwareTopicInput {
-                repository_id: row.get(0)?,
-                source_scope: row.get(1)?,
-                source_path: row.get(2)?,
-                name: row.get(3)?,
-                topic_kind: "knowledge_map_topic".to_owned(),
-                line_range: RepositoryCodeRange {
-                    start: row.get(4)?,
-                    end: row.get(5)?,
-                },
-                created_graph_version: graph_version,
-            })
-        },
-    )?;
-    let mut topics = Vec::new();
-    for row in rows {
-        let input = row?;
-        topics.push(
-            SoftwareTopic::new(input)
-                .map_err(|error| StorageError::InvalidInput(error.to_string()))?,
-        );
-    }
-
-    Ok(topics)
 }
 
 fn topic_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<SoftwareTopic> {

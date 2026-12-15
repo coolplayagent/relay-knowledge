@@ -2,6 +2,52 @@
 
 use tree_sitter::Node;
 
+pub(super) fn static_declaration(node: Node<'_>) -> bool {
+    let mut cursor = node.walk();
+    node.children(&mut cursor).take(64).any(|child| {
+        if child.kind() == "static" {
+            return true;
+        }
+        if !matches!(child.kind(), "modifiers" | "modifier") {
+            return false;
+        }
+        let mut cursor = child.walk();
+        child
+            .children(&mut cursor)
+            .take(64)
+            .any(|token| token.kind() == "static")
+    })
+}
+
+pub(super) fn java_static_dispatch(node: Node<'_>) -> bool {
+    if node.kind() != "method_declaration" || !static_declaration(node) {
+        return false;
+    }
+    let mut ancestor = node.parent();
+    for _ in 0..128 {
+        let Some(node) = ancestor else {
+            return false;
+        };
+        if matches!(node.kind(), "class_declaration" | "interface_declaration") {
+            let mut cursor = node.walk();
+            return !node.children(&mut cursor).take(64).any(|child| {
+                matches!(
+                    child.kind(),
+                    "superclass" | "super_interfaces" | "extends_interfaces"
+                )
+            });
+        }
+        if matches!(
+            node.kind(),
+            "enum_declaration" | "record_declaration" | "object_creation_expression"
+        ) {
+            return false;
+        }
+        ancestor = node.parent();
+    }
+    false
+}
+
 #[derive(Debug, Clone)]
 pub(super) struct SyntaxRange {
     pub(super) byte_start: usize,
@@ -24,6 +70,53 @@ pub(super) fn node_text(content: &str, node: Node<'_>) -> String {
         .unwrap_or_default()
         .trim()
         .to_owned()
+}
+
+/// Keep type arguments out of callee names and match the selector range
+/// used by the receiver pass. Limit wrapper peeling on adversarial syntax.
+pub(super) fn call_selector<'tree>(
+    mut function: Node<'tree>,
+    language: &str,
+) -> Option<Node<'tree>> {
+    for _ in 0..16 {
+        function = match function.kind() {
+            "generic_function" => function.child_by_field_name("function")?,
+            "parenthesized_expression" if function.named_child_count() == 1 => {
+                function.named_child(0)?
+            }
+            "reference_expression" if language == "rust" => {
+                function.child_by_field_name("value")?
+            }
+            "parenthesized_expression" | "unary_expression"
+                if matches!(language, "rust" | "python") =>
+            {
+                if function.kind() == "unary_expression"
+                    && (language != "rust" || function.child(0)?.kind() != "*")
+                {
+                    return None;
+                }
+                // Comments can be named children. Only unwrap one real operand.
+                if function.named_child_count() > 16 {
+                    return None;
+                }
+                let mut cursor = function.walk();
+                let mut operands = function
+                    .named_children(&mut cursor)
+                    .filter(|n| !n.is_extra());
+                let operand = operands.next()?;
+                if operands.next().is_some() {
+                    return None;
+                }
+                operand
+            }
+            _ => return Some(function),
+        };
+    }
+    (!matches!(
+        function.kind(),
+        "generic_function" | "parenthesized_expression"
+    ))
+    .then_some(function)
 }
 
 pub(super) fn last_identifier_text(content: &str, node: Node<'_>) -> Option<String> {

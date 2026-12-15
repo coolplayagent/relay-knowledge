@@ -2,9 +2,11 @@
 
 mod assets;
 mod code;
+mod feedback;
 mod files;
 mod model_config;
 mod operation_request;
+mod research;
 
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -24,19 +26,20 @@ use crate::{
         GRAPH_CANVAS_DEFAULT_LIMIT, GraphCanvasKind, GraphCanvasRequest, InterfaceKind,
         ProposalListApiRequest, RequestContext, WorkerRunRequest, WorkerStatusRequest,
     },
-    application::RelayKnowledgeService,
-    domain::{CodeIndexMode, ProposalState},
+    application::{KnowledgeMapService, KnowledgeMapServiceError, RelayKnowledgeService},
+    domain::{CodeIndexMode, ProposalState, SoftwareExportProfile},
 };
 use assets::{asset_or_index, default_web_dist, index};
 use code::{code_index_request, code_view_request};
 use operation_request::{
-    code_context_request, code_feature_flag_request, code_impact_request, code_query_request,
-    code_register_request, code_repository_set_add_request, code_repository_set_create_request,
+    code_business_request, code_context_request, code_feature_flag_request,
+    code_framework_graph_request, code_impact_request, code_query_request, code_register_request,
+    code_repository_set_add_request, code_repository_set_create_request,
     code_repository_set_query_request, code_repository_set_remove_request, code_selector,
-    code_software_request, graph_request, index_request, ingest_request, optional_bool_field,
-    optional_proposal_state, optional_string_array_field, optional_string_field,
-    optional_worker_kind, parse_freshness, proposal_decision_request, retrieve_request,
-    string_field, usize_field,
+    code_software_export_request, code_software_request, graph_request, index_request,
+    ingest_request, knowledge_map_history_page, optional_bool_field, optional_proposal_state,
+    optional_string_array_field, optional_string_field, optional_worker_kind, parse_freshness,
+    proposal_decision_request, retrieve_request, string_field, usize_field,
 };
 
 /// Builds the Web router without opening sockets.
@@ -211,6 +214,31 @@ async fn dispatch_operation(
     context: RequestContext,
 ) -> Result<(crate::api::ApiMetadata, Value), WebError> {
     match operation {
+        operation if operation.starts_with("feedback.") => {
+            feedback::execute(service, operation, payload, context).await
+        }
+
+        "knowledge.map.plan"
+        | "knowledge.map.apply"
+        | "sources.audit"
+        | "evidence.validate"
+        | "evidence.import"
+        | "evidence.export"
+        | "evidence.view"
+        | "evidence.impact"
+        | "research.status" => research::dispatch(service, payload, context).await,
+        "knowledge.map.history" | "repository.map.history" => {
+            let request = knowledge_map_history_page(payload)?;
+            let root = service
+                .registered_code_repository_root(&request.repository)
+                .await?;
+            let map = KnowledgeMapService::new(root).for_type(request.map_type);
+            let response = map
+                .history(&context, request.from_version, request.limit)
+                .await
+                .map_err(knowledge_map_web_error)?;
+            Ok((response.metadata.clone(), json!(response)))
+        }
         "retrieve.context" => {
             let response = service
                 .retrieve_context(retrieve_request(payload)?, context)
@@ -378,6 +406,15 @@ async fn dispatch_operation(
                 .await?;
             Ok((response.metadata.clone(), json!(response)))
         }
+        "code.repo.framework_graph" => {
+            let response = service
+                .query_code_repository_framework_graph(
+                    code_framework_graph_request(payload)?,
+                    context,
+                )
+                .await?;
+            Ok((response.metadata.clone(), json!(response)))
+        }
         "code.repo.impact" => {
             let response = service
                 .impact_code_repository(code_impact_request(payload)?, context)
@@ -396,10 +433,36 @@ async fn dispatch_operation(
                 .await?;
             Ok((response.metadata.clone(), json!(response)))
         }
-        "code.repo.status" => {
+        "code.repo.software_export" => {
+            let profile = SoftwareExportProfile::parse(string_field(payload, "profile")?)
+                .ok_or_else(|| {
+                    WebError::bad_request(
+                        "profile must be spdx-3, cyclonedx-1.7, or prov-o".to_owned(),
+                    )
+                })?;
             let response = service
-                .code_repository_status(code_selector(payload)?, context)
+                .software_global_export(code_software_export_request(payload)?, profile, context)
                 .await?;
+            Ok((response.metadata.clone(), json!(response)))
+        }
+        "code.repo.business" => {
+            let response = service
+                .business_knowledge_query(code_business_request(payload)?, context)
+                .await?;
+            Ok((response.metadata.clone(), json!(response)))
+        }
+        "code.repo.status" => {
+            let expected = payload
+                .get("expect_commit")
+                .map(|_| string_field(payload, "expect_commit").map(str::to_owned))
+                .transpose()?;
+            let request = crate::domain::CodeRepositoryStatusRequest::new(
+                code_selector(payload)?.repository,
+                expected,
+                optional_string_array_field(payload, "required_paths")?,
+            )
+            .map_err(|err| WebError::bad_request(err.to_string()))?;
+            let response = service.code_repository_status(request, context).await?;
             Ok((response.metadata.clone(), json!(response)))
         }
         "code.repo_set.create" => {
@@ -454,11 +517,28 @@ async fn dispatch_operation(
     }
 }
 
+fn knowledge_map_web_error(error: KnowledgeMapServiceError) -> WebError {
+    let message = format!("knowledge map history failed: {error}");
+    let error = match error {
+        KnowledgeMapServiceError::Io(_) => ApiError::storage_unavailable(message),
+        KnowledgeMapServiceError::LockTimeout(_) => ApiError::timeout(message),
+        KnowledgeMapServiceError::Yaml(_)
+        | KnowledgeMapServiceError::Domain(_)
+        | KnowledgeMapServiceError::InvalidRequest(_)
+        | KnowledgeMapServiceError::MissingArtifact { .. }
+        | KnowledgeMapServiceError::Integrity(_)
+        | KnowledgeMapServiceError::UnsafePath(_) => ApiError::invalid_argument(message),
+    };
+
+    error.into()
+}
+
 pub(super) fn api_error_response(error: ApiError) -> Response {
     let status = match error.error_kind {
         ErrorKind::InvalidArgument => StatusCode::BAD_REQUEST,
         ErrorKind::StorageUnavailable => StatusCode::SERVICE_UNAVAILABLE,
         ErrorKind::QosRejected => StatusCode::TOO_MANY_REQUESTS,
+        ErrorKind::ResourceBudgetExceeded => StatusCode::UNPROCESSABLE_ENTITY,
         ErrorKind::Timeout => StatusCode::REQUEST_TIMEOUT,
         ErrorKind::Internal => StatusCode::INTERNAL_SERVER_ERROR,
     };
@@ -522,6 +602,7 @@ impl From<ApiError> for WebError {
             ErrorKind::InvalidArgument => StatusCode::BAD_REQUEST,
             ErrorKind::StorageUnavailable => StatusCode::SERVICE_UNAVAILABLE,
             ErrorKind::QosRejected => StatusCode::TOO_MANY_REQUESTS,
+            ErrorKind::ResourceBudgetExceeded => StatusCode::UNPROCESSABLE_ENTITY,
             ErrorKind::Timeout => StatusCode::GATEWAY_TIMEOUT,
             ErrorKind::Internal => StatusCode::INTERNAL_SERVER_ERROR,
         };

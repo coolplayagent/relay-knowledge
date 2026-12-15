@@ -1,5 +1,5 @@
 pub(in crate::code) use super::change_status::{
-    GitChange, WorktreePathChange, parse_name_status_z, worktree_changed_paths,
+    GitChange, WorktreePathChange, parse_diff_z, worktree_changed_paths,
 };
 
 mod diff;

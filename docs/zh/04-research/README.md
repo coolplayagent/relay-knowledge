@@ -64,3 +64,4 @@
 - [第 10 章 软件全域建模研究 2026](10-software-global-domain-modeling-research-2026.md): 从软件工程 KG、代码知识图、SBOM、SDK/依赖版本、动态图谱和代码生成研究中提炼全域建模路线。
 - [第 11 章 软件全域建模、CodeGraph 与 Search Everything 对比研究 2026](11-software-global-codegraph-search-everything-comparison-2026.md): 基于 2026 年 arXiv、X.com、Reddit 和开源项目，对全域建模、代码图谱、Agentic GraphRAG、确定性 Code RAG、全域搜索和已提竞品特性 issue 做来源可追溯的对比。
 - [第 12 章 分层 BM25 算法分析 2026](12-hierarchical-bm25-analysis-2026.md): 区分论文的十亿规模证据与 relay-knowledge 的 single-FTS route-intersection SQLite 落地，并明确正确性边界、fallback 门禁和待测基准。
+- 第 13 章 [快照证据与图谱检索预算](13-snapshot-evidence-and-graph-retrieval-budgets-2026.md) 记录提交核对、连通邻域、按字节打包和恢复实验。

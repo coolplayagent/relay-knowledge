@@ -21,6 +21,10 @@ pub struct RuntimeStatus {
     pub http_graceful_shutdown_timeout_ms: u64,
     pub http_max_request_body_bytes: u64,
     pub http_proxy_configured: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub http_proxy_warning: Option<String>,
+    #[serde(default)]
+    pub health_storage_budget_ms: u64,
     pub http_no_proxy_rules: usize,
     pub http_ssl_verify: bool,
     pub qos_max_connections: usize,
@@ -41,6 +45,7 @@ pub struct RuntimeStatus {
     pub worker_extractor_endpoint_configured: bool,
     pub worker_max_in_flight: usize,
     pub code_index_max_in_flight: usize,
+    pub code_index_max_indexed_repositories: usize,
     pub silent_updates_enabled: bool,
     pub file_index_enabled: bool,
     pub file_index_root_count: usize,

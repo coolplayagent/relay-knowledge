@@ -34,6 +34,7 @@ fn repository_remove_deletes_index_aliases_tasks_and_invalidates_sets() {
     insert_search_row(&connection, "scope-b", "svc-symbol");
     insert_index_task(&connection, "repo", "task-a", "scope-a");
     insert_index_task(&connection, "repo", "task-pending", "scope-pending");
+    insert_publication_receipt(&connection, "repo", "task-a", "scope-a");
     insert_checkpoint(&connection, "repo", "scope-pending");
     connection
         .execute(
@@ -97,6 +98,14 @@ fn repository_remove_deletes_index_aliases_tasks_and_invalidates_sets() {
     assert_eq!(
         count_where(
             &connection,
+            "code_repository_publication_receipts",
+            "repository_id = 'repo'"
+        ),
+        0
+    );
+    assert_eq!(
+        count_where(
+            &connection,
             "code_repository_files",
             "source_scope = 'scope-a'"
         ),
@@ -106,6 +115,14 @@ fn repository_remove_deletes_index_aliases_tasks_and_invalidates_sets() {
         count_where(
             &connection,
             "software_components",
+            "source_scope = 'scope-a'"
+        ),
+        0
+    );
+    assert_eq!(
+        count_where(
+            &connection,
+            "code_repository_framework_nodes",
             "source_scope = 'scope-a'"
         ),
         0
@@ -363,6 +380,7 @@ fn create_minimal_schema(connection: &Connection) {
     connection
             .execute_batch(
                 "
+                PRAGMA foreign_keys = ON;
                 CREATE TABLE code_repositories (
                     repository_id TEXT PRIMARY KEY,
                     alias TEXT NOT NULL UNIQUE,
@@ -386,6 +404,7 @@ fn create_minimal_schema(connection: &Connection) {
                 );
                 CREATE TABLE code_repository_scopes (
                     source_scope TEXT PRIMARY KEY,
+                    retiring INTEGER NOT NULL DEFAULT 0,
                     repository_id TEXT NOT NULL,
                     resolved_commit_sha TEXT NOT NULL,
                     tree_hash TEXT NOT NULL,
@@ -408,12 +427,16 @@ fn create_minimal_schema(connection: &Connection) {
                 CREATE TABLE code_repository_symbols (source_scope TEXT NOT NULL);
                 CREATE TABLE code_repository_references (source_scope TEXT NOT NULL);
                 CREATE TABLE code_repository_imports (source_scope TEXT NOT NULL);
+                CREATE TABLE code_repository_reference_search_groups (source_scope TEXT NOT NULL);
+                CREATE TABLE code_repository_reference_search_manifests (source_scope TEXT NOT NULL);
                 CREATE TABLE code_repository_dependencies (source_scope TEXT NOT NULL);
                 CREATE TABLE code_repository_feature_flags (source_scope TEXT NOT NULL);
+                CREATE TABLE code_repository_framework_nodes (source_scope TEXT NOT NULL);
+                CREATE TABLE code_repository_framework_edges (source_scope TEXT NOT NULL);
                 CREATE TABLE code_repository_calls (source_scope TEXT NOT NULL);
                 CREATE TABLE code_repository_routes (source_scope TEXT NOT NULL);
                 CREATE TABLE code_repository_chunks (source_scope TEXT NOT NULL);
-                CREATE TABLE code_repository_file_diagnostics (source_scope TEXT NOT NULL);
+                CREATE TABLE code_repository_file_diagnostics (source_scope TEXT NOT NULL, path TEXT NOT NULL DEFAULT 'fixture', io_json TEXT);
                 CREATE TABLE code_repository_path_tombstones (source_scope TEXT NOT NULL);
                 CREATE TABLE code_repository_index_checkpoints (source_scope TEXT PRIMARY KEY, repository_id TEXT NOT NULL);
                 CREATE TABLE code_repository_index_tasks (
@@ -424,6 +447,15 @@ fn create_minimal_schema(connection: &Connection) {
                     lease_expires_at_ms INTEGER,
                     created_at_ms INTEGER NOT NULL DEFAULT 0
                 );
+                CREATE TABLE code_repository_publication_receipts (
+                    task_id TEXT NOT NULL,
+                    repository_id TEXT NOT NULL,
+                    source_scope TEXT NOT NULL,
+                    publication_generation INTEGER NOT NULL,
+                    published_at_ms INTEGER NOT NULL,
+                    FOREIGN KEY (task_id) REFERENCES code_repository_index_tasks(task_id)
+                        ON DELETE CASCADE
+                );
                 CREATE TABLE software_components (source_scope TEXT NOT NULL);
                 CREATE TABLE software_dependency_usages (source_scope TEXT NOT NULL);
                 CREATE TABLE software_sdk_usages (source_scope TEXT NOT NULL);
@@ -431,9 +463,17 @@ fn create_minimal_schema(connection: &Connection) {
                 CREATE TABLE software_topics (source_scope TEXT NOT NULL);
                 CREATE TABLE software_relationships (source_scope TEXT NOT NULL);
                 CREATE TABLE software_build_targets (source_scope TEXT NOT NULL);
+                CREATE TABLE maven_reactor_modules (source_scope TEXT NOT NULL);
+                CREATE TABLE maven_reactor_edges (source_scope TEXT NOT NULL);
+                CREATE TABLE maven_reactor_status (source_scope TEXT NOT NULL);
                 CREATE TABLE software_iac_resources (source_scope TEXT NOT NULL);
                 CREATE TABLE software_design_elements (source_scope TEXT NOT NULL);
                 CREATE TABLE software_global_status (source_scope TEXT NOT NULL);
+                CREATE TABLE business_domains (source_scope TEXT NOT NULL);
+                CREATE TABLE business_terms (source_scope TEXT NOT NULL);
+                CREATE TABLE business_term_aliases (source_scope TEXT NOT NULL);
+                CREATE TABLE business_mappings (source_scope TEXT NOT NULL);
+                CREATE TABLE business_knowledge_status (source_scope TEXT NOT NULL);
                 CREATE TABLE code_repository_sets (set_id TEXT PRIMARY KEY, updated_at_ms INTEGER NOT NULL);
                 CREATE TABLE code_repository_set_members (set_id TEXT NOT NULL, repository_id TEXT NOT NULL, source_scope TEXT NOT NULL);
                 CREATE TABLE code_repository_cross_edges (set_id TEXT NOT NULL);
@@ -514,9 +554,19 @@ fn insert_scope_rows(connection: &Connection, repository_id: &str, scope: &str, 
         "software_topics",
         "software_relationships",
         "software_build_targets",
+        "maven_reactor_modules",
+        "maven_reactor_edges",
+        "maven_reactor_status",
         "software_iac_resources",
         "software_design_elements",
         "software_global_status",
+        "business_domains",
+        "business_terms",
+        "business_term_aliases",
+        "business_mappings",
+        "business_knowledge_status",
+        "code_repository_framework_nodes",
+        "code_repository_framework_edges",
     ] {
         connection
             .execute(
@@ -567,6 +617,22 @@ fn insert_index_task(connection: &Connection, repository_id: &str, task_id: &str
             params![task_id, repository_id, scope],
         )
         .expect("task should insert");
+}
+
+fn insert_publication_receipt(
+    connection: &Connection,
+    repository_id: &str,
+    task_id: &str,
+    scope: &str,
+) {
+    connection
+        .execute(
+            "INSERT INTO code_repository_publication_receipts
+             (task_id, repository_id, source_scope, publication_generation, published_at_ms)
+             VALUES (?1, ?2, ?3, 1, 1)",
+            params![task_id, repository_id, scope],
+        )
+        .expect("publication receipt should insert");
 }
 
 fn insert_running_index_task(

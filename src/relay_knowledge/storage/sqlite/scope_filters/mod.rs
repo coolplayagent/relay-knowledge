@@ -1,3 +1,5 @@
+mod sql;
+pub(super) use sql::{path_filter_sql_for_column, push_path_filter_values};
 pub(super) fn selector_filters_fit_indexed_scope(
     indexed_path_filters: &[String],
     indexed_language_filters: &[String],
@@ -28,6 +30,10 @@ fn requested_languages_fit_indexed_scope(
     indexed_filters: &[String],
     selector_filters: &[String],
 ) -> bool {
+    if crate::domain::code_language_filter_groups(indexed_filters).len() > 1 {
+        return indexed_filters == selector_filters;
+    }
+
     selector_filters.is_empty()
         || indexed_filters.is_empty()
         || selector_filters
@@ -53,6 +59,9 @@ pub(super) fn path_filter_allows(path: &str, filters: &[String]) -> bool {
 }
 
 pub(super) fn language_filter_allows(language_id: &str, filters: &[String]) -> bool {
+    let atoms = crate::domain::code_language_filter_atoms(filters);
+    let filters = atoms.as_slice();
+
     filters.is_empty() || filters.iter().any(|filter| filter == language_id)
 }
 
@@ -61,6 +70,9 @@ pub(super) fn language_filter_allows_path(
     language_id: &str,
     filters: &[String],
 ) -> bool {
+    let atoms = crate::domain::code_language_filter_atoms(filters);
+    let filters = atoms.as_slice();
+
     filters.is_empty()
         || filters.iter().any(|filter| {
             filter == language_id || cxx_header_filter_allows(path, language_id, filter)
@@ -71,22 +83,7 @@ fn cxx_header_filter_allows(path: &str, language_id: &str, filter: &str) -> bool
     filter == "cpp" && language_id == "c" && path.to_ascii_lowercase().ends_with(".h")
 }
 
-pub(super) fn path_matches_filter(path: &str, filter: &str) -> bool {
-    let filter = normalize_path_filter(filter);
-    if filter == "." {
-        return true;
-    }
-    !filter.is_empty() && (path == filter || path.starts_with(&format!("{filter}/")))
-}
-
-pub(super) fn normalize_path_filter(filter: &str) -> &str {
-    let mut filter = filter.trim_end_matches(['/', '\\']);
-    while let Some(stripped) = filter.strip_prefix("./") {
-        filter = stripped;
-    }
-
-    filter
-}
+pub(super) use crate::domain::{normalize_path_filter, path_matches_filter};
 
 #[cfg(test)]
 mod mod_tests;

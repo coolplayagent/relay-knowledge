@@ -7,6 +7,7 @@ use std::{
     io::{Read, Write},
     path::{Path, PathBuf},
     process::{ChildStderr, ChildStdin, ChildStdout, Command, Output, Stdio},
+    sync::mpsc,
     thread,
     time::{Duration, Instant},
 };
@@ -15,6 +16,7 @@ use std::{
 use std::sync::Mutex;
 
 use super::CodeIndexError;
+use crate::identity::StableHasher64;
 
 pub(in crate::code) use bounded::{
     GitNameStatusBudget, GitNulRecordBudget, GitSmallOutputBudget, git_name_status_z_bounded,
@@ -33,11 +35,23 @@ const GIT_WORKTREE_STATUS_STDERR_LIMIT: usize = 64 * 1024;
 const GIT_WORKTREE_STATUS_STDOUT_LIMIT: usize = 8 * 1024 * 1024;
 const GIT_WORKTREE_OBSERVATION_BYTE_LIMIT: usize =
     crate::domain::CodeIndexResourceBudget::DEFAULT_MAX_BYTES_PER_BATCH;
+const GIT_ANCESTOR_STDOUT_LIMIT: usize = 8 * 1024;
 
 #[cfg(test)]
 static GIT_SHOW_OBSERVER: Mutex<Option<(PathBuf, usize)>> = Mutex::new(None);
 #[cfg(test)]
 static GIT_LS_TREE_FULL_SCAN_OBSERVER: Mutex<Option<(PathBuf, usize)>> = Mutex::new(None);
+
+/// Builds a Git command that cannot take optional locks in the source repository.
+///
+/// Code indexing treats Git repositories as read-only inputs. In particular,
+/// commands such as `git status` must not refresh the repository index because
+/// that races with an editor or user process running `git add` or `git commit`.
+fn read_only_git_command() -> Command {
+    let mut command = Command::new("git");
+    command.env("GIT_OPTIONAL_LOCKS", "0");
+    command
+}
 
 #[cfg(test)]
 pub(crate) fn reset_git_show_call_count_for_root(root: PathBuf) {
@@ -140,6 +154,60 @@ pub(crate) fn resolve_git_tree_bounded(
     )
 }
 
+/// Returns the nearest first-parent ancestors of one pinned commit under a fixed limit.
+pub(crate) fn first_parent_ancestors_bounded(
+    root: &Path,
+    commit: &str,
+    limit: usize,
+) -> Result<Vec<String>, CodeIndexError> {
+    validate_full_git_object_id("commit", commit)?;
+    if limit == 0 {
+        return Err(CodeIndexError::InvalidInput(
+            "Git ancestor limit must be greater than zero".to_owned(),
+        ));
+    }
+    let max_count = limit.saturating_add(1).to_string();
+    let bytes = git_small_output_bounded(
+        root,
+        &[
+            "rev-list",
+            "--first-parent",
+            "--max-count",
+            &max_count,
+            commit,
+            "--",
+        ],
+        GitSmallOutputBudget {
+            max_stdout_bytes: GIT_ANCESTOR_STDOUT_LIMIT,
+            max_stderr_bytes: GIT_IDENTITY_STDERR_LIMIT,
+            timeout: GIT_IDENTITY_TIMEOUT,
+        },
+        "Git first-parent ancestor resolution",
+    )?;
+    let commits = String::from_utf8_lossy(&bytes)
+        .lines()
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(str::to_owned)
+        .collect::<Vec<_>>();
+    if commits.first().map(String::as_str) != Some(commit) {
+        return Err(CodeIndexError::InvalidInput(
+            "Git first-parent history did not start with the requested commit".to_owned(),
+        ));
+    }
+    let ancestors = commits.into_iter().skip(1).take(limit).collect::<Vec<_>>();
+    if ancestors
+        .iter()
+        .any(|ancestor| validate_full_git_object_id("Git ancestor", ancestor).is_err())
+    {
+        return Err(CodeIndexError::InvalidInput(
+            "Git first-parent history returned an invalid object ID".to_owned(),
+        ));
+    }
+
+    Ok(ancestors)
+}
+
 /// Derives a stable, bounded identity for tracked and untracked worktree changes.
 pub(crate) fn repository_worktree_observation_bounded(
     root: &Path,
@@ -180,19 +248,27 @@ pub(crate) fn repository_worktree_observation_bounded(
                         GIT_WORKTREE_OBSERVATION_BYTE_LIMIT
                     )));
                 }
-                let mut file = fs::File::open(path)?;
-                let mut buffer = [0u8; 64 * 1024];
-                loop {
-                    let read = file.read(&mut buffer)?;
-                    if read == 0 {
-                        break;
+                match fs::File::open(path) {
+                    Ok(mut file) => {
+                        let mut buffer = [0u8; 64 * 1024];
+                        loop {
+                            match file.read(&mut buffer) {
+                                Ok(0) => break,
+                                Ok(read) => identity.update(&buffer[..read]),
+                                Err(error) => {
+                                    identity.update_io_error(&error);
+                                    break;
+                                }
+                            }
+                        }
                     }
-                    identity.update(&buffer[..read]);
+                    Err(error) => identity.update_io_error(&error),
                 }
             }
-            Ok(metadata) if metadata.file_type().is_symlink() => {
-                identity.update(fs::read_link(path)?.as_os_str().as_encoded_bytes());
-            }
+            Ok(metadata) if metadata.file_type().is_symlink() => match fs::read_link(path) {
+                Ok(target) => identity.update(target.as_os_str().as_encoded_bytes()),
+                Err(error) => identity.update_io_error(&error),
+            },
             Ok(metadata) => {
                 identity.update(&metadata.len().to_le_bytes());
                 identity.update(
@@ -208,30 +284,32 @@ pub(crate) fn repository_worktree_observation_bounded(
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
                 identity.update(b"deleted")
             }
-            Err(error) => return Err(error.into()),
+            Err(error) => identity.update_io_error(&error),
         }
     }
     Ok(Some(identity.finish()))
 }
 
-struct WorktreeObservationHash(u64);
+struct WorktreeObservationHash(StableHasher64);
 
 impl WorktreeObservationHash {
     const fn new() -> Self {
-        Self(0xcbf29ce484222325)
+        Self(StableHasher64::new())
     }
 
     fn update(&mut self, bytes: &[u8]) {
-        for byte in bytes {
-            self.0 ^= u64::from(*byte);
-            self.0 = self.0.wrapping_mul(0x100000001b3);
-        }
-        self.0 ^= 0xff;
-        self.0 = self.0.wrapping_mul(0x100000001b3);
+        self.0.update(bytes);
+        self.0.update(&[0xff]);
+    }
+
+    fn update_io_error(&mut self, error: &std::io::Error) {
+        self.update(b"unreadable");
+        self.update(format!("{:?}", error.kind()).as_bytes());
+        self.update(&error.raw_os_error().unwrap_or_default().to_le_bytes());
     }
 
     const fn finish(self) -> u64 {
-        self.0
+        self.0.finish()
     }
 }
 
@@ -279,15 +357,27 @@ fn validate_full_git_object_id(field: &str, value: &str) -> Result<(), CodeIndex
     )))
 }
 
+/// Process and pipe failures cannot be mistaken for skippable local source reads.
+fn git_process_error(args: &[&str], error: CodeIndexError) -> CodeIndexError {
+    match error {
+        CodeIndexError::Io(error) => CodeIndexError::Git {
+            args: args.iter().map(|arg| (*arg).to_owned()).collect(),
+            message: format!("Git process I/O failed: {error}"),
+        },
+        error => error,
+    }
+}
+
 pub(in crate::code) fn git_optional<const N: usize>(
     root: &Path,
     args: [&str; N],
 ) -> Result<Option<String>, CodeIndexError> {
-    let output = Command::new("git")
+    let output = read_only_git_command()
         .arg("-C")
         .arg(root)
         .args(args)
-        .output()?;
+        .output()
+        .map_err(|error| git_process_error(&args, error.into()))?;
     if !output.status.success() {
         return Ok(None);
     }
@@ -310,11 +400,12 @@ pub(in crate::code) fn git_bytes_slice(
 ) -> Result<Vec<u8>, CodeIndexError> {
     record_git_show_call(root, args);
     record_git_ls_tree_full_scan_call(root, args);
-    let output = Command::new("git")
+    let output = read_only_git_command()
         .arg("-C")
         .arg(root)
         .args(args)
-        .output()?;
+        .output()
+        .map_err(|error| git_process_error(args, error.into()))?;
     if output.status.success() {
         return Ok(output.stdout);
     }
@@ -329,13 +420,14 @@ pub(in crate::code) fn git_dir_bytes(
     git_dir: &Path,
     args: &[&str],
 ) -> Result<Vec<u8>, CodeIndexError> {
-    let output = Command::new("git")
+    let output = read_only_git_command()
         .arg("--git-dir")
         .arg(git_dir)
         .arg("--work-tree")
         .arg(git_dir)
         .args(args)
-        .output()?;
+        .output()
+        .map_err(|error| git_process_error(args, error.into()))?;
     if output.status.success() {
         return Ok(output.stdout);
     }
@@ -476,7 +568,7 @@ fn cat_file_output<const N: usize>(
     paths: &[String],
 ) -> Result<Output, CodeIndexError> {
     let input = cat_file_batch_input(commit, paths);
-    let mut command = Command::new("git");
+    let mut command = read_only_git_command();
     command.arg("-C").arg(root).args(args);
 
     command_output_with_stdin(
@@ -497,6 +589,36 @@ fn cat_file_batch_input(commit: &str, paths: &[String]) -> Vec<u8> {
     }
 
     input
+}
+
+/// The reader can finish well before one process polling interval. Wait for
+/// its notification until EOF, then back off while the child actually exits.
+/// Closing stdout on its own never authorizes an unbounded wait for exit.
+#[derive(Default)]
+struct PipeWait {
+    exit_delay: Option<Duration>,
+}
+
+impl PipeWait {
+    fn next<T>(
+        &mut self,
+        reader: &mpsc::Receiver<T>,
+        deadline: Instant,
+        interval: Duration,
+    ) -> Result<Option<T>, mpsc::RecvError> {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if let Some(delay) = &mut self.exit_delay {
+            thread::sleep((*delay).min(remaining));
+            *delay = delay.saturating_mul(2).min(interval);
+            return Ok(None);
+        }
+        let event = reader.recv_timeout(remaining.min(interval));
+        if matches!(event, Err(mpsc::RecvTimeoutError::Timeout)) {
+            return Ok(None);
+        }
+        self.exit_delay = Some(Duration::from_micros(250).min(interval));
+        event.map(Some).map_err(|_| mpsc::RecvError)
+    }
 }
 
 fn command_output_with_stdin(
@@ -523,9 +645,15 @@ fn command_output_with_stdin(
         .take()
         .ok_or_else(|| CodeIndexError::InvalidInput("child stderr is unavailable".to_owned()))?;
     let stdin_writer = thread::spawn(move || write_stdin_and_close(stdin, input));
-    let stdout_reader = thread::spawn(move || read_child_output(stdout));
+    let (notify, drained) = mpsc::sync_channel(1);
+    let stdout_reader = thread::spawn(move || {
+        let output = read_child_output(stdout);
+        let _ = notify.send(());
+        output
+    });
     let stderr_reader = thread::spawn(move || read_child_error(stderr));
     let deadline = Instant::now() + timeout;
+    let mut wait = PipeWait::default();
 
     let status = loop {
         if let Some(status) = child.try_wait()? {
@@ -550,7 +678,8 @@ fn command_output_with_stdin(
                 ),
             });
         }
-        thread::sleep(GIT_PROCESS_POLL_INTERVAL);
+        // The join below reports any reader panic or I/O error.
+        let _ = wait.next(&drained, deadline, GIT_PROCESS_POLL_INTERVAL);
     };
 
     let stdin_result = stdin_writer

@@ -1,5 +1,6 @@
 use super::{
-    MAX_CONCEPT_LINKS, MAX_CONCEPT_SOURCES, MAX_LABEL_CHARS, MAX_RESOURCE_BYTES, parse_concept,
+    MAX_CONCEPT_LINKS, MAX_CONCEPT_SOURCES, MAX_LABEL_CHARS, MAX_RESOURCE_BYTES, decode_concept,
+    encode_document, parse_concept,
 };
 use crate::domain::IndexedRepositoryDocument;
 
@@ -58,6 +59,8 @@ fn keeps_sources_with_missing_or_oversized_ids_but_bounds_resources() {
     let concept = parse_concept(&document, "knowledge/research").expect("valid OKF concept");
 
     assert_eq!(concept.sources.len(), 2);
+    assert!(concept.truncated);
+    assert_eq!(concept.details["source_extraction_truncated"], "true");
     assert!(concept.sources.iter().all(|source| source.id.is_none()));
     assert_eq!(concept.node().label, "知".repeat(MAX_LABEL_CHARS));
 }
@@ -170,6 +173,42 @@ and [query](query.md?view=full#part).
         ]
     );
     assert!(!concept.details.contains_key("link_extraction_truncated"));
+}
+
+#[test]
+fn numeric_amounts_cannot_hide_links_or_turn_literal_examples_into_concept_edges() {
+    let body = r#"---
+type: Guide
+---
+[^first]: Price US$150, [before](before.md), `[literal](code.md)`.
+[^second]: ![image](image.md), [middle][ref], US$2,109.
+A separate $7 [after](after.md) then $99.
+
+$1 + [formula](math.md)$ and $$2 + [display](display.md)$$.
+[price](item$7.md)
+
+[ref]: middle.md
+"#;
+    let doc = document("kb/guide.md", body);
+    let concept = parse_concept(&doc, "kb").unwrap();
+    assert_eq!(
+        concept.links,
+        [
+            "kb/after.md",
+            "kb/before.md",
+            "kb/item$7.md",
+            "kb/middle.md"
+        ]
+    );
+    let encoded = encode_document(body, None).unwrap();
+    assert_eq!(
+        decode_concept(&doc.path, "kb", &encoded)
+            .unwrap()
+            .unwrap()
+            .links,
+        concept.links
+    );
+    assert!(!concept.truncated);
 }
 
 #[test]

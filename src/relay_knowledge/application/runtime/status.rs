@@ -45,6 +45,12 @@ pub(in crate::application) fn runtime_status_with_model_profiles(
         http_graceful_shutdown_timeout_ms: duration_millis(network.http.graceful_shutdown_timeout),
         http_max_request_body_bytes: network.http.max_request_body_bytes,
         http_proxy_configured: network.http.proxy.is_proxy_configured(),
+        http_proxy_warning: network.http.proxy.warning.map(str::to_owned),
+        health_storage_budget_ms: duration_millis(
+            runtime
+                .storage
+                .health_budget_for_request(runtime.network.request_timeout_floor()),
+        ),
         http_no_proxy_rules: network.http.proxy.no_proxy_rules.len(),
         http_ssl_verify: network.http.proxy.ssl_verify,
         qos_max_connections: network.qos.max_connections,
@@ -65,6 +71,7 @@ pub(in crate::application) fn runtime_status_with_model_profiles(
         worker_extractor_endpoint_configured: runtime.workers.extractor_endpoint.is_some(),
         worker_max_in_flight: runtime.workers.max_in_flight,
         code_index_max_in_flight: runtime.workers.code_index_max_in_flight,
+        code_index_max_indexed_repositories: runtime.workers.code_index_max_indexed_repositories,
         silent_updates_enabled: runtime.workers.silent_updates_enabled,
         file_index_enabled: runtime.file_index.enabled,
         file_index_root_count: runtime.file_index.roots.len(),

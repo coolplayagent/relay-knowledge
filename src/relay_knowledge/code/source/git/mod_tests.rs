@@ -36,6 +36,58 @@ fn bounded_identity_resolution_returns_pinned_commit_and_tree_ids() {
 }
 
 #[test]
+fn bounded_first_parent_history_excludes_target_and_honors_limit() {
+    let repo = TestRepo::create("bounded-first-parent-history");
+    let mut commits = Vec::new();
+    for index in 0..12 {
+        repo.write(
+            "src/lib.rs",
+            &format!("pub fn value() -> u32 {{ {index} }}\n"),
+        );
+        repo.git(["add", "."]);
+        repo.git(["commit", "-m", &format!("commit-{index}")]);
+        commits.push(repo.git_text(["rev-parse", "HEAD"]));
+    }
+
+    let ancestors = first_parent_ancestors_bounded(&repo.root, &commits[11], 10)
+        .expect("bounded ancestor history should load");
+
+    assert_eq!(ancestors.len(), 10);
+    assert_eq!(ancestors[0], commits[10]);
+    assert_eq!(ancestors[9], commits[1]);
+    assert!(!ancestors.contains(&commits[0]));
+    assert!(!ancestors.contains(&commits[11]));
+}
+
+#[test]
+fn bounded_first_parent_history_ignores_merged_side_branch() {
+    let repo = TestRepo::create("bounded-first-parent-merge");
+    repo.write("src/lib.rs", "pub fn base() {}\n");
+    repo.git(["add", "."]);
+    repo.git(["commit", "-m", "base"]);
+    let base = repo.git_text(["rev-parse", "HEAD"]);
+    let main_branch = repo.git_text(["branch", "--show-current"]);
+    repo.git(["checkout", "-b", "side"]);
+    repo.write("src/side.rs", "pub fn side() {}\n");
+    repo.git(["add", "."]);
+    repo.git(["commit", "-m", "side"]);
+    let side = repo.git_text(["rev-parse", "HEAD"]);
+    repo.git(["checkout", &main_branch]);
+    repo.write("src/main.rs", "pub fn main_line() {}\n");
+    repo.git(["add", "."]);
+    repo.git(["commit", "-m", "main"]);
+    let main = repo.git_text(["rev-parse", "HEAD"]);
+    repo.git(["merge", "--no-ff", "side", "-m", "merge"]);
+    let merge = repo.git_text(["rev-parse", "HEAD"]);
+
+    let ancestors = first_parent_ancestors_bounded(&repo.root, &merge, 10)
+        .expect("first-parent history should load");
+
+    assert_eq!(ancestors, vec![main, base]);
+    assert!(!ancestors.contains(&side));
+}
+
+#[test]
 fn bounded_ref_resolution_peels_annotated_tags_to_commits() {
     let repo = TestRepo::create("bounded-annotated-tag");
     repo.write("src/lib.rs", "pub fn tagged() {}\n");
@@ -102,6 +154,34 @@ fn bounded_worktree_observation_is_stable_and_changes_with_file_bytes() {
 
     assert_eq!(first, unchanged);
     assert_ne!(first, changed);
+}
+
+#[test]
+fn unreadable_worktree_fingerprints_are_stable_and_preserve_error_identity() {
+    let mut first = super::WorktreeObservationHash::new();
+    first.update_io_error(&std::io::Error::from_raw_os_error(1));
+    let mut same = super::WorktreeObservationHash::new();
+    same.update_io_error(&std::io::Error::from_raw_os_error(1));
+    let mut different = super::WorktreeObservationHash::new();
+    different.update_io_error(&std::io::Error::from_raw_os_error(2));
+
+    let first = first.finish();
+    let same = same.finish();
+    let different = different.finish();
+    assert_eq!(first, same);
+    assert_ne!(same, different);
+}
+
+#[test]
+fn read_only_git_commands_disable_optional_repository_locks() {
+    let command = read_only_git_command();
+    let optional_locks = command
+        .get_envs()
+        .find(|(name, _)| *name == "GIT_OPTIONAL_LOCKS")
+        .and_then(|(_, value)| value)
+        .and_then(|value| value.to_str());
+
+    assert_eq!(optional_locks, Some("0"));
 }
 
 #[test]
@@ -292,4 +372,52 @@ impl Drop for TestRepo {
     fn drop(&mut self) {
         let _ = fs::remove_dir_all(&self.root);
     }
+}
+
+#[test]
+fn source_io_git_process_failures_are_never_local_path_diagnostics() {
+    for kind in [
+        std::io::ErrorKind::PermissionDenied,
+        std::io::ErrorKind::NotFound,
+        std::io::ErrorKind::Unsupported,
+    ] {
+        let error = git_process_error(&["status"], std::io::Error::from(kind).into());
+        assert!(matches!(error, CodeIndexError::Git { .. }));
+    }
+    assert!(matches!(
+        git_process_error(
+            &["status"],
+            CodeIndexError::Invariant("lease failed".into())
+        ),
+        CodeIndexError::Invariant(_)
+    ));
+}
+
+#[test]
+fn code_index_persistence_performance_suite_pipe_events_wake_before_backoff() {
+    let (sender, receiver) = mpsc::sync_channel(1);
+    let mut wait = PipeWait::default();
+    let interval = Duration::from_millis(10);
+    assert_eq!(
+        wait.next(&receiver, Instant::now(), interval).unwrap(),
+        None
+    );
+    assert!(wait.exit_delay.is_none());
+    sender.send(42).unwrap();
+    drop(sender);
+    let deadline = Instant::now() + Duration::from_secs(5);
+    assert_eq!(wait.next(&receiver, deadline, interval).unwrap(), Some(42));
+    assert_eq!(wait.exit_delay, Some(Duration::from_micros(250)));
+    // A consumed receiver is disconnected. Only recheck child exit, capped
+    // by the original interval and the remaining absolute deadline.
+    for _ in 0..10 {
+        assert_eq!(
+            wait.next(&receiver, Instant::now(), interval).unwrap(),
+            None
+        );
+    }
+    assert_eq!(wait.exit_delay, Some(interval));
+    let mut disconnected = PipeWait::default();
+    assert!(disconnected.next(&receiver, deadline, interval).is_err());
+    assert_eq!(disconnected.exit_delay, Some(Duration::from_micros(250)));
 }

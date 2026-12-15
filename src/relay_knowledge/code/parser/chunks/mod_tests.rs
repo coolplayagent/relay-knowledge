@@ -3,7 +3,10 @@
 use crate::{
     code::{SnapshotBuild, parser::parse_indexed_file},
     domain::CodeRepositoryRegistration,
-    storage::{CodeRepositoryStore, SqliteGraphStore},
+    storage::{
+        CodeIndexPublicationStore as _, CodeIndexSourceStore as _, RepositoryCatalogStore as _,
+        SqliteGraphStore,
+    },
 };
 
 use super::*;
@@ -259,6 +262,101 @@ fn dense_sources_use_windows_and_keep_callable_context_chunks() {
     assert!(chunks[1].content.contains("rk_dense_run"));
 }
 
+#[test]
+fn large_symbolized_sources_keep_top_level_relationship_assertions() {
+    let registration = registration();
+    let build = SnapshotBuild::new(
+        &registration,
+        "commit".to_owned(),
+        "tree".to_owned(),
+        true,
+        1,
+        0,
+    );
+    let assertion = "var _ runtime.Contract = &Worker{}\n";
+    let padding = "// bounded top-level context\n".repeat(340);
+    let worker_start = padding.len() + assertion.len();
+    let worker = "type Worker struct{}\n";
+    let content = format!("{padding}{assertion}{worker}");
+    assert!(content.len() > MAX_SOURCE_SURFACE_CHUNK_BYTES);
+    let symbols = vec![symbol(
+        "Worker",
+        "struct",
+        worker_start,
+        worker_start + worker.len(),
+        342,
+    )];
+
+    let chunks = chunks_for_symbols(
+        &build,
+        "runtime/worker.go",
+        "file-worker",
+        "go",
+        &content,
+        &symbols,
+    )
+    .expect("large Go source chunks should build");
+
+    assert!(chunks.iter().any(|chunk| {
+        chunk.symbol_snapshot_id.is_none()
+            && chunk.content.contains("var _ runtime.Contract = &Worker{}")
+    }));
+    assert!(chunks.iter().all(|chunk| {
+        chunk.symbol_snapshot_id.is_some() || chunk.content.len() <= MAX_SOURCE_SURFACE_CHUNK_BYTES
+    }));
+}
+
+#[test]
+fn uncovered_source_chunks_have_a_per_file_footprint_ceiling() {
+    let registration = registration();
+    let build = SnapshotBuild::new(
+        &registration,
+        "commit".to_owned(),
+        "tree".to_owned(),
+        true,
+        1,
+        0,
+    );
+    let symbol_count = 64usize;
+    let mut content = String::new();
+    let mut symbols = Vec::with_capacity(symbol_count);
+    for index in 0..symbol_count {
+        content.push_str(&format!("// file-level relationship context {index}\n").repeat(50));
+        let start = content.len();
+        content.push_str(&format!("struct Item{index:02};\n"));
+        symbols.push(symbol(
+            &format!("Item{index:02}"),
+            "struct",
+            start,
+            content.len(),
+            index.saturating_mul(51).saturating_add(51),
+        ));
+    }
+    content.push_str("// trailing file-level relationship context\n");
+    let uncovered_gap_count = symbol_count.saturating_add(1);
+
+    let chunks = chunks_for_symbols(
+        &build,
+        "include/footprint.h",
+        "file-footprint",
+        "c",
+        &content,
+        &symbols,
+    )
+    .expect("bounded uncovered source chunks should build");
+    let uncovered_chunk_count = chunks
+        .iter()
+        .filter(|chunk| chunk.symbol_snapshot_id.is_none())
+        .count();
+
+    assert_eq!(
+        uncovered_chunk_count,
+        uncovered_gap_count.min(MAX_UNCOVERED_SOURCE_CHUNKS_PER_FILE)
+    );
+    assert_eq!(chunks.len(), symbol_count + uncovered_chunk_count);
+    assert!(chunks.len() <= symbol_count.saturating_add(MAX_UNCOVERED_SOURCE_CHUNKS_PER_FILE));
+}
+
 fn symbol(
     name: &str,
     kind: &str,
@@ -267,6 +365,7 @@ fn symbol(
     line: usize,
 ) -> RepositoryCodeSymbolRecord {
     RepositoryCodeSymbolRecord {
+        type_owner: None,
         repository_id: "repo".to_owned(),
         source_scope: "scope".to_owned(),
         symbol_snapshot_id: format!("symbol-{name}"),
@@ -301,4 +400,82 @@ fn registration() -> CodeRepositoryRegistration {
         Vec::new(),
     )
     .expect("registration should validate")
+}
+
+#[test]
+fn oversized_symbol_chunks_cover_only_their_retained_utf8_prefix() {
+    let build = SnapshotBuild::new(
+        &registration(),
+        "commit".to_owned(),
+        "tree".to_owned(),
+        true,
+        1,
+        0,
+    );
+    for filler in ["长".repeat(3020), "  // 多字节内容\r\n".repeat(600)] {
+        let source = format!("fn large() {{ /*{filler}*/ finish(123); }}");
+        let owner = symbol("large", "function", 0, source.len(), 1);
+        let chunks =
+            chunks_for_symbols(&build, "src/large.rs", "source", "rust", &source, &[owner])
+                .unwrap();
+        let call = source.find("finish(").unwrap();
+        let head = &chunks[0];
+        assert!(head.symbol_snapshot_id.is_some());
+        assert!(head.byte_range.end as usize <= MAX_SOURCE_SURFACE_CHUNK_BYTES);
+        assert!(head.byte_range.end as usize <= call);
+        for chunk in &chunks {
+            assert_eq!(
+                &source[chunk.byte_range.start as usize..chunk.byte_range.end as usize],
+                chunk.content
+            );
+            assert_eq!(
+                chunk.line_range.start as usize,
+                1 + source[..chunk.byte_range.start as usize]
+                    .matches('\n')
+                    .count()
+            );
+            assert_eq!(
+                chunk.line_range.end as usize,
+                1 + source[..chunk.byte_range.end as usize]
+                    .matches('\n')
+                    .count()
+            );
+        }
+        assert!(chunks.iter().any(|chunk| {
+            chunk.symbol_snapshot_id.is_none()
+                && chunk.content.contains("finish(123)")
+                && chunk.byte_range.start as usize <= call
+                && call < chunk.byte_range.end as usize
+        }));
+    }
+}
+
+#[test]
+fn code_index_persistence_performance_suite_symbol_tails_share_the_top_level_gap_budget() {
+    let build = SnapshotBuild::new(
+        &registration(),
+        "commit".to_owned(),
+        "tree".to_owned(),
+        true,
+        1,
+        0,
+    );
+    let mut source = String::from("fn large() {\n");
+    source.push_str(&"    repeat_operation();\n".repeat(28_000));
+    source.push_str("}\n");
+    let owner = symbol("large", "function", 0, source.len(), 1);
+    source.push_str("register_global_target();\n");
+    let chunks =
+        chunks_for_symbols(&build, "src/large.rs", "source", "rust", &source, &[owner]).unwrap();
+    assert_eq!(chunks.len(), MAX_UNCOVERED_SOURCE_CHUNKS_PER_FILE + 1);
+    assert!(
+        chunks
+            .iter()
+            .any(|chunk| chunk.content == "register_global_target();")
+    );
+    assert!(chunks[1..].iter().all(|chunk| {
+        chunk.symbol_snapshot_id.is_none()
+            && chunk.content.len() <= MAX_SOURCE_SURFACE_CHUNK_BYTES
+            && chunk.content.lines().count() <= MAX_SOURCE_SURFACE_CHUNK_LINES
+    }));
 }

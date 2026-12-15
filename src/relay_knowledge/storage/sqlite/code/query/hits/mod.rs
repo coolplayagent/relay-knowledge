@@ -6,8 +6,8 @@ use rusqlite::Connection;
 
 use crate::{
     domain::{
-        CodeRepositorySelector, CodeRepositoryStatus, CodeRetrievalHit, CodeRetrievalLayer,
-        CodeRetrievalRequest, RepositoryCodeRange, StalenessHint,
+        CodeQueryKind, CodeRepositorySelector, CodeRepositoryStatus, CodeRetrievalHit,
+        CodeRetrievalLayer, CodeRetrievalRequest, RepositoryCodeRange, StalenessHint,
     },
     storage::StorageError,
 };
@@ -30,7 +30,10 @@ pub(in crate::storage::sqlite::code) fn required_repository(
         ))
     })?;
     let path_filters = merged_filters(&status.path_filters, &selector.path_filters);
-    let language_filters = merged_filters(&status.language_filters, &selector.language_filters);
+    let language_filters = crate::domain::code_scope_language_filters(
+        &status.language_filters,
+        &selector.language_filters,
+    );
     let scoped_status = match repository_scope_status(
         connection,
         &selector.repository,
@@ -63,6 +66,15 @@ pub(in crate::storage::sqlite::code) fn required_repository(
             selector.repository, selector.ref_selector
         ))
     })?;
+
+    if (status.stale || status.state != "fresh")
+        && scoped_status.last_indexed_scope_id != status.last_indexed_scope_id
+    {
+        return Err(StorageError::InvalidInput(format!(
+            "code repository '{}' has no published index for ref {} and requested filters",
+            selector.repository, selector.ref_selector
+        )));
+    }
 
     Ok(scoped_status)
 }
@@ -131,6 +143,7 @@ pub(in crate::storage::sqlite::code) fn hit_from_parts(
     parts: HitParts,
 ) -> CodeRetrievalHit {
     CodeRetrievalHit {
+        query_degraded: false,
         repository_id: status.repository_id.clone(),
         scope_id: status.last_indexed_scope_id.clone().unwrap_or_default(),
         resolved_commit_sha: status.last_indexed_commit.clone().unwrap_or_default(),
@@ -191,37 +204,33 @@ pub(in crate::storage::sqlite::code) fn required_scope(
 
 pub(in crate::storage::sqlite::code) fn dedupe_sort_truncate(
     hits: &mut Vec<CodeRetrievalHit>,
+    kind: CodeQueryKind,
     limit: usize,
 ) {
-    let mut best = BTreeMap::<(String, u32, String), CodeRetrievalHit>::new();
+    let mut best = BTreeMap::<_, CodeRetrievalHit>::new();
     for hit in hits.drain(..) {
-        let key = (hit.path.clone(), hit.line_range.start, hit.excerpt.clone());
-        match best.get(&key) {
-            Some(existing) if existing.score >= hit.score => {
-                let existing = best.get_mut(&key).expect("checked entry should exist");
-                merge_hit_provenance(existing, &hit);
-            }
-            Some(_) => {
-                let mut hit = hit;
-                if let Some(existing) = best.get(&key) {
-                    merge_hit_provenance(&mut hit, existing);
+        let key = (
+            hit.path.clone(),
+            hit.line_range.start,
+            hit.excerpt.clone(),
+            hit.call_site_bytes(kind),
+        );
+        match best.entry(key) {
+            std::collections::btree_map::Entry::Occupied(mut entry) => {
+                let best = entry.get_mut();
+                let mut other = hit;
+                if other.score > best.score {
+                    std::mem::swap(best, &mut other);
                 }
-                best.insert(key, hit);
+                merge_hit_provenance(best, &other);
             }
-            _ => {
-                best.insert(key, hit);
+            std::collections::btree_map::Entry::Vacant(entry) => {
+                entry.insert(hit);
             }
         }
     }
     hits.extend(best.into_values());
-    hits.sort_by(|left, right| {
-        right
-            .score
-            .total_cmp(&left.score)
-            .then_with(|| left.path.cmp(&right.path))
-            .then_with(|| left.line_range.start.cmp(&right.line_range.start))
-    });
-    hits.truncate(limit);
+    CodeRetrievalHit::rank_locations(hits, kind, limit);
 }
 
 pub(in crate::storage::sqlite::code) fn filter_dedupe_sort_truncate(
@@ -229,7 +238,7 @@ pub(in crate::storage::sqlite::code) fn filter_dedupe_sort_truncate(
     request: &CodeRetrievalRequest,
 ) {
     hits.retain(|hit| query_field_filters_allow_hit(hit, request));
-    dedupe_sort_truncate(hits, request.limit);
+    dedupe_sort_truncate(hits, request.code_query_kind, request.limit);
 }
 
 pub(in crate::storage::sqlite::code) fn filtered_hits_for_gate(
@@ -247,7 +256,7 @@ pub(in crate::storage::sqlite::code) fn query_field_filtered_hits_for_gate(
 ) -> Vec<CodeRetrievalHit> {
     let mut filtered = hits.to_vec();
     filtered.retain(|hit| query_field_filters_allow_hit(hit, request));
-    dedupe_sort_truncate(&mut filtered, usize::MAX);
+    dedupe_sort_truncate(&mut filtered, request.code_query_kind, usize::MAX);
     filtered
 }
 
@@ -259,7 +268,10 @@ pub(in crate::storage::sqlite::code) fn has_query_field_hit_filters(
         || !request.query_name_substrings.is_empty()
 }
 
-fn query_field_filters_allow_hit(hit: &CodeRetrievalHit, request: &CodeRetrievalRequest) -> bool {
+pub(super) fn query_field_filters_allow_hit(
+    hit: &CodeRetrievalHit,
+    request: &CodeRetrievalRequest,
+) -> bool {
     kind_filters_allow_hit(hit, &request.query_kind_filters)
         && path_substrings_allow_hit(&hit.path, &request.query_path_substrings)
         && name_substrings_allow_hit(hit, &request.query_name_substrings)
@@ -273,7 +285,7 @@ fn kind_filters_allow_hit(hit: &CodeRetrievalHit, filters: &[String]) -> bool {
             && hit.edge_kind.is_none())
 }
 
-fn path_substrings_allow_hit(path: &str, filters: &[String]) -> bool {
+pub(super) fn path_substrings_allow_hit(path: &str, filters: &[String]) -> bool {
     filters.is_empty()
         || filters
             .iter()
@@ -312,6 +324,7 @@ pub(in crate::storage::sqlite::code) fn mark_hits_degraded(
     reason: &str,
 ) {
     for hit in hits {
+        hit.query_degraded = true;
         if hit.degraded_reason.is_none() {
             hit.degraded_reason = Some(reason.to_owned());
         }
@@ -319,6 +332,7 @@ pub(in crate::storage::sqlite::code) fn mark_hits_degraded(
 }
 
 fn merge_hit_provenance(target: &mut CodeRetrievalHit, source: &CodeRetrievalHit) {
+    target.query_degraded |= source.query_degraded;
     target.stale |= source.stale
         || source
             .staleness_hint

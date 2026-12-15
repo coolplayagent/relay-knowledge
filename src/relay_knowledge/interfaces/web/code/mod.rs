@@ -12,15 +12,18 @@ use serde::Deserialize;
 use crate::{
     api::{ApiError, CodeRepositoryUpdateRequest, InterfaceKind, RequestContext},
     domain::{
-        CodeFeatureFlagRequest, CodeGraphContextRequest, CodeImpactRequest, CodeIndexMode,
-        CodeIndexRequest, CodeRepositorySelector, CodeRetrievalRequest, CodebaseViewRequest,
-        RepositoryGraphNeighborhoodRequest, SoftwareGlobalRequest,
+        BusinessKnowledgeQueryRequest, CodeFeatureFlagRequest, CodeGraphContextRequest,
+        CodeImpactRequest, CodeIndexMode, CodeIndexRequest, CodeRepositorySelector,
+        CodeRetrievalRequest, CodebaseViewRequest, FrameworkGraphRequest,
+        RepositoryGraphNeighborhoodRequest, SoftwareExportProfile, SoftwareGlobalKind,
+        SoftwareGlobalRequest,
     },
     interfaces::code_index_mode::normalize_index_request,
 };
 
 use super::{WebState, api_error_response};
 
+mod diagnostics;
 mod index_request;
 mod view_request;
 
@@ -59,8 +62,16 @@ pub(super) fn routes() -> Router<WebState> {
             post(code_repository_feature_flags),
         )
         .route(
+            "/api/v1/code/repositories/{alias}/framework-graph",
+            post(code_repository_framework_graph),
+        )
+        .route(
             "/api/v1/code/repositories/{alias}/impact",
             post(code_repository_impact),
+        )
+        .route(
+            "/api/v1/code/repositories/{alias}/diagnostics",
+            get(diagnostics::get),
         )
         .route(
             "/api/v1/code/repositories/{alias}/report",
@@ -69,6 +80,14 @@ pub(super) fn routes() -> Router<WebState> {
         .route(
             "/api/v1/code/repositories/{alias}/software",
             post(code_repository_software),
+        )
+        .route(
+            "/api/v1/code/repositories/{alias}/software/export/{profile}",
+            post(code_repository_software_export),
+        )
+        .route(
+            "/api/v1/code/repositories/{alias}/business",
+            post(code_repository_business),
         )
         .route(
             "/api/v1/code/repositories/{alias}/views",
@@ -172,11 +191,12 @@ async fn code_repository_query(
     State(state): State<WebState>,
     AxumPath(alias): AxumPath<String>,
     headers: HeaderMap,
-    Json(mut request): Json<CodeRetrievalRequest>,
+    Json(request): Json<CodeRetrievalRequest>,
 ) -> Response {
-    if let Some(error) = normalize_query_request(&mut request) {
-        return api_error_response(error);
-    }
+    let request = match request.revalidate() {
+        Ok(request) => request,
+        Err(error) => return api_error_response(ApiError::invalid_argument(error.to_string())),
+    };
     if let Some(error) = path_alias_error(&alias, &request.repository) {
         return api_error_response(error);
     }
@@ -256,6 +276,28 @@ async fn code_repository_feature_flags(
     }
 }
 
+async fn code_repository_framework_graph(
+    State(state): State<WebState>,
+    AxumPath(alias): AxumPath<String>,
+    headers: HeaderMap,
+    Json(mut request): Json<FrameworkGraphRequest>,
+) -> Response {
+    if let Some(error) = normalize_framework_graph_request(&mut request) {
+        return api_error_response(error);
+    }
+    if let Some(error) = path_alias_error(&alias, &request.repository) {
+        return api_error_response(error);
+    }
+    match state
+        .service
+        .query_code_repository_framework_graph(request, api_context(&headers))
+        .await
+    {
+        Ok(response) => Json(response).into_response(),
+        Err(error) => api_error_response(error),
+    }
+}
+
 async fn code_repository_impact(
     State(state): State<WebState>,
     AxumPath(alias): AxumPath<String>,
@@ -319,6 +361,56 @@ async fn code_repository_software(
     }
 }
 
+async fn code_repository_software_export(
+    State(state): State<WebState>,
+    AxumPath((alias, profile)): AxumPath<(String, String)>,
+    headers: HeaderMap,
+    Json(mut request): Json<SoftwareGlobalRequest>,
+) -> Response {
+    if let Some(error) = normalize_software_request(&mut request) {
+        return api_error_response(error);
+    }
+    if let Some(error) = path_alias_error(&alias, &request.repository) {
+        return api_error_response(error);
+    }
+    let Some(profile) = SoftwareExportProfile::parse(&profile) else {
+        return api_error_response(ApiError::invalid_argument(
+            "software export profile must be spdx-3, cyclonedx-1.7, or prov-o",
+        ));
+    };
+    request.kind = SoftwareGlobalKind::All;
+    match state
+        .service
+        .software_global_export(request, profile, api_context(&headers))
+        .await
+    {
+        Ok(response) => Json(response).into_response(),
+        Err(error) => api_error_response(error),
+    }
+}
+
+async fn code_repository_business(
+    State(state): State<WebState>,
+    AxumPath(alias): AxumPath<String>,
+    headers: HeaderMap,
+    Json(mut request): Json<BusinessKnowledgeQueryRequest>,
+) -> Response {
+    if let Some(error) = normalize_business_request(&mut request) {
+        return api_error_response(error);
+    }
+    if let Some(error) = path_alias_error(&alias, &request.repository) {
+        return api_error_response(error);
+    }
+    match state
+        .service
+        .business_knowledge_query(request, api_context(&headers))
+        .await
+    {
+        Ok(response) => Json(response).into_response(),
+        Err(error) => api_error_response(error),
+    }
+}
+
 async fn codebase_view(
     State(state): State<WebState>,
     AxumPath(alias): AxumPath<String>,
@@ -356,9 +448,25 @@ async fn code_repository_status(
         Ok(selector) => selector,
         Err(error) => return api_error_response(ApiError::invalid_argument(error.to_string())),
     };
+    let paths = match query
+        .required_paths
+        .map(|value| serde_json::from_str::<Vec<String>>(&value))
+        .transpose()
+    {
+        Ok(paths) => paths.unwrap_or_default(),
+        Err(error) => return api_error_response(ApiError::invalid_argument(error.to_string())),
+    };
+    let request = match crate::domain::CodeRepositoryStatusRequest::new(
+        selector.repository,
+        query.expect_commit,
+        paths,
+    ) {
+        Ok(request) => request,
+        Err(error) => return api_error_response(ApiError::invalid_argument(error.to_string())),
+    };
     match state
         .service
-        .code_repository_status(selector, api_context(&headers))
+        .code_repository_status(request, api_context(&headers))
         .await
     {
         Ok(response) => Json(response).into_response(),
@@ -370,6 +478,8 @@ async fn code_repository_status(
 struct CodeRepositoryStatusQuery {
     #[serde(rename = "ref")]
     ref_selector: Option<String>,
+    expect_commit: Option<String>,
+    required_paths: Option<String>,
 }
 
 fn api_context(headers: &HeaderMap) -> RequestContext {
@@ -388,27 +498,6 @@ fn header_text(headers: &HeaderMap, name: &'static str) -> Option<String> {
         .map(str::trim)
         .filter(|value| !value.is_empty())
         .map(ToOwned::to_owned)
-}
-
-fn normalize_query_request(request: &mut CodeRetrievalRequest) -> Option<ApiError> {
-    if let Some(error) = normalize_selector(&mut request.repository) {
-        return Some(error);
-    }
-    let exclude_generated = request.exclude_generated;
-    match CodeRetrievalRequest::new(
-        std::mem::take(&mut request.query),
-        request.repository.clone(),
-        request.code_query_kind,
-        request.limit,
-        request.freshness_policy,
-    ) {
-        Ok(mut validated) => {
-            validated.exclude_generated = exclude_generated;
-            *request = validated;
-            None
-        }
-        Err(error) => Some(ApiError::invalid_argument(error.to_string())),
-    }
 }
 
 fn normalize_context_request(request: &mut CodeGraphContextRequest) -> Option<ApiError> {
@@ -462,6 +551,28 @@ fn normalize_feature_flag_request(request: &mut CodeFeatureFlagRequest) -> Optio
         request.repository.clone(),
         request.limit,
         request.freshness_policy,
+    )
+    .and_then(|validated| validated.with_filters(request.filters.clone()))
+    {
+        Ok(validated) => {
+            *request = validated;
+            None
+        }
+        Err(error) => Some(ApiError::invalid_argument(error.to_string())),
+    }
+}
+
+fn normalize_framework_graph_request(request: &mut FrameworkGraphRequest) -> Option<ApiError> {
+    if let Some(error) = normalize_selector(&mut request.repository) {
+        return Some(error);
+    }
+    match FrameworkGraphRequest::new(
+        request.query.take(),
+        request.repository.clone(),
+        std::mem::take(&mut request.frameworks),
+        std::mem::take(&mut request.kinds),
+        request.limit,
+        request.freshness_policy,
     ) {
         Ok(validated) => {
             *request = validated;
@@ -495,6 +606,28 @@ fn normalize_software_request(request: &mut SoftwareGlobalRequest) -> Option<Api
     }
     match SoftwareGlobalRequest::new(
         request.repository.clone(),
+        request.kind,
+        request.freshness_policy,
+        request.limit,
+    )
+    .and_then(|validated| validated.with_cursor(request.cursor.clone()))
+    {
+        Ok(validated) => {
+            *request = validated;
+            None
+        }
+        Err(error) => Some(ApiError::invalid_argument(error.to_string())),
+    }
+}
+
+fn normalize_business_request(request: &mut BusinessKnowledgeQueryRequest) -> Option<ApiError> {
+    if let Some(error) = normalize_selector(&mut request.repository) {
+        return Some(error);
+    }
+    match BusinessKnowledgeQueryRequest::new(
+        request.repository.clone(),
+        request.domain.take(),
+        request.query.take(),
         request.kind,
         request.freshness_policy,
         request.limit,

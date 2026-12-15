@@ -402,3 +402,159 @@ fn explain_query_plan(connection: &Connection, sql: &str, values: &[Value]) -> V
         .map(|row| row.expect("query-plan detail should decode"))
         .collect()
 }
+
+#[test]
+fn code_index_persistence_performance_suite_okf_bulk_query_never_reads_chunk_content() {
+    use crate::domain::{
+        CodeRepositorySelector, IndexedRepositoryGraphInput, RepositoryGraphNeighborhoodRequest,
+        index_okf_document,
+    };
+    use rusqlite::hooks::{AuthAction, AuthContext, Authorization};
+    let connection = document_connection();
+    // More files and bytes than a lossless source read can admit. A backlink
+    // from the last row also catches silent truncation to a prefix of the bundle.
+    let count = MAX_DOCUMENT_FILES + 1;
+    let text = "---\ntype: Note\n---\n".to_owned() + &"x".repeat(4096);
+    let encoded = index_okf_document("kb/0.md", &text, None).unwrap();
+    connection.execute_batch(
+        "ALTER TABLE code_repository_files ADD COLUMN okf_projection_v1 TEXT;
+         CREATE INDEX file_language_lookup ON code_repository_files(source_scope, language_id, path);"
+    ).unwrap();
+    connection.execute(
+        "WITH RECURSIVE seq(i) AS (SELECT 0 UNION ALL SELECT i+1 FROM seq WHERE i+1 < ?1)
+         INSERT INTO code_repository_files SELECT 'published',printf('kb/%05d.md',i),'markdown',?2,?3 FROM seq",
+        params![count, text.len(), encoded],
+    ).unwrap();
+    let backlink = "---\ntype: Claim\n---\n[Focus](00000.md)";
+    connection
+        .execute(
+            "UPDATE code_repository_files SET byte_len=?1, okf_projection_v1=?2 WHERE path=?3",
+            params![
+                backlink.len(),
+                index_okf_document("kb/back.md", backlink, None),
+                format!("kb/{:05}.md", count - 1)
+            ],
+        )
+        .unwrap();
+    connection.execute(
+        "INSERT INTO code_repository_chunks SELECT source_scope, path, path, CASE WHEN byte_len=?1 THEN ?2 ELSE ?3 END, 0, byte_len
+         FROM code_repository_files WHERE source_scope='published'",
+        params![text.len(), text, backlink],
+    ).unwrap();
+    connection.authorizer(Some(|context: AuthContext<'_>| match context.action {
+        AuthAction::Read {
+            table_name: "code_repository_chunks",
+            column_name: "content",
+            ..
+        } => Authorization::Deny,
+        _ => Authorization::Allow,
+    }));
+    let input = super::read_graph_input_in_snapshot(&connection, "published", "kb").unwrap();
+    assert!(matches!(&input, IndexedRepositoryGraphInput::Projections(rows) if rows.len()==count));
+    let request = RepositoryGraphNeighborhoodRequest::new(
+        CodeRepositorySelector::new("repo", "HEAD", vec!["kb".into()], Vec::new()).unwrap(),
+        "kb/00000.md",
+        1,
+        10,
+        10,
+    )
+    .unwrap();
+    let graph = input.project(&request).unwrap();
+    assert_eq!(graph.nodes.len(), 2);
+    assert_eq!(graph.edges.len(), 1);
+    assert!(!graph.truncated);
+    assert_eq!(graph.nodes[1].path, Some(format!("kb/{:05}.md", count - 1)));
+}
+
+#[test]
+fn mixed_snapshots_fall_back_to_lossless_bounded_documents_and_reject_gaps() {
+    let connection = document_connection();
+    connection
+        .execute_batch(
+            "ALTER TABLE code_repository_files ADD COLUMN okf_projection_v1 TEXT;
+         UPDATE code_repository_files SET okf_projection_v1='null' WHERE path='docs/a.md';",
+        )
+        .unwrap();
+    let input = super::read_graph_input_in_snapshot(&connection, "scope-a", "docs").unwrap();
+    assert_eq!(input.source_summary(), ("indexed_markdown", 2));
+    connection
+        .execute(
+            "DELETE FROM code_repository_chunks WHERE chunk_id='a-first'",
+            [],
+        )
+        .unwrap();
+    let error = super::read_graph_input_in_snapshot(&connection, "scope-a", "docs").unwrap_err();
+    assert!(error.to_string().contains("not lossless"));
+    connection
+        .execute(
+            "UPDATE code_repository_files SET okf_projection_v1 = 'null' WHERE path='docs/b.md'",
+            [],
+        )
+        .unwrap();
+    let input = super::read_graph_input_in_snapshot(&connection, "scope-a", "docs/b.md").unwrap();
+    assert_eq!(input.source_summary(), ("indexed_okf_v1", 1));
+    assert_eq!(
+        super::read_graph_input_in_snapshot(&connection, "scope-a", "doc")
+            .unwrap()
+            .source_summary(),
+        ("indexed_okf_v1", 0)
+    );
+}
+
+#[test]
+fn projected_file_and_byte_budgets_never_return_partial_reverse_index_results() {
+    let connection = document_connection();
+    connection
+        .execute_batch("ALTER TABLE code_repository_files ADD COLUMN okf_projection_v1 TEXT;")
+        .unwrap();
+    connection.execute(
+        "WITH RECURSIVE seq(i) AS (SELECT 0 UNION ALL SELECT i+1 FROM seq WHERE i < ?1)
+         INSERT INTO code_repository_files SELECT 'bulk',printf('kb/%05d.md',i),'markdown',0,'null' FROM seq",
+        [super::MAX_PROJECTION_FILES],
+    ).unwrap();
+    connection.execute(
+        "INSERT INTO code_repository_chunks SELECT source_scope, path, path, '', 0, 0 FROM code_repository_files WHERE source_scope='bulk'",[]
+    ).unwrap();
+    assert!(
+        super::read_graph_input_in_snapshot(&connection, "bulk", "kb")
+            .unwrap_err()
+            .to_string()
+            .contains("file budget")
+    );
+    connection
+        .execute(
+            "UPDATE code_repository_files SET okf_projection_v1=?1 WHERE path='kb/00000.md'",
+            ["x".repeat(super::MAX_OKF_PROJECTION_BYTES + 1)],
+        )
+        .unwrap();
+    assert!(
+        super::read_graph_input_in_snapshot(&connection, "bulk", "kb/00000.md")
+            .unwrap_err()
+            .to_string()
+            .contains("byte budget")
+    );
+    connection
+        .execute(
+            "UPDATE code_repository_files SET okf_projection_v1=?1 WHERE path < 'kb/00065.md'",
+            ["x".repeat(super::MAX_OKF_PROJECTION_BYTES)],
+        )
+        .unwrap();
+    assert!(
+        super::read_graph_input_in_snapshot(&connection, "bulk", "kb")
+            .unwrap_err()
+            .to_string()
+            .contains("byte budget")
+    );
+    connection
+        .execute(
+            "UPDATE code_repository_files SET okf_projection_v1=?1 WHERE path='kb/00000.md'",
+            [Value::Blob(vec![0xff])],
+        )
+        .unwrap();
+    assert!(
+        super::read_graph_input_in_snapshot(&connection, "bulk", "kb")
+            .unwrap_err()
+            .to_string()
+            .contains("projection text")
+    );
+}

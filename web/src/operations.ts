@@ -1,9 +1,12 @@
+import { researchSnapshot } from "./research_operations.js";
 import type { HealthResponse, IndexStatus, ProjectStatusResponse } from "./api/contracts";
 
 export type OperationId =
   | "retrieve"
   | "ingest"
   | "graph"
+  | "map"
+  | "research"
   | "code"
   | "indexes"
   | "provider"
@@ -51,6 +54,11 @@ export type AppState = {
   graph: {
     sourceScope: string;
   };
+  map: {
+    repository: string;
+    fromVersion: number | null;
+    limit: number;
+  };
   code: {
     action: CodeAction;
     alias: string;
@@ -97,6 +105,8 @@ export const OPERATIONS: Array<{ id: OperationId; label: string }> = [
   { id: "retrieve", label: "Retrieve" },
   { id: "ingest", label: "Ingest" },
   { id: "graph", label: "Graph" },
+  { id: "map", label: "Map" },
+  { id: "research", label: "Research" },
   { id: "code", label: "Code" },
   { id: "indexes", label: "Indexes" },
   { id: "provider", label: "Provider" },
@@ -124,6 +134,11 @@ export const appState: AppState = {
   },
   graph: {
     sourceScope: "docs"
+  },
+  map: {
+    repository: "core",
+    fromVersion: null,
+    limit: 16
   },
   code: {
     action: "query",
@@ -271,6 +286,10 @@ function operationCommandAndPayload(metadata: Record<string, unknown>): {
       return ingestSnapshot(metadata);
     case "graph":
       return graphSnapshot(metadata);
+    case "map":
+      return mapHistorySnapshot(metadata);
+    case "research":
+      return researchSnapshot();
     case "code":
       return codeSnapshot(metadata);
     case "indexes":
@@ -351,6 +370,26 @@ function graphSnapshot(metadata: Record<string, unknown>) {
     payload: {
       operation: "graph.inspect",
       source_scope: appState.graph.sourceScope || null,
+      metadata
+    }
+  };
+}
+
+function mapHistorySnapshot(metadata: Record<string, unknown>) {
+  const state = appState.map;
+  const command = ["relay-knowledge", "map", "history"];
+  if (state.fromVersion !== null) {
+    command.push("--from", String(state.fromVersion));
+  }
+  command.push("--limit", String(state.limit), "--format", "json");
+  return {
+    name: "Knowledge Map history",
+    command: shellCommand(command),
+    payload: {
+      operation: "knowledge.map.history",
+      repository: state.repository,
+      from_version: state.fromVersion,
+      limit: state.limit,
       metadata
     }
   };

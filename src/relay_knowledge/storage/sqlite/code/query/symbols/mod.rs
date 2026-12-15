@@ -6,5 +6,7 @@ mod row_mapping;
 mod search;
 mod typed_function_value;
 
-pub(super) use identity::hybrid_symbol_query_can_answer_without_non_symbol_layers;
+pub(super) use identity::{
+    hybrid_symbol_query_can_answer_without_non_symbol_layers, search_rust_type_member,
+};
 pub(super) use search::search_symbols;

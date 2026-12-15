@@ -2,6 +2,28 @@ use super::*;
 use crate::code::search::{SourceGrepKind, SourceGrepRequest};
 
 #[test]
+fn rejected_candidates_still_consume_the_bounded_scan_budget() {
+    let filters = crate::domain::code_scope_language_filters(&["c".into()], &["cpp".into()]);
+    let request = SourceGrepRequest {
+        query: "target".into(),
+        paths: (0..257).map(|i| format!("src/a{i}.c")).collect(),
+        path_filters: vec![],
+        language_filters: filters,
+        limit: 10,
+        kind: SourceGrepKind::References,
+        exclude_generated: false,
+    };
+    let selected = selected_candidate_paths(&request);
+    assert!(selected.paths.is_empty());
+    assert!(
+        selected
+            .degraded_reason
+            .unwrap()
+            .contains("budget exhausted")
+    );
+}
+
+#[test]
 fn unknown_language_filter_allows_document_source_fallback_candidates() {
     assert!(language_filter_allows(
         "docs/operations.md",
@@ -52,4 +74,11 @@ fn candidate_paths_exclude_generated_paths_when_requested() {
     let candidates = selected_candidate_paths(&request);
 
     assert_eq!(candidates.paths, ["src/lib.rs"]);
+}
+
+#[test]
+fn candidate_match_pool_reserves_two_lines_per_bounded_path() {
+    assert_eq!(bounded_source_grep_candidate_match_limit(20, 256), 512);
+    assert_eq!(bounded_source_grep_candidate_match_limit(50, 1), 50);
+    assert_eq!(bounded_source_grep_candidate_match_limit(20, 257), 512);
 }

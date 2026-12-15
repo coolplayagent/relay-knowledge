@@ -4,6 +4,11 @@ use super::{MAX_GIT_DIFF_CHANGED_PATHS, diff_changes};
 use crate::code::{CodeIndexError, source::change_status::GitChange, test_fixtures::TempGitRepo};
 
 #[test]
+fn explicit_incremental_diff_limit_remains_512_paths() {
+    assert_eq!(MAX_GIT_DIFF_CHANGED_PATHS, 512);
+}
+
+#[test]
 fn diff_changes_reports_detected_renames() {
     let repo = TempGitRepo::create("changes-diff-rename");
     repo.write("src/alpha.rs", "pub fn alpha() {}\n");
@@ -61,7 +66,10 @@ fn diff_changes_rejects_the_first_path_past_the_bounded_limit() {
     let error = diff_changes(&repo.path, &base, &head)
         .expect_err("a diff larger than the path budget should fail");
 
-    assert!(error.to_string().contains("reached 513 changed paths"));
+    assert!(error.to_string().contains(&format!(
+        "reached {} changed paths",
+        MAX_GIT_DIFF_CHANGED_PATHS + 1
+    )));
     assert!(error.to_string().contains("run a full code index"));
 }
 
@@ -72,4 +80,45 @@ fn assert_invalid_ref(error: CodeIndexError, field: &str) {
         }
         other => panic!("unexpected error: {other}"),
     }
+}
+
+#[test]
+fn raw_diff_distinguishes_regular_edits_from_gitlink_replacements() {
+    let repo = TempGitRepo::create("changes-raw-modes");
+    repo.write("src/change me.rs", "fn one() {}\n");
+    repo.write("src/vendor", "old\n");
+    repo.git(["add", "."]);
+    repo.git(["commit", "-m", "base"]);
+    let base = repo.git_text(["rev-parse", "HEAD"]);
+    repo.write("src/change me.rs", "fn two() {}\n");
+    repo.git(["add", "src/change me.rs"]);
+    repo.git([
+        "update-index",
+        "--add",
+        "--cacheinfo",
+        "160000",
+        &base,
+        "src/vendor",
+    ]);
+    repo.git(["commit", "-m", "modify file and install a gitlink"]);
+    let head = repo.git_text(["rev-parse", "HEAD"]);
+    let edits = diff_changes(&repo.path, &base, &head).unwrap();
+    assert!(matches!(
+        edits.as_slice(),
+        [GitChange::ModifiedFile { path: edited }, GitChange::TypeChanged { path: link }]
+        if edited == "src/change me.rs" && link == "src/vendor"
+    ));
+    repo.git([
+        "update-index",
+        "--add",
+        "--cacheinfo",
+        "160000",
+        &head,
+        "src/vendor",
+    ]);
+    repo.git(["commit", "-m", "change gitlink"]);
+    let gitlink_change = diff_changes(&repo.path, &head, "HEAD").unwrap();
+    assert!(
+        matches!(gitlink_change.as_slice(), [GitChange::AddedOrModified { path }] if path == "src/vendor")
+    );
 }

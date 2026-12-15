@@ -100,7 +100,12 @@ impl RelayKnowledgeService {
         let mut results =
             repository_set_results_from_outcomes(&request.query, &outcomes, &edge_index);
         apply_bridge_support_bonus(&mut results);
-        let truncated = dedupe_sort_truncate(&mut results, request.limit, &request.query);
+        let truncated = dedupe_sort_truncate(
+            &mut results,
+            request.limit,
+            &request.query,
+            request.code_query_kind,
+        );
         prune_returned_overlay_evidence(&mut results);
         let mut degraded_reasons = vec![
             status.degraded_reason.clone(),
@@ -416,6 +421,7 @@ fn code_status_for_repository_set_member(
 ) -> CodeRepositoryStatus {
     let member = &member_status.member;
     CodeRepositoryStatus {
+        content_integrity: Default::default(),
         repository_id: member.repository_id.clone(),
         alias: member.repository_alias.clone(),
         root_path: base_status.root_path.clone(),

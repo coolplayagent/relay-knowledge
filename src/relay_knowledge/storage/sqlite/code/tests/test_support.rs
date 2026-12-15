@@ -16,6 +16,7 @@ pub(super) fn file(
     degraded_reason: Option<String>,
 ) -> RepositoryCodeFileRecord {
     RepositoryCodeFileRecord {
+        okf_projection_v1: None,
         repository_id: "repo".to_owned(),
         source_scope: TEST_SOURCE_SCOPE.to_owned(),
         file_id: file_id.to_owned(),
@@ -37,6 +38,7 @@ pub(super) fn symbol(
     name: &str,
 ) -> RepositoryCodeSymbolRecord {
     RepositoryCodeSymbolRecord {
+        type_owner: None,
         repository_id: "repo".to_owned(),
         source_scope: TEST_SOURCE_SCOPE.to_owned(),
         symbol_snapshot_id: id.to_owned(),
@@ -139,6 +141,7 @@ pub(super) fn call(
     callee_symbol_snapshot_id: Option<&str>,
 ) -> CodeCallRecord {
     CodeCallRecord {
+        byte_range: None,
         repository_id: "repo".to_owned(),
         source_scope: TEST_SOURCE_SCOPE.to_owned(),
         call_id: id.to_owned(),

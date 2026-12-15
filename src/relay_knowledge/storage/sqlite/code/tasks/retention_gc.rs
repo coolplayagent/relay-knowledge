@@ -12,21 +12,24 @@ use crate::{domain::CodeScopeRetirementJobStatus, storage::StorageError};
 
 pub(in crate::storage::sqlite::code) const GC_ROW_BATCH_SIZE: usize = 512;
 const SEARCH_OWNER_BATCH_SIZE: usize = GC_ROW_BATCH_SIZE / 2;
-const INITIAL_PHASE: &str = "workspace_edges";
-
 const PHASES: &[&str] = &[
-    INITIAL_PHASE,
+    "workspace_edges",
     "workspace_mappings",
     "workspace_members",
     "workspace_overlay",
     "catalog_route",
     "search_documents",
+    "search_orphans",
+    "reference_search_groups",
+    "reference_search_manifest",
     "path_tombstones",
     "file_diagnostics",
     "chunks",
     "calls",
     "routes",
     "feature_flags",
+    "framework_edges",
+    "framework_nodes",
     "dependencies",
     "imports",
     "references",
@@ -40,14 +43,60 @@ const PHASES: &[&str] = &[
     "software_relationships",
     "software_global_status",
     "software_build_targets",
+    "maven_reactor_edges",
+    "maven_reactor_modules",
+    "maven_reactor_status",
     "software_iac_resources",
     "software_design_elements",
+    "software_entities",
+    "software_statements",
+    "software_ontology_diagnostics",
+    "business_mappings",
+    "business_term_aliases",
+    "business_terms",
+    "business_domains",
+    "business_knowledge_status",
     "commit_scopes",
     "index_batch_staging",
     "index_task_history",
     "checkpoint",
     "scope_metadata",
 ];
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct ScopeGcPhase(usize);
+
+impl ScopeGcPhase {
+    const fn initial() -> Self {
+        Self(0)
+    }
+
+    fn decode(value: &str) -> Result<Self, StorageError> {
+        PHASES
+            .iter()
+            .position(|candidate| *candidate == value)
+            .map(Self)
+            .ok_or_else(|| {
+                StorageError::InvalidInput(format!("scope GC job has unknown phase '{value}'"))
+            })
+    }
+
+    const fn name(self) -> &'static str {
+        PHASES[self.0]
+    }
+
+    const fn next(self) -> Option<Self> {
+        if self.0 + 1 < PHASES.len() {
+            Some(Self(self.0 + 1))
+        } else {
+            None
+        }
+    }
+
+    fn is_search_orphans(self) -> bool {
+        self.name() == "search_orphans"
+    }
+}
 
 pub(super) fn jobs(
     connection: &Connection,
@@ -73,7 +122,7 @@ pub(super) fn jobs(
         .map_err(StorageError::from)
 }
 
-pub(super) fn schedule(
+pub(in crate::storage::sqlite::code) fn schedule(
     transaction: &Transaction<'_>,
     repository_id: &str,
     source_scope: &str,
@@ -87,12 +136,61 @@ pub(super) fn schedule(
     )?;
     transaction.execute(
         "INSERT OR IGNORE INTO code_repository_scope_gc_jobs (
-             source_scope, repository_id, phase, deleted_rows,
+             source_scope, repository_id, phase, search_rowid_cursor, deleted_rows,
              created_at_ms, updated_at_ms, last_error
-         ) VALUES (?1, ?2, ?3, 0, ?4, ?4, NULL)",
-        params![source_scope, repository_id, INITIAL_PHASE, now_ms],
+         ) VALUES (?1, ?2, ?3, NULL, 0, ?4, ?4, NULL)",
+        params![
+            source_scope,
+            repository_id,
+            ScopeGcPhase::initial().name(),
+            now_ms
+        ],
+    )?;
+    transaction.execute(
+        "UPDATE code_repositories
+         SET last_indexed_scope_id = NULL,
+             last_indexed_commit = NULL,
+             tree_hash = NULL,
+             state = 'registered',
+             indexed_file_count = 0,
+             symbol_count = 0,
+             reference_count = 0,
+             chunk_count = 0,
+             stale = 1,
+             degraded_reason = NULL
+         WHERE repository_id = ?1 AND last_indexed_scope_id = ?2",
+        params![repository_id, source_scope],
     )?;
     Ok(())
+}
+
+/// Advances only the explicitly retired scope within the normal row quantum.
+pub(in crate::storage::sqlite::code) fn process_scope(
+    transaction: &Transaction<'_>,
+    repository_id: &str,
+    source_scope: &str,
+    now_ms: u64,
+) -> Result<bool, StorageError> {
+    let progress = transaction
+        .query_row(
+            "SELECT phase, search_rowid_cursor FROM code_repository_scope_gc_jobs
+         WHERE repository_id = ?1 AND source_scope = ?2",
+            params![repository_id, source_scope],
+            |row| Ok((row.get::<_, String>(0)?, row.get::<_, Option<i64>>(1)?)),
+        )
+        .optional()?;
+    let Some((phase, cursor)) = progress else {
+        return Ok(true);
+    };
+    advance_scope(
+        transaction,
+        repository_id,
+        source_scope,
+        &phase,
+        cursor,
+        now_ms,
+    )
+    .map(|completed| completed.is_some())
 }
 
 pub(super) fn process_one(
@@ -100,41 +198,90 @@ pub(super) fn process_one(
     repository_id: &str,
     now_ms: u64,
 ) -> Result<Option<String>, StorageError> {
-    let Some((source_scope, phase)) = transaction
+    let Some((source_scope, phase, search_rowid_cursor)) = transaction
         .query_row(
-            "SELECT source_scope, phase
+            "SELECT source_scope, phase, search_rowid_cursor
              FROM code_repository_scope_gc_jobs
              WHERE repository_id = ?1
              ORDER BY updated_at_ms ASC, source_scope ASC
              LIMIT 1",
             params![repository_id],
-            |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)),
+            |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, Option<i64>>(2)?,
+                ))
+            },
         )
         .optional()?
     else {
         return Ok(None);
     };
 
-    let result = delete_phase_batch(transaction, repository_id, &source_scope, &phase);
-    let (deleted, has_more) = match result {
-        Ok(progress) => progress,
+    match advance_scope(
+        transaction,
+        repository_id,
+        &source_scope,
+        &phase,
+        search_rowid_cursor,
+        now_ms,
+    ) {
         Err(error) => {
             transaction.execute(
-                "UPDATE code_repository_scope_gc_jobs
-                 SET updated_at_ms = ?2, last_error = ?3
-                 WHERE source_scope = ?1",
+                "UPDATE code_repository_scope_gc_jobs SET updated_at_ms = ?2, last_error = ?3 WHERE source_scope = ?1",
                 params![source_scope, now_ms, error.to_string()],
             )?;
-            return Ok(None);
+            Ok(None)
         }
-    };
-    let next = (!has_more).then(|| next_phase(&phase)).flatten();
-    if has_more {
-        update_progress(transaction, &source_scope, &phase, deleted, now_ms)?;
+        result => result,
+    }
+}
+
+fn advance_scope(
+    transaction: &Transaction<'_>,
+    repository_id: &str,
+    source_scope: &str,
+    phase: &str,
+    search_rowid_cursor: Option<i64>,
+    now_ms: u64,
+) -> Result<Option<String>, StorageError> {
+    let result = ScopeGcPhase::decode(phase).and_then(|phase| {
+        let progress = if phase.is_search_orphans() {
+            delete_search_orphan_batch(transaction, source_scope, search_rowid_cursor)
+        } else {
+            delete_phase_batch(transaction, repository_id, source_scope, phase).map(
+                |(deleted, has_more)| PhaseProgress {
+                    deleted,
+                    has_more,
+                    search_rowid_cursor: None,
+                },
+            )
+        }?;
+        Ok((phase, progress))
+    });
+    let (phase, progress) = result?;
+    let next = (!progress.has_more).then(|| phase.next()).flatten();
+    if progress.has_more {
+        update_progress(
+            transaction,
+            source_scope,
+            phase,
+            progress.deleted,
+            progress.search_rowid_cursor,
+            now_ms,
+        )?;
         return Ok(None);
     }
     if let Some(next) = next {
-        update_progress(transaction, &source_scope, next, deleted, now_ms)?;
+        update_progress(
+            transaction,
+            source_scope,
+            next,
+            progress.deleted,
+            None,
+            now_ms,
+        )?;
         return Ok(None);
     }
 
@@ -142,7 +289,7 @@ pub(super) fn process_one(
         "DELETE FROM code_repository_scope_gc_jobs WHERE source_scope = ?1",
         params![source_scope],
     )?;
-    Ok(Some(source_scope))
+    Ok(Some(source_scope.to_owned()))
 }
 
 pub(in crate::storage::sqlite::code) fn reject_retiring_scope(
@@ -170,34 +317,41 @@ pub(in crate::storage::sqlite::code) fn reject_retiring_scope(
 fn update_progress(
     transaction: &Transaction<'_>,
     source_scope: &str,
-    phase: &str,
+    phase: ScopeGcPhase,
     deleted: usize,
+    search_rowid_cursor: Option<i64>,
     now_ms: u64,
 ) -> Result<(), StorageError> {
     transaction.execute(
         "UPDATE code_repository_scope_gc_jobs
          SET phase = ?2, deleted_rows = deleted_rows + ?3,
-             updated_at_ms = ?4, last_error = NULL
+             updated_at_ms = ?4, last_error = NULL,
+             search_rowid_cursor = ?5
          WHERE source_scope = ?1",
-        params![source_scope, phase, deleted, now_ms],
+        params![
+            source_scope,
+            phase.name(),
+            deleted,
+            now_ms,
+            search_rowid_cursor
+        ],
     )?;
     Ok(())
 }
 
-fn next_phase(phase: &str) -> Option<&'static str> {
-    PHASES
-        .iter()
-        .position(|candidate| *candidate == phase)
-        .and_then(|index| PHASES.get(index + 1).copied())
+struct PhaseProgress {
+    deleted: usize,
+    has_more: bool,
+    search_rowid_cursor: Option<i64>,
 }
 
 fn delete_phase_batch(
     transaction: &Transaction<'_>,
     repository_id: &str,
     source_scope: &str,
-    phase: &str,
+    phase: ScopeGcPhase,
 ) -> Result<(usize, bool), StorageError> {
-    match phase {
+    match phase.name() {
         "workspace_edges" => delete_cross_edges(transaction, source_scope),
         "workspace_mappings" => delete_table_batch(
             transaction,
@@ -214,6 +368,12 @@ fn delete_phase_batch(
         "workspace_overlay" => delete_workspace_overlay(transaction, repository_id),
         "catalog_route" => delete_catalog_route(transaction, source_scope),
         "search_documents" => delete_search_batch(transaction, source_scope),
+        "reference_search_groups" => delete_reference_search_group_batch(transaction, source_scope),
+        "reference_search_manifest" => delete_scope_table(
+            transaction,
+            "code_repository_reference_search_manifests",
+            source_scope,
+        ),
         "path_tombstones" => {
             delete_scope_table(transaction, "code_repository_path_tombstones", source_scope)
         }
@@ -227,6 +387,12 @@ fn delete_phase_batch(
         "routes" => delete_scope_table(transaction, "code_repository_routes", source_scope),
         "feature_flags" => {
             delete_scope_table(transaction, "code_repository_feature_flags", source_scope)
+        }
+        "framework_edges" => {
+            delete_scope_table(transaction, "code_repository_framework_edges", source_scope)
+        }
+        "framework_nodes" => {
+            delete_scope_table(transaction, "code_repository_framework_nodes", source_scope)
         }
         "dependencies" => {
             delete_scope_table(transaction, "code_repository_dependencies", source_scope)
@@ -252,6 +418,15 @@ fn delete_phase_batch(
         "software_global_status" => {
             delete_scope_table(transaction, "software_global_status", source_scope)
         }
+        "maven_reactor_status" => {
+            delete_scope_table(transaction, "maven_reactor_status", source_scope)
+        }
+        "maven_reactor_modules" => {
+            delete_scope_table(transaction, "maven_reactor_modules", source_scope)
+        }
+        "maven_reactor_edges" => {
+            delete_scope_table(transaction, "maven_reactor_edges", source_scope)
+        }
         "software_build_targets" => {
             delete_scope_table(transaction, "software_build_targets", source_scope)
         }
@@ -260,6 +435,22 @@ fn delete_phase_batch(
         }
         "software_design_elements" => {
             delete_scope_table(transaction, "software_design_elements", source_scope)
+        }
+        "software_entities" => delete_scope_table(transaction, "software_entities", source_scope),
+        "software_statements" => {
+            delete_scope_table(transaction, "software_statements", source_scope)
+        }
+        "software_ontology_diagnostics" => {
+            delete_scope_table(transaction, "software_ontology_diagnostics", source_scope)
+        }
+        "business_mappings" => delete_scope_table(transaction, "business_mappings", source_scope),
+        "business_term_aliases" => {
+            delete_scope_table(transaction, "business_term_aliases", source_scope)
+        }
+        "business_terms" => delete_scope_table(transaction, "business_terms", source_scope),
+        "business_domains" => delete_scope_table(transaction, "business_domains", source_scope),
+        "business_knowledge_status" => {
+            delete_scope_table(transaction, "business_knowledge_status", source_scope)
         }
         "commit_scopes" => {
             delete_scope_table(transaction, "code_repository_commit_scopes", source_scope)
@@ -276,10 +467,34 @@ fn delete_phase_batch(
             source_scope,
         ),
         "scope_metadata" => delete_scope_table(transaction, "code_repository_scopes", source_scope),
-        unknown => Err(StorageError::InvalidInput(format!(
-            "scope GC job has unknown phase '{unknown}'"
+        _ => Err(StorageError::Invariant(format!(
+            "scope GC phase table has no handler for '{}'",
+            phase.name()
         ))),
     }
+}
+
+fn delete_reference_search_group_batch(
+    transaction: &Transaction<'_>,
+    source_scope: &str,
+) -> Result<(usize, bool), StorageError> {
+    let deleted = transaction.execute(
+        "DELETE FROM code_repository_reference_search_groups
+         WHERE source_scope = ?1 AND group_id IN (
+             SELECT group_id FROM code_repository_reference_search_groups
+             WHERE source_scope = ?1 ORDER BY group_id LIMIT ?2
+         )",
+        params![source_scope, GC_ROW_BATCH_SIZE],
+    )?;
+    let has_more = transaction.query_row(
+        "SELECT EXISTS (
+             SELECT 1 FROM code_repository_reference_search_groups
+             WHERE source_scope = ?1 LIMIT 1
+         )",
+        params![source_scope],
+        |row| row.get::<_, bool>(0),
+    )?;
+    Ok((deleted, has_more))
 }
 
 fn delete_scope_table(
@@ -393,9 +608,9 @@ fn delete_search_batch(
             pairs.iter().map(|(rowid, _)| *rowid),
         )?;
     }
-    // Search persistence and schema-open backfill maintain one indexed
-    // metadata owner for every FTS row. Never scan the FTS5 UNINDEXED
-    // source_scope column as a cleanup fallback.
+    // Do not add an unbounded FTS5 UNINDEXED source_scope fallback here.
+    // The next phase inspects the global rowid space in bounded pages and
+    // refuses to delete any row that still has a metadata owner.
     let has_more = transaction.query_row(
         "SELECT EXISTS (SELECT 1 FROM code_repository_search_metadata
          WHERE source_scope = ?1 LIMIT 1)",
@@ -403,6 +618,113 @@ fn delete_search_batch(
         |row| row.get::<_, bool>(0),
     )?;
     Ok((deleted, has_more))
+}
+
+fn delete_search_orphan_batch(
+    transaction: &Transaction<'_>,
+    source_scope: &str,
+    search_rowid_cursor: Option<i64>,
+) -> Result<PhaseProgress, StorageError> {
+    let page = search_orphan_page(transaction, search_rowid_cursor)?;
+    let next_cursor = page.last().map(|candidate| candidate.rowid);
+    if let Some(candidate) = page
+        .iter()
+        .find(|candidate| candidate.source_scope == source_scope && candidate.has_metadata_owner)
+    {
+        let ownership = if candidate.has_exact_metadata_owner {
+            "an exact"
+        } else {
+            "a mismatched"
+        };
+        return Err(StorageError::Invariant(format!(
+            "scope GC search-orphan page for retiring scope '{source_scope}' found {ownership} metadata owner for FTS rowid {}; metadata-owned rows must be removed by search_documents before orphan cleanup can advance",
+            candidate.rowid
+        )));
+    }
+    let deleted = delete_rowids(
+        transaction,
+        "code_repository_search",
+        page.iter()
+            .filter(|candidate| {
+                candidate.source_scope == source_scope && !candidate.has_exact_metadata_owner
+            })
+            .map(|candidate| candidate.rowid),
+    )?;
+    let has_more = match next_cursor {
+        Some(cursor) => transaction.query_row(
+            "SELECT EXISTS (
+                 SELECT 1 FROM code_repository_search WHERE rowid > ?1 LIMIT 1
+             )",
+            params![cursor],
+            |row| row.get::<_, bool>(0),
+        )?,
+        None => false,
+    };
+    Ok(PhaseProgress {
+        deleted,
+        has_more,
+        search_rowid_cursor: next_cursor,
+    })
+}
+
+struct SearchOrphanCandidate {
+    rowid: i64,
+    source_scope: String,
+    has_metadata_owner: bool,
+    has_exact_metadata_owner: bool,
+}
+
+fn search_orphan_page(
+    transaction: &Transaction<'_>,
+    search_rowid_cursor: Option<i64>,
+) -> Result<Vec<SearchOrphanCandidate>, StorageError> {
+    let projection = "SELECT fts.rowid, fts.source_scope,
+                EXISTS (
+                    SELECT 1 FROM code_repository_search_metadata owner
+                    WHERE owner.search_rowid = fts.rowid
+                ),
+                EXISTS (
+                    SELECT 1 FROM code_repository_search_metadata owner
+                    WHERE owner.search_rowid = fts.rowid
+                      AND owner.source_scope = fts.source_scope
+                      AND owner.document_kind = fts.document_kind
+                      AND owner.record_id = fts.record_id
+                      AND owner.path = fts.path
+                )
+         FROM code_repository_search fts";
+    match search_rowid_cursor {
+        Some(cursor) => {
+            let mut statement = transaction.prepare(&format!(
+                "{projection} WHERE fts.rowid > ?1 ORDER BY fts.rowid LIMIT ?2"
+            ))?;
+            collect_search_orphan_page(&mut statement, params![cursor, GC_ROW_BATCH_SIZE])
+        }
+        None => {
+            let mut statement =
+                transaction.prepare(&format!("{projection} ORDER BY fts.rowid LIMIT ?1"))?;
+            collect_search_orphan_page(&mut statement, params![GC_ROW_BATCH_SIZE])
+        }
+    }
+}
+
+fn collect_search_orphan_page<P>(
+    statement: &mut rusqlite::Statement<'_>,
+    params: P,
+) -> Result<Vec<SearchOrphanCandidate>, StorageError>
+where
+    P: rusqlite::Params,
+{
+    statement
+        .query_map(params, |row| {
+            Ok(SearchOrphanCandidate {
+                rowid: row.get(0)?,
+                source_scope: row.get(1)?,
+                has_metadata_owner: row.get(2)?,
+                has_exact_metadata_owner: row.get(3)?,
+            })
+        })?
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(StorageError::from)
 }
 
 fn delete_rowids(

@@ -9,8 +9,8 @@ mod plan;
 mod workflow;
 
 use crate::domain::{
-    CodeRepositoryCrossEdge, CodeRepositorySetMemberStatus, CodeRepositorySetQueryHit,
-    CodeRetrievalHit,
+    CodeQueryKind, CodeRepositoryCrossEdge, CodeRepositorySetMemberStatus,
+    CodeRepositorySetQueryHit, CodeRetrievalHit,
 };
 use crate::storage::CodeRepositorySetEdgeSelector;
 use domain_affinity::priority_domain_affinity_bonus;
@@ -350,11 +350,14 @@ pub(super) fn dedupe_sort_truncate(
     results: &mut Vec<CodeRepositorySetQueryHit>,
     limit: usize,
     query: &str,
+    kind: CodeQueryKind,
 ) -> bool {
-    let mut best =
-        BTreeMap::<(String, String, String, u32, u32, String), CodeRepositorySetQueryHit>::new();
+    let mut best = BTreeMap::<_, CodeRepositorySetQueryHit>::new();
     for result in results.drain(..) {
-        let key = repository_set_hit_key(&result.hit);
+        let key = (
+            repository_set_hit_key(&result.hit),
+            result.hit.call_site_bytes(kind),
+        );
         match best.get(&key) {
             Some(existing) if existing.score >= result.score => {}
             _ => {

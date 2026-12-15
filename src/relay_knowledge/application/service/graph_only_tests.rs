@@ -17,12 +17,14 @@ use crate::{
     },
     env::{EnvironmentConfig, PlatformKind},
     storage::{
-        CodeChunkSearchRequest, CodeGraphStore, CodeImpactChanges, CodeIndexTaskClaimRequest,
-        CodeIndexTaskCompletion, CodeIndexTaskFailure, CodeIndexTaskSeed,
-        CodeReferenceSearchRequest, CodeRepositoryStore, CodeScopeRetentionRequest,
-        CodeSymbolSearchRequest, GraphInspection, GraphSearchOutcome, GraphSearchRequest,
-        GraphStore, IndexCursor, IndexRefreshDiagnostics, IndexStore, KnowledgeStore,
-        MutationLogEntry, MutationLogStore, StorageError, StorageFuture,
+        BusinessKnowledgeStore, CodeChunkSearchRequest, CodeGraphStore, CodeImpactChanges,
+        CodeIndexPublicationStore, CodeIndexSourceStore, CodeIndexTaskClaimRequest,
+        CodeIndexTaskCompletion, CodeIndexTaskFailure, CodeIndexTaskSeed, CodeIndexTaskStore,
+        CodeQueryReadStore, CodeReferenceSearchRequest, CodeRepositorySetStore,
+        CodeScopeRetentionRequest, CodeScopeRetentionStore, CodeSymbolSearchRequest,
+        GraphInspection, GraphSearchOutcome, GraphSearchRequest, GraphStore, IndexCursor,
+        IndexRefreshDiagnostics, IndexStore, KnowledgeStore, MutationLogEntry, MutationLogStore,
+        RepositoryCatalogStore, SoftwareProjectionStore, StorageError, StorageFuture,
     },
 };
 
@@ -78,6 +80,74 @@ async fn health_timeout_covers_legacy_snapshot_fallback() {
 }
 
 #[tokio::test]
+async fn health_budget_allows_slow_snapshot_and_keeps_cached_timeout_explicit() {
+    let mut service = service_with_store(Arc::new(SlowLegacyHealthStore)).await;
+    service.runtime.storage.health_budget = Duration::from_secs(3);
+    let context = || RequestContext::for_interface(InterfaceKind::Cli);
+    let response = service.health(context()).await.unwrap();
+    assert!(response.healthy);
+    assert_eq!(response.runtime.health_storage_budget_ms, 3000);
+    assert!(response.storage_recommendations.is_empty());
+    service.runtime.storage.health_budget = Duration::from_millis(10);
+    let response = service.health(context()).await.unwrap();
+    assert!(!response.healthy);
+    assert!(response.metadata.stale);
+    assert!(
+        response
+            .degraded_reason
+            .unwrap()
+            .starts_with("storage_busy:")
+    );
+    assert!(
+        response
+            .storage_recommendations
+            .iter()
+            .any(|advice| advice.contains("cached values may be stale"))
+    );
+}
+
+#[tokio::test]
+async fn health_returns_storage_busy_before_a_short_http_deadline() {
+    let mut service = service_with_store(Arc::new(SlowLegacyHealthStore)).await;
+    service.runtime.storage.health_budget = Duration::from_secs(30);
+    let environment = EnvironmentConfig::from_pairs(
+        PlatformKind::current(),
+        [
+            ("RELAY_KNOWLEDGE_HOME", "/srv/relay"),
+            ("RELAY_KNOWLEDGE_HTTP_REQUEST_TIMEOUT_MS", "200"),
+        ],
+    )
+    .unwrap();
+    service
+        .refresh_network_from_environment(&environment)
+        .await
+        .unwrap();
+    let mut refreshed = environment;
+    refreshed.network.http_request_timeout_ms = Some(5000);
+    service
+        .refresh_network_from_environment(&refreshed)
+        .await
+        .unwrap();
+    let response = tokio::time::timeout(
+        Duration::from_millis(200),
+        service.health(RequestContext::for_interface(InterfaceKind::Web)),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert!(!response.healthy);
+    assert!(response.metadata.stale);
+    assert_eq!(response.runtime.health_storage_budget_ms, 100);
+    assert_eq!(response.runtime.http_request_timeout_ms, 5000);
+    assert!(
+        response
+            .degraded_reason
+            .unwrap()
+            .starts_with("storage_busy:")
+    );
+}
+
+#[tokio::test]
 async fn service_plan_metadata_uses_current_graph_version() {
     let service = service_with_store(Arc::new(GraphOnlySearchStore)).await;
 
@@ -96,6 +166,231 @@ async fn service_plan_metadata_uses_current_graph_version() {
         .expect("service plan should render");
 
     assert_eq!(response.metadata.graph_version, 1);
+}
+
+#[tokio::test]
+async fn install_and_uninstall_plans_do_not_open_unavailable_storage() {
+    let root = unique_root("storage-free-lifecycle-plan");
+    std::fs::write(&root, b"parent is a file, so database open would fail").unwrap();
+    let environment = EnvironmentConfig::from_pairs(
+        PlatformKind::current(),
+        [("RELAY_KNOWLEDGE_HOME", root.to_str().unwrap())],
+    )
+    .unwrap();
+    let mut runtime = RuntimeConfiguration::from_environment(&environment)
+        .await
+        .unwrap();
+    // This policy would also fail immediately if the lazy SQLite factory opened.
+    runtime.paths.windows_data_sid = Some("S-1-5-21-1-2-3-1001".to_owned());
+    let service = RelayKnowledgeService::new(runtime);
+    for action in [
+        ServiceManagerAction::Install,
+        ServiceManagerAction::Uninstall,
+    ] {
+        let response = service
+            .service_plan(
+                ServicePlanRequest {
+                    action,
+                    dry_run: true,
+                    execute: false,
+                    target_version: None,
+                    install_dir: None,
+                },
+                RequestContext::for_interface(InterfaceKind::Cli),
+            )
+            .await
+            .expect("lifecycle plan must not require storage");
+        assert_eq!(response.metadata.graph_version, 0);
+        assert!(response.execution.is_none());
+        assert!(service.storage.ready_store().is_none());
+    }
+    assert_eq!(
+        std::fs::read(&root).unwrap(),
+        b"parent is a file, so database open would fail"
+    );
+    std::fs::remove_file(root).unwrap();
+}
+
+#[cfg(not(windows))]
+#[tokio::test]
+async fn executed_service_actions_reject_non_directory_ancestors_before_mutation() {
+    let root = unique_root("service-non-directory-preflight");
+    std::fs::write(&root, "blocked ancestor").unwrap();
+    let environment = EnvironmentConfig::from_pairs(
+        PlatformKind::current(),
+        [("RELAY_KNOWLEDGE_HOME", root.to_str().unwrap())],
+    )
+    .unwrap();
+    let runtime = RuntimeConfiguration::from_environment(&environment)
+        .await
+        .unwrap();
+    let service = RelayKnowledgeService::new(runtime);
+    for action in [
+        ServiceManagerAction::Install,
+        ServiceManagerAction::Upgrade,
+        ServiceManagerAction::Rollback,
+        ServiceManagerAction::Uninstall,
+    ] {
+        let mut plan = service
+            .render_service_plan_for_request(&ServicePlanRequest {
+                action,
+                dry_run: false,
+                execute: true,
+                target_version: None,
+                install_dir: None,
+            })
+            .unwrap();
+        // Observe admission only; regressions cannot invoke a service manager.
+        plan.lifecycle_steps.clear();
+        plan.rollback_steps.clear();
+        for dry_run in [true, false] {
+            plan.dry_run = dry_run;
+            let result = service.execute_service_plan(&plan).await;
+            if !dry_run && action != ServiceManagerAction::Uninstall {
+                assert!(result.unwrap_err().message.contains("Not a directory"));
+            } else {
+                assert!(result.unwrap().completed_steps.is_empty());
+            }
+            assert!(service.storage.ready_store().is_none());
+            assert_eq!(std::fs::read(&root).unwrap(), b"blocked ancestor");
+        }
+    }
+    std::fs::remove_file(root).unwrap();
+}
+
+#[tokio::test]
+async fn lifecycle_plans_reject_an_existing_catalog_with_the_wrong_topology() {
+    let root = unique_root("lifecycle-topology-guard");
+    let environment = EnvironmentConfig::from_pairs(
+        PlatformKind::current(),
+        [("RELAY_KNOWLEDGE_HOME", root.to_str().unwrap())],
+    )
+    .unwrap();
+    let runtime = RuntimeConfiguration::from_environment(&environment)
+        .await
+        .unwrap();
+    let partitioned = crate::storage::PartitionedSqliteKnowledgeStore::open(
+        runtime.paths.database_file(),
+        runtime.paths.clone(),
+    )
+    .unwrap();
+    partitioned
+        .upsert_code_repository(
+            CodeRepositoryRegistration::new(
+                "lifecycle-repository",
+                "lifecycle",
+                root.join("repository").display().to_string(),
+                Vec::new(),
+                Vec::new(),
+            )
+            .unwrap(),
+        )
+        .await
+        .unwrap();
+    drop(partitioned);
+    let service = RelayKnowledgeService::new(runtime);
+    for action in [
+        ServiceManagerAction::Install,
+        ServiceManagerAction::Upgrade,
+        ServiceManagerAction::Rollback,
+        ServiceManagerAction::Uninstall,
+    ] {
+        let error = service
+            .service_plan(
+                ServicePlanRequest {
+                    action,
+                    dry_run: true,
+                    execute: false,
+                    target_version: None,
+                    install_dir: None,
+                },
+                RequestContext::for_interface(InterfaceKind::Cli),
+            )
+            .await
+            .unwrap_err();
+        assert!(error.message.contains("single_sqlite"));
+        assert!(error.message.contains("partitioned_sqlite"));
+        let mut plan = service
+            .render_service_plan_for_request(&ServicePlanRequest {
+                action,
+                dry_run: false,
+                execute: true,
+                target_version: None,
+                install_dir: None,
+            })
+            .unwrap();
+        // A regression must not run any actual service-manager commands.
+        plan.lifecycle_steps.clear();
+        plan.rollback_steps.clear();
+        assert!(
+            service
+                .execute_service_plan(&plan)
+                .await
+                .unwrap_err()
+                .message
+                .contains("partitioned_sqlite")
+        );
+        assert!(service.storage.ready_store().is_none());
+        assert!(!service.runtime.paths.service_dir.exists());
+    }
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[tokio::test]
+async fn service_start_actions_validate_automatic_storage_before_any_lifecycle_step() {
+    let root = unique_root("service-storage-preflight");
+    let environment = EnvironmentConfig::from_pairs(
+        PlatformKind::current(),
+        [("RELAY_KNOWLEDGE_HOME", root.to_str().unwrap())],
+    )
+    .unwrap();
+    let mut runtime = RuntimeConfiguration::from_environment(&environment)
+        .await
+        .unwrap();
+    runtime.paths.windows_data_sid = Some("S-1-5-21-1-2-3-1001".to_owned());
+    let service = RelayKnowledgeService::new(runtime);
+    let mut plan = service
+        .render_service_plan_for_request(&ServicePlanRequest {
+            action: ServiceManagerAction::Install,
+            dry_run: false,
+            execute: true,
+            target_version: None,
+            install_dir: None,
+        })
+        .unwrap();
+    assert!(
+        plan.warnings
+            .iter()
+            .any(|warning| warning.contains("before execution, automatic Windows storage"))
+    );
+    // Even a regression must never issue real service-manager commands in this
+    // test: an empty execution list observes only the orchestration preflight.
+    plan.lifecycle_steps.clear();
+    plan.rollback_steps.clear();
+    for action in [
+        ServiceManagerAction::Install,
+        ServiceManagerAction::Upgrade,
+        ServiceManagerAction::Rollback,
+        ServiceManagerAction::Uninstall,
+    ] {
+        for dry_run in [true, false] {
+            plan.action = action;
+            plan.dry_run = dry_run;
+            let result = service.execute_service_plan(&plan).await;
+            if !dry_run && action != ServiceManagerAction::Uninstall {
+                assert!(result.unwrap_err().message.contains("account policy"));
+            } else {
+                let report = result.unwrap();
+                assert_eq!(report.executed, !dry_run);
+                assert!(report.completed_steps.is_empty());
+            }
+            assert!(service.storage.ready_store().is_none());
+            assert!(
+                !root.exists(),
+                "preflight failure and storage-free actions must not create data"
+            );
+        }
+    }
 }
 
 #[tokio::test]
@@ -119,6 +414,8 @@ async fn service_definition_write_metadata_uses_current_graph_version() {
 }
 
 struct GraphOnlySearchStore;
+
+impl BusinessKnowledgeStore for GraphOnlySearchStore {}
 
 impl GraphStore for GraphOnlySearchStore {
     fn commit_mutation_batch(
@@ -241,7 +538,7 @@ impl CodeGraphStore for GraphOnlySearchStore {
 }
 
 macro_rules! unsupported_code_repository_method {
-    ($name:ident($($arg:ident: $ty:ty),*) -> $ret:ty) => {
+    ($name:ident($($arg:ident: $ty:ty),* $(,)?) -> $ret:ty) => {
         fn $name(&self, $($arg: $ty),*) -> StorageFuture<'_, $ret> {
             $(let _ = $arg;)*
             unsupported("code repository storage is unavailable")
@@ -249,26 +546,90 @@ macro_rules! unsupported_code_repository_method {
     };
 }
 
-impl CodeRepositoryStore for GraphOnlySearchStore {
-    unsupported_code_repository_method!(upsert_code_repository(registration: CodeRepositoryRegistration) -> CodeRepositoryStatus);
-    unsupported_code_repository_method!(code_repository_status(repository: String) -> Option<CodeRepositoryStatus>);
-    unsupported_code_repository_method!(code_repository_scope_status(repository: String, resolved_commit_sha: String, path_filters: Vec<String>, language_filters: Vec<String>) -> Option<CodeRepositoryStatus>);
-    unsupported_code_repository_method!(queue_code_index_task(task: CodeIndexTaskSeed) -> CodeIndexTaskRecord);
-    unsupported_code_repository_method!(claim_code_index_task(request: CodeIndexTaskClaimRequest) -> Option<CodeIndexTaskRecord>);
-    unsupported_code_repository_method!(complete_code_index_task(request: CodeIndexTaskCompletion) -> CodeIndexTaskRecord);
-    unsupported_code_repository_method!(fail_code_index_task(request: CodeIndexTaskFailure) -> CodeIndexTaskRecord);
-    unsupported_code_repository_method!(code_index_task(task_id: String) -> Option<CodeIndexTaskRecord>);
-    unsupported_code_repository_method!(active_code_index_task(repository_id: String) -> Option<CodeIndexTaskRecord>);
-    unsupported_code_repository_method!(code_index_checkpoint(source_scope: String) -> Option<CodeIndexCheckpoint>);
-    unsupported_code_repository_method!(code_scope_retention(repository_id: String) -> CodeScopeRetentionSummary);
-    unsupported_code_repository_method!(prune_code_repository_scopes(request: CodeScopeRetentionRequest) -> CodeScopeRetentionSummary);
-    unsupported_code_repository_method!(code_file_fingerprints(repository_id: String) -> Vec<CodeFileFingerprint>);
-    unsupported_code_repository_method!(apply_code_index_snapshot(snapshot: CodeIndexSnapshot) -> CodeIndexSummary);
-    unsupported_code_repository_method!(search_code(request: CodeRetrievalRequest) -> Vec<CodeRetrievalHit>);
-    unsupported_code_repository_method!(analyze_code_impact(request: CodeImpactRequest, changes: CodeImpactChanges) -> Vec<CodeRetrievalHit>);
+impl crate::storage::FrameworkGraphStore for GraphOnlySearchStore {}
+
+impl RepositoryCatalogStore for GraphOnlySearchStore {
+    unsupported_code_repository_method!(
+        upsert_code_repository(registration: CodeRepositoryRegistration) -> CodeRepositoryStatus
+    );
+    unsupported_code_repository_method!(
+        code_repository_status(repository: String) -> Option<CodeRepositoryStatus>
+    );
+    unsupported_code_repository_method!(
+        code_repository_scope_status(
+            repository: String,
+            resolved_commit_sha: String,
+            path_filters: Vec<String>,
+            language_filters: Vec<String>,
+        ) -> Option<CodeRepositoryStatus>
+    );
 }
 
+impl CodeIndexTaskStore for GraphOnlySearchStore {
+    unsupported_code_repository_method!(
+        queue_code_index_task(task: CodeIndexTaskSeed) -> CodeIndexTaskRecord
+    );
+    unsupported_code_repository_method!(
+        claim_code_index_task(request: CodeIndexTaskClaimRequest) -> Option<CodeIndexTaskRecord>
+    );
+    unsupported_code_repository_method!(
+        complete_code_index_task(request: CodeIndexTaskCompletion) -> CodeIndexTaskRecord
+    );
+    unsupported_code_repository_method!(
+        fail_code_index_task(request: CodeIndexTaskFailure) -> CodeIndexTaskRecord
+    );
+    unsupported_code_repository_method!(
+        code_index_task(task_id: String) -> Option<CodeIndexTaskRecord>
+    );
+    unsupported_code_repository_method!(
+        active_code_index_task(repository_id: String) -> Option<CodeIndexTaskRecord>
+    );
+}
+
+impl CodeIndexPublicationStore for GraphOnlySearchStore {
+    unsupported_code_repository_method!(
+        code_index_checkpoint(source_scope: String) -> Option<CodeIndexCheckpoint>
+    );
+    unsupported_code_repository_method!(
+        apply_code_index_snapshot(snapshot: CodeIndexSnapshot) -> CodeIndexSummary
+    );
+}
+
+impl CodeScopeRetentionStore for GraphOnlySearchStore {
+    unsupported_code_repository_method!(
+        code_scope_retention(repository_id: String) -> CodeScopeRetentionSummary
+    );
+    unsupported_code_repository_method!(
+        prune_code_repository_scopes(
+            request: CodeScopeRetentionRequest,
+        ) -> CodeScopeRetentionSummary
+    );
+}
+
+impl CodeIndexSourceStore for GraphOnlySearchStore {
+    unsupported_code_repository_method!(
+        code_file_fingerprints(repository_id: String) -> Vec<CodeFileFingerprint>
+    );
+}
+
+impl CodeQueryReadStore for GraphOnlySearchStore {
+    unsupported_code_repository_method!(
+        search_code(request: CodeRetrievalRequest) -> Vec<CodeRetrievalHit>
+    );
+    unsupported_code_repository_method!(
+        analyze_code_impact(
+            request: CodeImpactRequest,
+            changes: CodeImpactChanges,
+        ) -> Vec<CodeRetrievalHit>
+    );
+}
+
+impl SoftwareProjectionStore for GraphOnlySearchStore {}
+impl CodeRepositorySetStore for GraphOnlySearchStore {}
+
 struct SlowLegacyHealthStore;
+
+impl BusinessKnowledgeStore for SlowLegacyHealthStore {}
 
 impl GraphStore for SlowLegacyHealthStore {
     fn commit_mutation_batch(
@@ -359,24 +720,90 @@ impl CodeGraphStore for SlowLegacyHealthStore {
     }
 }
 
-impl CodeRepositoryStore for SlowLegacyHealthStore {
-    unsupported_code_repository_method!(upsert_code_repository(registration: CodeRepositoryRegistration) -> CodeRepositoryStatus);
-    unsupported_code_repository_method!(code_repository_status(repository: String) -> Option<CodeRepositoryStatus>);
-    unsupported_code_repository_method!(code_repository_scope_status(repository: String, resolved_commit_sha: String, path_filters: Vec<String>, language_filters: Vec<String>) -> Option<CodeRepositoryStatus>);
-    unsupported_code_repository_method!(queue_code_index_task(task: CodeIndexTaskSeed) -> CodeIndexTaskRecord);
-    unsupported_code_repository_method!(claim_code_index_task(request: CodeIndexTaskClaimRequest) -> Option<CodeIndexTaskRecord>);
-    unsupported_code_repository_method!(complete_code_index_task(request: CodeIndexTaskCompletion) -> CodeIndexTaskRecord);
-    unsupported_code_repository_method!(fail_code_index_task(request: CodeIndexTaskFailure) -> CodeIndexTaskRecord);
-    unsupported_code_repository_method!(code_index_task(task_id: String) -> Option<CodeIndexTaskRecord>);
-    unsupported_code_repository_method!(active_code_index_task(repository_id: String) -> Option<CodeIndexTaskRecord>);
-    unsupported_code_repository_method!(code_index_checkpoint(source_scope: String) -> Option<CodeIndexCheckpoint>);
-    unsupported_code_repository_method!(code_scope_retention(repository_id: String) -> CodeScopeRetentionSummary);
-    unsupported_code_repository_method!(prune_code_repository_scopes(request: CodeScopeRetentionRequest) -> CodeScopeRetentionSummary);
-    unsupported_code_repository_method!(code_file_fingerprints(repository_id: String) -> Vec<CodeFileFingerprint>);
-    unsupported_code_repository_method!(apply_code_index_snapshot(snapshot: CodeIndexSnapshot) -> CodeIndexSummary);
-    unsupported_code_repository_method!(search_code(request: CodeRetrievalRequest) -> Vec<CodeRetrievalHit>);
-    unsupported_code_repository_method!(analyze_code_impact(request: CodeImpactRequest, changes: CodeImpactChanges) -> Vec<CodeRetrievalHit>);
+impl crate::storage::FrameworkGraphStore for SlowLegacyHealthStore {}
+
+impl RepositoryCatalogStore for SlowLegacyHealthStore {
+    unsupported_code_repository_method!(
+        upsert_code_repository(registration: CodeRepositoryRegistration) -> CodeRepositoryStatus
+    );
+    unsupported_code_repository_method!(
+        code_repository_status(repository: String) -> Option<CodeRepositoryStatus>
+    );
+    unsupported_code_repository_method!(
+        code_repository_scope_status(
+            repository: String,
+            resolved_commit_sha: String,
+            path_filters: Vec<String>,
+            language_filters: Vec<String>,
+        ) -> Option<CodeRepositoryStatus>
+    );
 }
+
+impl CodeIndexTaskStore for SlowLegacyHealthStore {
+    unsupported_code_repository_method!(
+        queue_code_index_task(task: CodeIndexTaskSeed) -> CodeIndexTaskRecord
+    );
+    unsupported_code_repository_method!(
+        claim_code_index_task(request: CodeIndexTaskClaimRequest) -> Option<CodeIndexTaskRecord>
+    );
+    unsupported_code_repository_method!(
+        complete_code_index_task(request: CodeIndexTaskCompletion) -> CodeIndexTaskRecord
+    );
+    unsupported_code_repository_method!(
+        fail_code_index_task(request: CodeIndexTaskFailure) -> CodeIndexTaskRecord
+    );
+    unsupported_code_repository_method!(
+        code_index_task(task_id: String) -> Option<CodeIndexTaskRecord>
+    );
+    unsupported_code_repository_method!(
+        active_code_index_task(repository_id: String) -> Option<CodeIndexTaskRecord>
+    );
+}
+
+impl CodeIndexPublicationStore for SlowLegacyHealthStore {
+    unsupported_code_repository_method!(
+        code_index_checkpoint(source_scope: String) -> Option<CodeIndexCheckpoint>
+    );
+    unsupported_code_repository_method!(
+        apply_code_index_snapshot(snapshot: CodeIndexSnapshot) -> CodeIndexSummary
+    );
+}
+
+impl CodeScopeRetentionStore for SlowLegacyHealthStore {
+    unsupported_code_repository_method!(
+        code_scope_retention(repository_id: String) -> CodeScopeRetentionSummary
+    );
+    unsupported_code_repository_method!(
+        prune_code_repository_scopes(
+            request: CodeScopeRetentionRequest,
+        ) -> CodeScopeRetentionSummary
+    );
+}
+
+impl CodeIndexSourceStore for SlowLegacyHealthStore {
+    unsupported_code_repository_method!(
+        code_file_fingerprints(repository_id: String) -> Vec<CodeFileFingerprint>
+    );
+}
+
+impl CodeQueryReadStore for SlowLegacyHealthStore {
+    fn code_repository_totals(&self) -> StorageFuture<'_, crate::domain::CodeRepositoryTotals> {
+        Box::pin(async { Ok(Default::default()) })
+    }
+
+    unsupported_code_repository_method!(
+        search_code(request: CodeRetrievalRequest) -> Vec<CodeRetrievalHit>
+    );
+    unsupported_code_repository_method!(
+        analyze_code_impact(
+            request: CodeImpactRequest,
+            changes: CodeImpactChanges,
+        ) -> Vec<CodeRetrievalHit>
+    );
+}
+
+impl SoftwareProjectionStore for SlowLegacyHealthStore {}
+impl CodeRepositorySetStore for SlowLegacyHealthStore {}
 
 fn unsupported<T: Send + 'static>(message: &'static str) -> StorageFuture<'static, T> {
     Box::pin(async move { Err(StorageError::InvalidInput(message.to_owned())) })

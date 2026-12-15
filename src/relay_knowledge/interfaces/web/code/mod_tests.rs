@@ -18,7 +18,7 @@ use crate::{
     application::RelayKnowledgeService,
     domain::{
         CodeFeatureFlagRequest, CodeIndexMode, CodeIndexRequest, CodeQueryKind,
-        CodeRepositorySelector, CodeRetrievalRequest, FreshnessPolicy,
+        CodeRepositorySelector, CodeRetrievalRequest, FrameworkGraphRequest, FreshnessPolicy,
         RepositoryGraphNeighborhoodRequest, SoftwareGlobalKind, SoftwareGlobalRequest,
     },
     env::{EnvironmentConfig, PlatformKind},
@@ -54,6 +54,7 @@ async fn serves_snapshot_scoped_okf_repository_graph_api() {
                 mode: CodeIndexMode::Full,
                 workspace_detection: Default::default(),
                 freshness_policy: FreshnessPolicy::WaitUntilFresh,
+                reuse_historical: false,
             },
             RequestContext::for_interface(InterfaceKind::Api),
         )
@@ -138,6 +139,7 @@ async fn serves_versioned_code_repository_index_status_and_query_apis() {
         mode: CodeIndexMode::Full,
         workspace_detection: Default::default(),
         freshness_policy: FreshnessPolicy::AllowStale,
+        reuse_historical: false,
     };
 
     let preview = request_json(
@@ -149,12 +151,24 @@ async fn serves_versioned_code_repository_index_status_and_query_apis() {
     )
     .await;
     assert_eq!(preview["preview"]["selected_file_count"], 1);
+    assert_eq!(preview["preview"]["expected_degraded_files"], json!([]));
+    assert_eq!(
+        preview["preview"]["expected_degraded_files_truncated"],
+        false
+    );
+    assert_eq!(preview["preview"]["excluded_paths_truncated"], false);
+    assert!(
+        preview["preview"]
+            .get("expected_degraded_file_count")
+            .is_none()
+    );
 
     let incremental = CodeIndexRequest {
         repository: selector.clone(),
         mode: CodeIndexMode::incremental("HEAD~1", "HEAD").expect("refs should validate"),
         workspace_detection: Default::default(),
         freshness_policy: FreshnessPolicy::AllowStale,
+        reuse_historical: false,
     };
     let rejected_incremental = request_json(
         router.clone(),
@@ -211,10 +225,43 @@ async fn serves_versioned_code_repository_index_status_and_query_apis() {
     .await;
     assert_eq!(status["status"]["alias"], "fixture");
     assert_eq!(status["status"]["indexed_file_count"], 1);
+    assert!(status.get("readiness").is_none());
+    let check = request_json(router.clone(), "GET",
+        &format!("/api/v1/code/repositories/fixture/status?expect_commit={initial_commit}&required_paths=%5B%22src%2Flib.rs%22%5D"),
+        None,StatusCode::OK).await;
+    assert_eq!(check["readiness"]["ready"], true, "{check}");
+    assert_eq!(check["readiness"]["indexed_paths"], json!(["src/lib.rs"]));
+    let missing = request_json(router.clone(), "GET",
+        &format!("/api/v1/code/repositories/fixture/status?expect_commit={initial_commit}&required_paths=%5B%22src%2Fabsent.rs%22%5D"),
+        None,StatusCode::OK).await;
+    assert_eq!(missing["readiness"]["ready"], false);
+    assert_eq!(
+        missing["readiness"]["missing_paths"],
+        json!(["src/absent.rs"])
+    );
+    for invalid in [
+        "expect_commit=HEAD",
+        "required_paths=invalid",
+        "required_paths=%5B%22file%22%5D",
+    ] {
+        request_json(
+            router.clone(),
+            "GET",
+            &format!("/api/v1/code/repositories/fixture/status?{invalid}"),
+            None,
+            StatusCode::BAD_REQUEST,
+        )
+        .await;
+    }
 
     repo.write(
         "src/lib.rs",
-        "pub fn retry_policy() -> &'static str { \"bounded\" }\npub fn commit_event_policy() {}\n",
+        concat!(
+            "pub fn retry_policy() -> &'static str { \"bounded\" }\npub fn commit_event_policy() {}\n",
+            "pub struct Store;\nimpl Store { pub fn create() -> Self { Store } }\n",
+            "pub struct Cache;\nimpl Cache { pub fn create() -> Self { Cache } }\n",
+            "pub fn warm() -> Cache { Cache::create() }\n",
+        ),
     );
     repo.git(["add", "."]);
     repo.git(["commit", "-m", "commit event"]);
@@ -314,6 +361,9 @@ async fn serves_versioned_code_repository_index_status_and_query_apis() {
     )
     .await;
     assert_eq!(query["results"][0]["path"], "src/lib.rs");
+    let mut pinned = query_request.clone();
+    pinned.repository.ref_selector.clone_from(&updated_commit);
+    assert_query_filter_roundtrip(router.clone(), &pinned).await;
 
     let blank_feature_flags = request_json(
         router.clone(),
@@ -336,9 +386,10 @@ async fn serves_versioned_code_repository_index_status_and_query_apis() {
             .contains("query: must not be empty")
     );
 
-    let feature_flags_request =
+    let mut feature_flags_request =
         CodeFeatureFlagRequest::new(None, selector.clone(), 10, FreshnessPolicy::AllowStale)
             .expect("feature flags request should validate");
+    feature_flags_request.filters.source = Some("rust".into());
     let feature_flags = request_json(
         router.clone(),
         "POST",
@@ -355,6 +406,27 @@ async fn serves_versioned_code_repository_index_status_and_query_apis() {
         0
     );
     assert_eq!(feature_flags["freshness"]["state"], "fresh");
+
+    let framework_request = FrameworkGraphRequest::new(
+        None,
+        selector.clone(),
+        Vec::new(),
+        Vec::new(),
+        10,
+        FreshnessPolicy::AllowStale,
+    )
+    .expect("framework request should validate");
+    let framework = request_json(
+        router.clone(),
+        "POST",
+        "/api/v1/code/repositories/fixture/framework-graph",
+        Some(json!(framework_request)),
+        StatusCode::OK,
+    )
+    .await;
+    assert_eq!(framework["graph"]["nodes"], json!([]));
+    assert_eq!(framework["graph"]["edges"], json!([]));
+    assert_eq!(framework["freshness"]["state"], "fresh");
 
     let zero_impact_limit = request_json(
         router.clone(),
@@ -425,6 +497,46 @@ async fn serves_versioned_code_repository_index_status_and_query_apis() {
     .await;
     assert_eq!(software["request"]["kind"], "relationships");
 
+    let export_request = SoftwareGlobalRequest::new(
+        selector.clone(),
+        SoftwareGlobalKind::All,
+        FreshnessPolicy::AllowStale,
+        10,
+    )
+    .expect("software export request should validate");
+    let export = request_json(
+        router.clone(),
+        "POST",
+        "/api/v1/code/repositories/fixture/software/export/prov-o",
+        Some(json!(export_request)),
+        StatusCode::OK,
+    )
+    .await;
+    assert_eq!(export["profile"], "prov-o");
+    assert_eq!(export["media_type"], "application/ld+json");
+    assert_eq!(
+        export["document"]["@context"]["prov"],
+        "http://www.w3.org/ns/prov#"
+    );
+
+    let invalid_export = request_json(
+        router.clone(),
+        "POST",
+        "/api/v1/code/repositories/fixture/software/export/unknown",
+        Some(json!(
+            SoftwareGlobalRequest::new(
+                selector.clone(),
+                SoftwareGlobalKind::All,
+                FreshnessPolicy::AllowStale,
+                10,
+            )
+            .expect("software export request should validate")
+        )),
+        StatusCode::BAD_REQUEST,
+    )
+    .await;
+    assert_eq!(invalid_export["error_kind"], "invalid_argument");
+
     let mismatch = request_json(
         router,
         "POST",
@@ -436,17 +548,99 @@ async fn serves_versioned_code_repository_index_status_and_query_apis() {
     assert_eq!(mismatch["error_kind"], "invalid_argument");
 }
 
+async fn assert_query_filter_roundtrip(router: Router, request: &CodeRetrievalRequest) {
+    let route = "/api/v1/code/repositories/fixture/query";
+    for (text, line) in [
+        (
+            "kind:Function language:Rust path:lib.rs name:retry retry_policy",
+            1,
+        ),
+        ("lang:rust Cache::create", 6),
+        ("lang:rust name:missing retry_policy", 0),
+        ("lang:rust path:other.rs retry_policy", 0),
+        ("lang:python retry_policy", 0),
+    ] {
+        let mut typed = CodeRetrievalRequest::new(
+            text,
+            request.repository.clone(),
+            request.code_query_kind,
+            request.limit,
+            request.freshness_policy,
+        )
+        .unwrap();
+        typed.exclude_generated = true;
+        let mut raw = json!(request);
+        raw["query"] = json!(text);
+        raw["exclude_generated"] = json!(true);
+        let direct = request_json(router.clone(), "POST", route, Some(raw), StatusCode::OK).await;
+        let remote = request_json(
+            router.clone(),
+            "POST",
+            route,
+            Some(json!(typed)),
+            StatusCode::OK,
+        )
+        .await;
+        assert_eq!(remote["request"], json!(typed), "{text}");
+        assert_eq!(remote["request"], direct["request"], "{text}");
+        assert_eq!(remote["results"], direct["results"], "{text}");
+        let mut combined = json!(typed);
+        combined["query"] = json!(text);
+        let both = request_json(
+            router.clone(),
+            "POST",
+            route,
+            Some(combined),
+            StatusCode::OK,
+        )
+        .await;
+        assert_eq!(both["results"], direct["results"], "{text}");
+        assert_eq!(both["request"], direct["request"], "{text}");
+        if line == 0 {
+            assert_eq!(remote["results"], json!([]), "{text}");
+        } else {
+            assert_eq!(remote["results"][0]["line_range"]["start"], line, "{text}");
+        }
+        if line == 6 {
+            assert_eq!(remote["results"].as_array().unwrap().len(), 1);
+            assert_eq!(remote["results"][0]["edge_kind"], "type_owner");
+            assert_eq!(remote["results"][0]["edge_target_hint"], "Cache");
+        }
+    }
+    let mut conflict = json!(request);
+    conflict["query"] = json!("lang:rust retry_policy");
+    conflict["query_language_filters"] = json!(["python"]);
+    let error = request_json(
+        router,
+        "POST",
+        route,
+        Some(conflict),
+        StatusCode::BAD_REQUEST,
+    )
+    .await;
+    assert_eq!(error["error_kind"], "invalid_argument");
+}
+
 async fn test_service(label: &str) -> RelayKnowledgeService {
     let home = unique_temp_dir(label);
+    let home_path = home.as_path().to_str().expect("utf8 path");
     let environment = EnvironmentConfig::from_pairs(
-        PlatformKind::Unix,
+        if cfg!(windows) {
+            PlatformKind::Windows
+        } else {
+            PlatformKind::Unix
+        },
         [
-            ("HOME", "/tmp"),
-            (
-                "RELAY_KNOWLEDGE_HOME",
-                home.as_path().to_str().expect("utf8 path"),
-            ),
-        ],
+            "HOME",
+            "USERPROFILE",
+            "APPDATA",
+            "LOCALAPPDATA",
+            "TEMP",
+            "TMPDIR",
+            "RELAY_KNOWLEDGE_HOME",
+        ]
+        .into_iter()
+        .map(|key| (key, home_path)),
     )
     .expect("environment should parse");
 
@@ -561,3 +755,9 @@ fn unique_temp_dir(label: &str) -> PathBuf {
 
     std::env::temp_dir().join(format!("relay-knowledge-web-{label}-{now}"))
 }
+
+#[path = "pagination_tests.rs"]
+mod pagination_tests;
+
+#[path = "diagnostics_tests.rs"]
+mod diagnostics_tests;

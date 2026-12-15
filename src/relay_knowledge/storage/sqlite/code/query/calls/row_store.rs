@@ -1,5 +1,6 @@
 use rusqlite::{Connection, Row, params_from_iter, types::Value};
 
+use crate::storage::sqlite::code::search::EXACT_SEARCH_OWNER_PREDICATE_SQL;
 use crate::{
     domain::{CodeRepositoryStatus, CodeRetrievalRequest, RepositoryCodeRange},
     storage::StorageError,
@@ -84,6 +85,7 @@ pub(super) fn search_call_fts_rows(
               WHERE code_repository_search MATCH ?
                 AND source_scope = ?
                 AND document_kind = 'call'
+                {EXACT_SEARCH_OWNER_PREDICATE_SQL}
                 {fts_filter}
                 {call_direction_filter}
                 AND ({exclude_generated_flag} = 0 OR NOT EXISTS (SELECT 1 FROM code_repository_files fts_file WHERE fts_file.source_scope = code_repository_search.source_scope AND fts_file.path = code_repository_search.path AND fts_file.is_generated != 0))
@@ -111,6 +113,9 @@ pub(super) fn search_call_fts_rows(
         .map_err(StorageError::from)
 }
 
+// A file window has a NULL symbol id. Exclude that predicate from index
+// selection with unary + so a common NULL bucket cannot crowd out the
+// (scope, path) lookup when most *non-null* symbol ids are unique.
 pub(super) fn call_rows_sql(predicate_sql: &str) -> String {
     format!(
         "
@@ -129,17 +134,26 @@ pub(super) fn call_rows_sql(predicate_sql: &str) -> String {
                c.confidence_basis_points, c.confidence_tier,
                caller.canonical_symbol_id, callee.canonical_symbol_id,
                caller.signature, callee.signature,
-               (
-                   SELECT chunk.content
-                   FROM code_repository_chunks chunk
-                   WHERE chunk.source_scope = c.source_scope
-                     AND chunk.symbol_snapshot_id = c.caller_symbol_snapshot_id
-                     AND chunk.line_start <= c.line_start
-                     AND chunk.line_end >= c.line_start
-                   ORDER BY (chunk.line_end - chunk.line_start) DESC,
-                            chunk.line_start ASC,
-                            chunk.chunk_id ASC
-                   LIMIT 1
+               coalesce(
+                   (SELECT chunk.content
+                    FROM code_repository_chunks chunk
+                    WHERE chunk.source_scope = c.source_scope
+                      AND chunk.symbol_snapshot_id = c.caller_symbol_snapshot_id
+                      AND chunk.line_start <= c.line_start
+                      AND chunk.line_end >= c.line_start
+                      AND (c.byte_start IS NULL OR
+                           (chunk.byte_start <= c.byte_start AND c.byte_start < chunk.byte_end))
+                    ORDER BY (chunk.line_end - chunk.line_start) DESC,
+                             chunk.line_start ASC, chunk.chunk_id ASC
+                    LIMIT 1),
+                   (SELECT surface.content
+                    FROM code_repository_chunks surface
+                    WHERE caller.symbol_snapshot_id IS NOT NULL
+                      AND surface.source_scope = c.source_scope AND surface.path = c.path
+                      AND surface.file_id = c.file_id AND (+surface.symbol_snapshot_id) IS NULL
+                      AND surface.byte_start <= c.byte_start AND c.byte_start < surface.byte_end
+                      AND surface.line_start <= c.line_start AND c.line_start <= surface.line_end
+                    ORDER BY surface.byte_start DESC, surface.chunk_id ASC LIMIT 1)
                ) AS caller_excerpt,
                (
                    SELECT chunk.content
@@ -151,7 +165,7 @@ pub(super) fn call_rows_sql(predicate_sql: &str) -> String {
                             chunk.chunk_id ASC
                    LIMIT 1
                ) AS callee_excerpt,
-               f.is_generated
+               f.is_generated, c.byte_start, c.byte_end
         FROM code_repository_calls c
         INNER JOIN code_repository_files f
             ON f.source_scope = c.source_scope AND f.path = c.path
@@ -171,6 +185,10 @@ pub(super) fn call_rows_sql(predicate_sql: &str) -> String {
 
 pub(super) fn row_to_call(row: &Row<'_>) -> rusqlite::Result<CallRow> {
     Ok(CallRow {
+        byte_range: row
+            .get::<_, Option<u32>>(23)?
+            .zip(row.get::<_, Option<u32>>(24)?)
+            .map(|(start, end)| RepositoryCodeRange { start, end }),
         file_id: row.get(0)?,
         path: row.get(1)?,
         language_id: row.get(2)?,

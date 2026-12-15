@@ -23,7 +23,18 @@ pub(in crate::interfaces::web) fn code_index_request(
         mode,
         workspace_detection: workspace_detection_config(payload)?,
         freshness_policy: FreshnessPolicy::AllowStale,
+        reuse_historical: reuse_historical(payload)?,
     })
+}
+
+fn reuse_historical(payload: &Value) -> Result<bool, WebError> {
+    match payload.get("reuse_historical") {
+        None | Some(Value::Null) => Ok(false),
+        Some(Value::Bool(enabled)) => Ok(*enabled),
+        Some(_) => Err(WebError::bad_request(
+            "reuse_historical must be a boolean".to_owned(),
+        )),
+    }
 }
 
 fn workspace_detection_config(payload: &Value) -> Result<CodeWorkspaceDetectionConfig, WebError> {
@@ -78,6 +89,7 @@ fn parse_workspace_format(value: &str) -> Result<CodeMonorepoWorkspaceFormat, We
         "pnpm" => Ok(CodeMonorepoWorkspaceFormat::Pnpm),
         "go_modules" => Ok(CodeMonorepoWorkspaceFormat::GoModules),
         "cargo_workspace" => Ok(CodeMonorepoWorkspaceFormat::CargoWorkspace),
+        "maven" => Ok(CodeMonorepoWorkspaceFormat::Maven),
         other => Err(WebError::bad_request(format!(
             "unsupported workspace_detection.supported_formats '{other}'"
         ))),

@@ -3,7 +3,9 @@ use crate::{
         GraphInspectionRequest, HybridRetrievalRequest, IndexRefreshRequest, IngestEvidence,
         IngestRequest, InterfaceKind, RequestContext,
     },
-    application::RelayKnowledgeService,
+    application::{
+        KnowledgeMapService, ProcessRuntimeConfig, RelayKnowledgeService, RuntimeConfiguration,
+    },
     env::{EnvironmentConfig, RemoteCliEnvironmentConfig},
 };
 
@@ -20,7 +22,11 @@ use super::{
 #[path = "dispatch_tests.rs"]
 mod tests;
 
-pub(crate) async fn run_command(command: CliCommand) -> Result<String, CliError> {
+pub(crate) async fn run_command(
+    command: CliCommand,
+    knowledge_map_service: Option<&KnowledgeMapService>,
+    process: ProcessRuntimeConfig,
+) -> Result<String, CliError> {
     if let CliAction::Help { path } = &command.action {
         return spec::render_help(path, command.format);
     }
@@ -28,11 +34,22 @@ pub(crate) async fn run_command(command: CliCommand) -> Result<String, CliError>
         return version::render_version(command.format);
     }
     if let CliAction::ServiceRun { mcp, web } = command.action.clone() {
-        return service::run_service(mcp, web).await;
+        return service::run_service(mcp, web, process).await;
+    }
+    if let CliAction::Research(research_command) = command.action.clone()
+        && !research_command.needs_runtime()
+    {
+        return super::super::research::run(
+            research_command,
+            None,
+            RequestContext::for_interface(InterfaceKind::Cli),
+            command.format,
+        )
+        .await;
     }
     if let CliAction::Map(map_command) = command.action.clone() {
         let context = RequestContext::for_interface(InterfaceKind::Cli);
-        return map::run_map(map_command, None, context, command.format).await;
+        return map::run_map(map_command, knowledge_map_service, context, command.format).await;
     }
 
     let context = RequestContext::for_interface(InterfaceKind::Cli);
@@ -76,16 +93,17 @@ pub(crate) async fn run_command(command: CliCommand) -> Result<String, CliError>
         return Err(remote_unsupported_error());
     }
 
-    let service = RelayKnowledgeService::from_environment(&environment)
+    let runtime = RuntimeConfiguration::from_environment_with_process(&environment, process)
         .await
         .map_err(|error| CliError::RuntimeConfigFailed(error.to_string()))?;
+    let service = RelayKnowledgeService::new(runtime);
 
     run_with_service(&service, command, context).await
 }
 
 fn remote_unsupported_error() -> CliError {
     CliError::ApiFailed(
-        "remote CLI mode supports repo list, repo index, repo scope preview, repo status, repo query, repo graph, repo context, repo feature-flags, repo impact, repo report, repo software, and repo view"
+        "remote CLI mode supports repo list, repo index, repo scope preview, repo status, repo query, repo graph, repo context, repo feature-flags, repo impact, repo report, repo diagnostics, repo software, and repo view"
             .to_owned(),
     )
 }
@@ -114,6 +132,9 @@ pub async fn run_with_service(
         return Ok(output);
     }
     match command.action {
+        CliAction::Feedback(command) => {
+            operations::feedback::run(service, command, context, format).await
+        }
         CliAction::Status => {
             let response = service
                 .project_status(context)
@@ -208,6 +229,9 @@ pub async fn run_with_service(
                 &response,
                 format,
             )
+        }
+        CliAction::Research(command) => {
+            super::super::research::run(command, Some(service), context, format).await
         }
         CliAction::Map(command) => map::run_map(command, None, context, format).await,
         CliAction::Repo(command) => repo::run_repo(service, command, context, format).await,

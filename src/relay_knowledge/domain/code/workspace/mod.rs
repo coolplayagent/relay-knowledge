@@ -14,6 +14,8 @@ pub enum CodeMonorepoWorkspaceFormat {
     GoModules,
     /// Rust workspace: `Cargo.toml` with a `[workspace]` section.
     CargoWorkspace,
+    /// Maven reactor rooted at an indexed pom.xml.
+    Maven,
 }
 
 /// A detected monorepo workspace that groups multiple packages under a common root.
@@ -74,7 +76,8 @@ pub struct CodeWorkspacePackageMapping {
     pub ecosystem: String,
     /// Repository identifier the indexed scope belongs to.
     pub repository_id: String,
-    /// Source scope the resolved target lives in (`git_snapshot:<hash>`).
+    /// Source scope the resolved target lives in (`git_snapshot:<hash>` with
+    /// an optional canonical `workspace-v1:<mask>` semantic suffix).
     pub source_scope: String,
     /// Confidence in basis points (0–10 000) that this mapping is correct.
     pub confidence_basis_points: u32,
@@ -112,6 +115,7 @@ impl CodeWorkspaceDetectionConfig {
             CodeMonorepoWorkspaceFormat::Pnpm,
             CodeMonorepoWorkspaceFormat::GoModules,
             CodeMonorepoWorkspaceFormat::CargoWorkspace,
+            CodeMonorepoWorkspaceFormat::Maven,
         ]
     }
 }
@@ -123,4 +127,5 @@ impl Default for CodeWorkspaceDetectionConfig {
 }
 
 #[cfg(test)]
+#[path = "mod_tests.rs"]
 mod mod_tests;

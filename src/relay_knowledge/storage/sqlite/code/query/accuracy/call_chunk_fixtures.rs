@@ -48,6 +48,8 @@ pub(super) fn snapshot_with_resolved_callee_tie() -> CodeIndexSnapshot {
         calls: vec![ambiguous, resolved],
         dependencies: Vec::new(),
         feature_flags: Vec::new(),
+        framework_nodes: Vec::new(),
+        framework_edges: Vec::new(),
         routes: Vec::new(),
         chunks: Vec::new(),
         workspaces: Vec::new(),
@@ -56,19 +58,18 @@ pub(super) fn snapshot_with_resolved_callee_tie() -> CodeIndexSnapshot {
 }
 
 pub(super) fn snapshot_with_many_caller_candidate_ties() -> CodeIndexSnapshot {
-    let mut files = Vec::new();
+    let noise_file_id = "noise-file";
+    let noise_path = "src/exactOwner/noise.py";
+    let mut files = vec![file(
+        noise_file_id,
+        noise_path,
+        "python",
+        CodeParseStatus::Parsed,
+        None,
+    )];
     let mut calls = Vec::new();
     for index in 0..550 {
-        let file_id = format!("noise-file-{index}");
-        let path = format!("src/exactOwner/noise_{index}.py");
-        files.push(file(
-            &file_id,
-            &path,
-            "python",
-            CodeParseStatus::Parsed,
-            None,
-        ));
-        let mut call = call(&format!("noise-call-{index}"), &file_id, &path);
+        let mut call = call(&format!("noise-call-{index}"), noise_file_id, noise_path);
         call.caller_name = Some(format!("noiseCaller{index}"));
         call.callee_name = "TargetCall".to_owned();
         call.target_hint = Some("TargetCall".to_owned());
@@ -111,6 +112,8 @@ pub(super) fn snapshot_with_many_caller_candidate_ties() -> CodeIndexSnapshot {
         calls,
         dependencies: Vec::new(),
         feature_flags: Vec::new(),
+        framework_nodes: Vec::new(),
+        framework_edges: Vec::new(),
         routes: Vec::new(),
         chunks: Vec::new(),
         workspaces: Vec::new(),
@@ -176,6 +179,8 @@ pub(super) fn snapshot_with_same_callee_context_noise() -> CodeIndexSnapshot {
         calls: vec![first_noise, second_noise, exact],
         dependencies: Vec::new(),
         feature_flags: Vec::new(),
+        framework_nodes: Vec::new(),
+        framework_edges: Vec::new(),
         routes: Vec::new(),
         chunks: Vec::new(),
         workspaces: Vec::new(),
@@ -229,6 +234,8 @@ pub(super) fn snapshot_with_call_site_chunk() -> CodeIndexSnapshot {
         calls: vec![call],
         dependencies: Vec::new(),
         feature_flags: Vec::new(),
+        framework_nodes: Vec::new(),
+        framework_edges: Vec::new(),
         routes: Vec::new(),
         chunks: vec![
             RepositoryCodeChunkRecord {
@@ -284,6 +291,8 @@ pub(super) fn snapshot_with_eval_checkpoint_chunk() -> CodeIndexSnapshot {
         calls: Vec::new(),
         dependencies: Vec::new(),
         feature_flags: Vec::new(),
+        framework_nodes: Vec::new(),
+        framework_edges: Vec::new(),
         routes: Vec::new(),
         chunks: vec![chunk(
             "checkpoint-chunk",
@@ -348,6 +357,8 @@ pub(super) fn snapshot_with_cache_interface_chunk_noise() -> CodeIndexSnapshot {
         calls: Vec::new(),
         dependencies: Vec::new(),
         feature_flags: Vec::new(),
+        framework_nodes: Vec::new(),
+        framework_edges: Vec::new(),
         routes: Vec::new(),
         chunks: vec![target, noise],
         workspaces: Vec::new(),
@@ -406,6 +417,8 @@ pub(super) fn snapshot_with_recovery_manifest_chunk_noise() -> CodeIndexSnapshot
         calls: Vec::new(),
         dependencies: Vec::new(),
         feature_flags: Vec::new(),
+        framework_nodes: Vec::new(),
+        framework_edges: Vec::new(),
         routes: Vec::new(),
         chunks: vec![target, noise],
         workspaces: Vec::new(),
@@ -458,6 +471,8 @@ pub(super) fn snapshot_with_related_callee_names() -> CodeIndexSnapshot {
         calls: vec![unrelated, related],
         dependencies: Vec::new(),
         feature_flags: Vec::new(),
+        framework_nodes: Vec::new(),
+        framework_edges: Vec::new(),
         routes: Vec::new(),
         chunks: Vec::new(),
         workspaces: Vec::new(),
