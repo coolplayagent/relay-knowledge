@@ -68,10 +68,11 @@ Before tagging a new release, read the documentation in this order:
    [`docs/en/03-architecture-specs/19-installation-release-and-upgrade.md`](./en/03-architecture-specs/19-installation-release-and-upgrade.md)
    and
    [`docs/zh/03-architecture-specs/19-installation-release-and-upgrade.md`](./zh/03-architecture-specs/19-installation-release-and-upgrade.md).
-4. The 1.2.1 incremental indexing release checks in [English](./en/06-verification/21-incremental-index-release-2026-12-15.md) and [Chinese](./zh/06-verification/21-incremental-index-release-2026-12-15.md).
-5. The 1.2.0 release gate checks in [English](./en/06-verification/20-release-gates-2026-12-15.md) and [Chinese](./zh/06-verification/20-release-gates-2026-12-15.md).
-6. The 1.1.23 documentation checks in [English](./en/06-verification/19-release-documentation-2026-12-15.md) and [Chinese](./zh/06-verification/19-release-documentation-2026-12-15.md).
-7. The earlier documentation and self-iteration record from August 2026 is available in
+4. The 1.2.2 upgrade and rollback checks in [English](./en/06-verification/22-index-upgrade-2026-12-16.md) and [Chinese](./zh/06-verification/22-index-upgrade-2026-12-16.md).
+5. The 1.2.1 incremental indexing release checks in [English](./en/06-verification/21-incremental-index-release-2026-12-15.md) and [Chinese](./zh/06-verification/21-incremental-index-release-2026-12-15.md).
+6. The 1.2.0 release gate checks in [English](./en/06-verification/20-release-gates-2026-12-15.md) and [Chinese](./zh/06-verification/20-release-gates-2026-12-15.md).
+7. The 1.1.23 documentation checks in [English](./en/06-verification/19-release-documentation-2026-12-15.md) and [Chinese](./zh/06-verification/19-release-documentation-2026-12-15.md).
+8. The earlier documentation and self-iteration record from August 2026 is available in
    [`docs/en/06-verification/13-documentation-self-iteration-readiness-2026-08-18.md`](./en/06-verification/13-documentation-self-iteration-readiness-2026-08-18.md)
    and
    [`docs/zh/06-verification/13-documentation-self-iteration-readiness-2026-08-18.md`](./zh/06-verification/13-documentation-self-iteration-readiness-2026-08-18.md).

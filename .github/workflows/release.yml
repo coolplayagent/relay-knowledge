@@ -10,7 +10,7 @@ on:
       dry_run_tag:
         description: Tag-like version to validate without creating a release.
         required: true
-        default: v1.2.1
+        default: v1.2.2
 
 permissions:
   contents: read
@@ -493,29 +493,33 @@ jobs:
           cat > release-notes.md <<'NOTES'
           ## Version ${{ needs.preflight.outputs.version }}
 
-          - With 30 of this project's 2,096 files changed, median indexing time
-            with `--reuse-historical` fell 25.0%, from 25.650 to 19.225 seconds
-            across six paired runs. Applying the delta and rebuilding calls
-            and search documents took 29.7% less time combined.
-          - Index workers check ownership in bounded pages before copying
-            contiguous rows in storage order. Grouping references by file
-            reduces repeated work when rebuilding calls and search documents.
-          - The default indexing strategy stays the same. A full rebuild was
-            faster on a generated repository with half its files changed.
+          - With 30 of this project's 2,096 files changed, median command time
+            using `--reuse-historical` fell from 20.765 seconds on 1.2.1 to 18.765
+            seconds in 12 paired runs (9.6% less). The new build finished sooner
+            in 11 pairs. The combined time to apply changes and rebuild calls and
+            search documents fell 8.9%. Reference grouping took 16.1% less time.
+          - Workers copy large fields in storage order after checking row IDs,
+            reuse stored columns on compatible FTS5 tables and independently
+            verify the final reference groups. Sparse layouts retain logical paging.
+          - The default indexing strategy is unchanged. Small repositories saw
+            mixed results. A full build was faster when 64 of 128 files changed.
 
           ## Upgrade
 
-          Published 1.2.0 indexes need no migration or rebuild. Let active
-          tasks finish, stop writers, back up the database and all shards
-          together, replace the binary and restart the managed service.
-          Check `relay-knowledge version --format json` and
-          `relay-knowledge repo status <alias> --format json`.
-          Before a downgrade, finish or cancel active tasks with the current
-          worker. Older workers cannot resume the new temporary cursors.
-          Stop writers and restore the previous binary and matching backup.
+          Published 1.2.1 indexes need no migration or rebuild. Pause new work,
+          let active tasks finish and stop all writers. Keep the previous binary
+          and back up the database and all shards together. Replace the executable,
+          restart the managed service and check `relay-knowledge version --format json`
+          and `relay-knowledge repo status <alias> --format json`.
+
+          Before returning to 1.2.1, finish active tasks with 1.2.2 and verify
+          `task.state=succeeded` and `checkpoint.state=completed`. The older worker
+          cannot resume new cursors for feature flags, chunks or reference groups.
+          It can move an unfinished task to `dead_letter`. Stop writers and restore
+          the previous binary with its matching backup.
 
           [Release notes](https://coolplayagent.github.io/relay-knowledge/en/releases/${{ needs.preflight.outputs.version }}.html) · [中文发布说明](https://coolplayagent.github.io/relay-knowledge/zh/releases/${{ needs.preflight.outputs.version }}.html) ·
-          [Index measurements and reproduction](https://github.com/coolplayagent/relay-knowledge/blob/${{ needs.preflight.outputs.tag }}/docs/en/05-benchmarks/17-incremental-index-reuse-2026-12-15.md)
+          [Index measurements and reproduction](https://github.com/coolplayagent/relay-knowledge/blob/${{ needs.preflight.outputs.tag }}/docs/en/05-benchmarks/18-incremental-index-read-paths-2026-12-15.md)
 
           ## Install
 

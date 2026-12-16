@@ -4,7 +4,7 @@
 
 This chapter covers the shortest path for getting the local development environment running. Full release, installer, and service-hosting requirements are covered in [Chapter 9: Service Deployment and Resident Operation](09-resident-service.md) and [Installation, Release, and Upgrade](../03-architecture-specs/19-installation-release-and-upgrade.md).
 
-For packaged installations, see the [1.2.1 release notes](../../../pages/en/releases/1.2.1.html). Back up the database and shards together before upgrading and check the expected commit afterward. Published 1.2.0 indexes need no rebuild. Before downgrading, finish or cancel active tasks with the current version because older workers cannot resume the new temporary cursors. For older stores, see the [1.1.23 migration steps](../../../pages/en/releases/1.1.23.html).
+For packaged installations, see the [1.2.2 release notes](../../../pages/en/releases/1.2.2.html). Published 1.2.1 indexes need no rebuild. Pause new work, finish active tasks and stop writes before backing up the database and all shards together. Check the target commit after upgrading. Finish active tasks with 1.2.2 before rolling back because 1.2.1 cannot resume the new cursors. For older stores, see the [1.1.23 migration steps](../../../pages/en/releases/1.1.23.html).
 
 ## 1.1 Prerequisites
 

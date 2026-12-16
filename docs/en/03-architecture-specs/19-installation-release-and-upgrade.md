@@ -2,8 +2,8 @@
 
 [English](../../en/03-architecture-specs/19-installation-release-and-upgrade.md) | [中文](../../zh/03-architecture-specs/19-installation-release-and-upgrade.md)
 
-> Document version: 3.18
-> Date: 2026-10-16
+> Document version: 3.19
+> Date: 2026-12-16
 > Scope: Book 3 architecture and algorithm whitepaper
 
 ## 1. Design Conclusion
@@ -28,6 +28,7 @@ Installation and release are part of product architecture. Stable releases are v
 - Release input validation checks the requested tag against the Cargo manifest and the unique local package in the lockfile, then checks documentation, Linux ABI policy and CLI Skill metadata. A manual dispatch reads the tag from an environment variable and cannot publish. The workflow default tracks the Cargo version. A stable release can proceed directly from a verified main commit after local locked publication validation and the Pages deployment. Push the matching tag at that same commit.
 - After validation, Rust verification and six platform builds run in parallel. Verification keeps formatting, locked Clippy, all-target tests, locked packaging, a single `cargo publish --dry-run --locked` and a clean checkout check. Both Linux and Windows x64 archives feed the CLI Skill build. A stable crate publish waits for all verification, builds and the Skill bundle. GitHub publication requires successful crate publication for stable tags. Only prerelease tags skip the crate. ClawHub follows the GitHub release. The [verification record](../06-verification/20-release-gates-2026-12-15.md) describes the checks.
 - The 1.2.0 Pages workflow uses a distinct artifact name for each run attempt. Upload and deployment share the name. A read-only query of the current run must find one unexpired artifact with that name and the upload step's ID. The visibility check allows five requests of at most ten seconds each and up to fifteen seconds of backoff in total. On failure, investigate and retry. Earlier attempts can retain their artifacts.
+- The [1.2.2 release](../../../pages/en/releases/1.2.2.html) speeds up large field copies and reference group rebuilds. Check the Cargo, CLI Skill and workflow inputs in the [release verification record](../06-verification/22-index-upgrade-2026-12-16.md). Push the release commit to `main`, check both Pages editions and push `v1.2.2` for the same commit. Verify checksums and provenance for six platform archives and the Skill, installation from crates.io and the live release notes.
 - Upgrades from 1.2.1 can use published indexes and resume existing logical cursors. The schema, services, runtime paths and uninstall procedure are unchanged.
 - Before returning to 1.2.1, pause new work, finish any task that is copying feature flags, copying chunks or rebuilding reference groups with the current worker, and keep a consistent backup. Check `task.state=succeeded`, `checkpoint.state=completed` and `repo status` for the expected commit. The exit code alone can miss a failure.
 - If 1.2.1 takes over a new cursor, the task enters `dead_letter` with `checkpoint_invariant`. The previous published scope remains in place and the repository may report stale data. Stop writes, preserve the failed copy and restore a consistent backup from before takeover into a separate directory. Finish the task with a worker that understands its cursor and verify the result. Retrying or switching to a full index can still encounter the old task and checkpoint.

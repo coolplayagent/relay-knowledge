@@ -202,7 +202,7 @@
 
 格式、类型检查、Clippy、文档检查、Web 构建、Shell 冒烟测试和 Chromium 浏览器测试均通过。Rust 通过 4,858 个单元测试、180 个集成测试和 1 个基准测试。另有一个 Git 子进程夹具由父测试调用，单独运行时标为忽略。Miri 通过 17 项。Linux AddressSanitizer 通过 4,858 项单元测试。全目标行覆盖率为 90.96%（166,219 / 182,743）。按 LCOV 行号与 Git 差异取交集，新增及修改的生产代码中，可计量的 424 行覆盖 423 行（99.76%）。增强空前缀和事务回滚断言后，两项相关测试也单独通过了 AddressSanitizer 检查。分组续页端点的行号溢出返回未直接命中。损坏的溢出区间已在进度校验层被拒绝。
 
-[自迭代性能检查](../../../tools/self_iteration/README.zh-CN.md)采用 CI 的三个索引输入，通过 115 项检查和 29 个场景，记录 45 个指标。`code_index_persistence_performance_suite` 的 77 项测试共用时 24.605 秒。新增断言覆盖大字段复制顺序、全文主键读取、空进度不能带分组游标、清单检查点更新失败后整笔回滚并重放、被动回写遭拒后继续重建调用，以及查询索引修复后不重复回写。
+[自迭代性能检查](https://github.com/coolplayagent/relay-knowledge/blob/v1.2.2/tools/self_iteration/README.zh-CN.md)采用 CI 的三个索引输入，通过 115 项检查和 29 个场景，记录 45 个指标。`code_index_persistence_performance_suite` 的 77 项测试共用时 24.605 秒。新增断言覆盖大字段复制顺序、全文主键读取、空进度不能带分组游标、清单检查点更新失败后整笔回滚并重放、被动回写遭拒后继续重建调用，以及查询索引修复后不重复回写。
 
 ## 恢复与回退
 
@@ -227,7 +227,7 @@
 
 ## 复现方法
 
-测量日期按 UTC 记录。以 `v1.2.1`（`c70714a40e4ca063de8ce25ec5cef0a3cc72544f`）为基线。两版均使用 Rust 1.99.0、项目随附的 SQLite 和 `cargo build --locked --release --bin relay-knowledge`。共享主机运行 Linux x86-64，处理器为 Intel Core Ultra 9 285H，计时命令限定在 CPU 0 到 5。语义与向量后端均为 `local`。
+测量日期按 UTC 记录。本次构建对应产品提交 `bc8c8843669917f84d3ba8e3360b7a953cd3c2cc`，测量在版本号更新为 1.2.2 之前完成。以 `v1.2.1`（`c70714a40e4ca063de8ce25ec5cef0a3cc72544f`）为基线。两版均使用 Rust 1.99.0、项目随附的 SQLite 和 `cargo build --locked --release --bin relay-knowledge`。共享主机运行 Linux x86-64，处理器为 Intel Core Ultra 9 285H，计时命令限定在 CPU 0 到 5。语义与向量后端均为 `local`。
 
 复测共计 200 次命令，包含主对照 104 次、仅数据库文件未驻留的 16 次和交替顺序的 80 次。下文独立采样、诊断试验和此前的测量均单独统计。
 

@@ -1,0 +1,76 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <meta name="description" content="1.2.2 加快了增量索引中的历史数据复制和引用分组重建。已发布的 1.2.1 索引无需迁移或重建。" />
+    <link rel="stylesheet" href="../../assets/styles.css" />
+    <title>relay-knowledge 1.2.2 发布说明</title>
+  </head>
+  <body>
+    <header class="topbar">
+      <a class="brand" href="../">relay-knowledge</a>
+      <nav aria-label="页面导航">
+        <a href="../">中文文档</a>
+        <a href="../../en/releases/1.2.2.html">English</a>
+        <a href="https://github.com/coolplayagent/relay-knowledge/releases/tag/v1.2.2">GitHub Release</a>
+      </nav>
+    </header>
+    <main class="page release-note">
+      <section class="section">
+        <h1>relay-knowledge 1.2.2 发布说明</h1>
+        <p>1.2.2 加快了增量索引中的历史数据复制和引用分组重建。已发布的 1.2.1 索引无需迁移或重建。</p>
+        <p><time datetime="2026-12-16">2026 年 12 月 16 日</time></p>
+        <p class="links">
+          <a href="https://github.com/coolplayagent/relay-knowledge/releases/tag/v1.2.2">发布与下载</a>
+          <a href="https://crates.io/crates/relay-knowledge/1.2.2">crates.io</a>
+          <a href="https://github.com/coolplayagent/relay-knowledge/releases/download/v1.2.2/checksums.txt">Checksums</a>
+        </p>
+      </section>
+      <section class="section">
+        <h2>增量更新节省了多少时间</h2>
+        <p>在本项目的 2,096 个文件中改动 30 个，每次从同一份历史库的副本开始。使用 <code>--reuse-historical</code> 时，命令耗时中位数从 1.2.1 的 20.765 秒降至 18.765 秒，缩短 9.6%。12 组配对测试中有 11 组更快。</p>
+        <ul>
+          <li>历史校验、复制和变更写入的中位数从 8.036 秒降至 7.284 秒。</li>
+          <li>每次再加上调用边和检索重建耗时，合计中位数从 15.003 秒降至 13.665 秒，缩短 8.9%。</li>
+          <li>单独计时的引用分组从 2.956 秒降至 2.481 秒，缩短 16.1%。</li>
+        </ul>
+        <p>工作进程分批校验行号，连续时按存储顺序复制功能开关摘录和代码块正文。全文表布局匹配时，直接复用已存字段。引用合并后再独立校验分组区间。行号有空洞或预算不足时仍按逻辑键分页。</p>
+      </section>
+      <section class="section">
+        <h2>何时复用历史索引</h2>
+        <p>同一仓库已有历史快照且改动较少时，可以显式复用。请将 <code>code</code> 换成已注册的仓库别名，将 <code>HEAD</code> 换成目标提交或分支。</p>
+        <pre><code class="language-bash">relay-knowledge repo index code --ref HEAD --reuse-historical --format json</code></pre>
+        <p>默认策略仍是全量构建。小仓库的结果有波动。在 128 个文件中改动 64 个的测试中，全量构建快于复用历史。长时间持有读事务时，SQLite 日志仍可能增长。</p>
+      </section>
+      <section class="section">
+        <h2>安装、升级与回滚</h2>
+        <p class="notice">先暂停新任务，等待活动任务完成。停止托管服务和其他写入进程，保留旧程序，同时备份主库和全部分片。远程部署先升级服务端，再升级客户端。</p>
+        <p>安装已验证的压缩包或使用 Cargo。重启服务后检查版本和仓库状态。请将 <code>code</code> 替换为已注册的仓库别名。</p>
+        <pre><code class="language-bash">cargo install relay-knowledge --version 1.2.2 --locked
+relay-knowledge version --format json
+relay-knowledge service doctor --format json
+relay-knowledge repo status code --format json</code></pre>
+        <p>数据库结构、服务目录和卸载方式保持不变。较早版本请参阅 <a href="./1.1.23.html">1.1.23 迁移说明</a>。</p>
+        <p><strong>回退到 1.2.1 前，请用 1.2.2 完成活动任务。</strong> 在索引回执中核对 <code>task.state=succeeded</code> 和 <code>checkpoint.state=completed</code>，并检查仓库的目标提交。1.2.1 无法接续功能开关、代码块和引用分组的新游标，接管时任务会进入 <code>dead_letter</code>。停止写入后恢复旧版程序和配套备份，切勿手工修改检查点。</p>
+      </section>
+      <section class="section">
+        <h2>发布产物和验证</h2>
+        <p>支持 Linux x64 和 ARM64（glibc 2.28 基线）、macOS Intel 和 Apple Silicon、Windows x64 和 ARM64。Windows ARM64 使用交叉编译。<code>relay-knowledge-cli-skill-v1.2.2.tar.gz</code> 包含 Linux x64 和 Windows x64 二进制、说明及 Schema。</p>
+        <p>在下载目录中核对选定的压缩包。下面以 Linux x64 为例。</p>
+        <pre><code class="language-bash">archive=relay-knowledge-v1.2.2-x86_64-unknown-linux-gnu.tar.gz
+awk -v f="$archive" '$2 == f' checksums.txt | sha256sum --check -
+gh attestation verify "$archive" -R coolplayagent/relay-knowledge --source-ref refs/tags/v1.2.2</code></pre>
+      </section>
+      <section class="section">
+        <h2>进一步阅读</h2>
+        <div class="link-grid">
+          <a href="https://github.com/coolplayagent/relay-knowledge/blob/v1.2.2/docs/zh/05-benchmarks/18-incremental-index-read-paths-2026-12-15.md">配对测试数据与复现步骤</a>
+          <a href="https://github.com/coolplayagent/relay-knowledge/blob/v1.2.2/docs/zh/06-verification/22-index-upgrade-2026-12-16.md">发布验证记录</a>
+          <a href="https://github.com/coolplayagent/relay-knowledge/blob/v1.2.2/docs/zh/03-architecture-specs/19-installation-release-and-upgrade.md">安装、发布与升级</a>
+          <a href="./1.2.1.html">上个版本的发布说明</a>
+        </div>
+      </section>
+    </main>
+  </body>
+</html>

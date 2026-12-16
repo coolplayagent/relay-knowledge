@@ -2,8 +2,8 @@
 
 [中文](../../zh/03-architecture-specs/19-installation-release-and-upgrade.md) | [English](../../en/03-architecture-specs/19-installation-release-and-upgrade.md)
 
-> 文档版本: 3.18
-> 编制日期: 2026-10-16
+> 文档版本: 3.19
+> 编制日期: 2026-12-16
 > 适用范围: 第三卷架构与算法白皮书
 
 ## 1. 设计结论
@@ -28,6 +28,7 @@
 - 发布预检核对请求标签、Cargo 清单与锁文件中唯一的本地包，再校验文档、Linux ABI 策略和 CLI Skill 元数据。手动触发时从环境变量读取标签，禁止发布，默认标签随 Cargo 版本更新。本地锁定发布预演和 Pages 部署通过后，可在已验证的 main 提交上直接推送匹配的版本标签。
 - 预检通过后，Rust 验证与六个平台构建并行执行。验证保留格式、锁定 Clippy、所有目标的测试、锁定打包、一次 `cargo publish --dry-run --locked` 和工作区检查。Linux 与 Windows x64 产物用于生成 CLI Skill 包。正式版必须等待验证、构建和 Skill 打包全部成功，才能发布 crate。正式版的 GitHub 发布要求 crate 发布成功，仅预发布标签可跳过 crate。ClawHub 在 GitHub 发布成功后执行。详见[验证记录](../06-verification/20-release-gates-2026-12-15.md)。
 - 1.2.0 的 Pages 工作流为每次运行尝试分配独立的产物名称。上传和部署使用同一名称，部署前以只读权限查询本次运行的产物，要求名称唯一、ID 与上传输出相符且未过期。元数据暂时不可见时最多查询五次，每次限时十秒，退避累计十五秒。验证失败应修复问题后重试，保留旧尝试的产物。
+- [1.2.2 发布版](../../../pages/zh/releases/1.2.2.html)加快了大字段复制和引用分组重建。按[发布验证记录](../06-verification/22-index-upgrade-2026-12-16.md)核对 Cargo、CLI Skill 和工作流输入。将发布提交推送到 `main` 并核对双语 Pages 后，向同一提交推送 `v1.2.2` 标签。验证六个平台包与 Skill 的校验和及构建证明、crates.io 安装和线上发布说明。
 - 从 1.2.1 升级可直接使用已发布索引，并能接管原有的逻辑键游标。数据库结构、服务、运行时目录和卸载流程均保持不变。
 - 回退到 1.2.1 前，先停止接收新任务，用当前版本完成正在复制功能开关、复制代码块或重建引用分组的任务，并留存一致性备份。核对 `task.state=succeeded`、`checkpoint.state=completed` 和预期提交的 `repo status`。只检查进程退出码可能漏掉失败。
 - 如果 1.2.1 已接管新游标，任务会以 `checkpoint_invariant` 进入 `dead_letter`。上一次发布的作用域仍在，仓库可能标为过期。此时应停止写入，保留故障副本，在隔离目录恢复接管前的一致性备份，用支持该游标的版本完成任务并复核结果。直接重试或切换为全量索引可能仍遇到旧任务和检查点。

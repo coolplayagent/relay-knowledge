@@ -202,7 +202,7 @@ We measured each reported option four times. Inserting 32 rows at a time through
 
 Formatting, type checking, Clippy, documentation checks, the Web build, the shell smoke test and Chromium browser test passed. The Rust run passed 4,858 unit tests, 180 integration tests and one benchmark. A Git subprocess fixture marked ignored for standalone execution runs inside its parent tests. All 17 Miri checks passed. Linux AddressSanitizer passed 4,858 unit tests. Line coverage across all targets was 90.96% (166,219 of 182,743). Intersecting LCOV lines with the Git diff, including new production files, gave 423 covered lines out of 424 measurable lines added or modified (99.76%). The two tests with additional empty-prefix and rollback assertions also passed a separate AddressSanitizer run. The one uncovered line propagates rowid overflow from a group endpoint calculation. The progress validator rejected the corrupted interval before reaching that line.
 
-The [self-iteration performance run](../../../tools/self_iteration/README.md) used the three indexing fixtures from CI. It passed 115 checks and 29 cases and recorded 45 metrics. All 77 tests in `code_index_persistence_performance_suite` completed in 24.605 seconds. The added assertions cover the order of large field copies, primary key reads for stored full-text fields, rejection of a group cursor on an empty prefix, rollback and replay after a failed manifest checkpoint update, continued call rebuilding after a refused passive checkpoint and prevention of a second checkpoint request after query index repair.
+The [self-iteration performance run](https://github.com/coolplayagent/relay-knowledge/blob/v1.2.2/tools/self_iteration/README.md) used the three indexing fixtures from CI. It passed 115 checks and 29 cases and recorded 45 metrics. All 77 tests in `code_index_persistence_performance_suite` completed in 24.605 seconds. The added assertions cover the order of large field copies, primary key reads for stored full-text fields, rejection of a group cursor on an empty prefix, rollback and replay after a failed manifest checkpoint update, continued call rebuilding after a refused passive checkpoint and prevention of a second checkpoint request after query index repair.
 
 ## Recovery and rollback
 
@@ -227,7 +227,7 @@ All eight resumptions and both uninterrupted runs matched the 1.2.1 baseline. Th
 
 ## Reproduction
 
-Dates use UTC. The baseline was `v1.2.1` at `c70714a40e4ca063de8ce25ec5cef0a3cc72544f`. Both binaries used Rust 1.99.0, bundled SQLite and `cargo build --locked --release --bin relay-knowledge`. We used CPUs 0 through 5 on a shared Linux x86-64 host with an Intel Core Ultra 9 285H. Both the semantic and vector backends were `local`.
+Dates use UTC. The measured candidate corresponds to product commit `bc8c8843669917f84d3ba8e3360b7a953cd3c2cc`, before the version was updated to 1.2.2. The baseline was `v1.2.1` at `c70714a40e4ca063de8ce25ec5cef0a3cc72544f`. Both binaries used Rust 1.99.0, bundled SQLite and `cargo build --locked --release --bin relay-knowledge`. We used CPUs 0 through 5 on a shared Linux x86-64 host with an Intel Core Ultra 9 285H. Both the semantic and vector backends were `local`.
 
 The comparison includes 200 commands across both binaries. The main series used 104 commands, the series with database pages evicted used 16 and the balanced repeat used 80. Checkpoint sampling, diagnostic experiments and the earlier series are reported separately.
 

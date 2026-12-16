@@ -53,11 +53,13 @@ Proxies accept `host:port`; invalid values produce a diagnostic warning and fall
 
 ## Installing Releases
 
-Version 1.2.1 speeds up incremental indexing with `--reuse-historical`.
-Median command time fell by 25.0% in [six paired runs](https://github.com/coolplayagent/relay-knowledge/blob/v1.2.1/docs/en/05-benchmarks/17-incremental-index-reuse-2026-12-15.md)
-with 30 of this project's 2,096 files changed. Published 1.2.0 indexes remain usable.
-Back up the database and all shards together. Before downgrading, finish or cancel
-active tasks with the current version. See the [1.2.1 release notes](https://coolplayagent.github.io/relay-knowledge/en/releases/1.2.1.html).
+Version 1.2.2 reduces the cost of copying historical data and rebuilding
+reference groups. When 30 of this project's 2,096 files changed, median
+indexing time with `--reuse-historical` fell from 20.765 to 18.765 seconds
+compared with 1.2.1 ([12 paired runs](https://github.com/coolplayagent/relay-knowledge/blob/v1.2.2/docs/en/05-benchmarks/18-incremental-index-read-paths-2026-12-15.md), 9.6% less).
+Published 1.2.1 indexes need no rebuild. Back up the database and all shards
+together before upgrading. Finish active tasks with 1.2.2 before downgrading.
+See the [1.2.2 release notes](https://coolplayagent.github.io/relay-knowledge/en/releases/1.2.2.html).
 
 [GitHub Releases](https://github.com/coolplayagent/relay-knowledge/releases)
 provide prebuilt archives for Linux x64/ARM64, macOS Intel/Apple Silicon, and
@@ -313,7 +315,7 @@ files stay below 1,000 lines are mandatory in
 
 ### Self-Iteration Harness
 
-The [Rust evaluation harness](https://github.com/coolplayagent/relay-knowledge/blob/v1.2.1/tools/self_iteration/README.md) is a separate package in the source repository. Run these commands from a checkout.
+The [Rust evaluation harness](https://github.com/coolplayagent/relay-knowledge/blob/v1.2.2/tools/self_iteration/README.md) is a separate package in the source repository. Run these commands from a checkout.
 
 ```bash
 ./self-iterate.sh
