@@ -67,6 +67,7 @@ fn admitted_search_range_bulk_copies_exact_metadata_owners_and_skips_affected_pa
         &transaction,
         &current,
         super::super::search_bulk::AdmittedRange {
+            documents: page.documents,
             end: super::super::search_bulk::Range::Keys(&last.document_kind, &last.record_id),
             row_count: page.row_count,
             excluded_count: page.excluded_count,
@@ -113,6 +114,7 @@ fn maximum_search_rowid_rejects_bulk_clone_before_any_target_owner_is_added() {
         &transaction,
         &current,
         super::super::search_bulk::AdmittedRange {
+            documents: page.documents,
             end: super::super::search_bulk::Range::Keys(&last.document_kind, &last.record_id),
             row_count: page.row_count,
             excluded_count: page.excluded_count,
@@ -254,6 +256,7 @@ fn code_index_persistence_performance_suite_clone_checks_every_owner_and_defers_
             &tx,
             &current,
             super::super::search_bulk::AdmittedRange {
+                documents: page.documents,
                 end: super::super::search_bulk::Range::Keys(&last.document_kind, &last.record_id),
                 row_count: page.row_count,
                 excluded_count: page.excluded_count,
@@ -364,7 +367,10 @@ fn code_index_persistence_performance_suite_clone_canonical_check_seeks_only_adm
         )
         .unwrap();
     let mut statement = connection
-        .prepare(&super::canonical_reference_sql(false))
+        .prepare(&super::canonical_reference_sql(
+            super::SearchRows::Virtual,
+            false,
+        ))
         .unwrap();
     let count = statement
         .query_row(params!["base", 514, 513], |row| row.get::<_, usize>(0))
@@ -422,6 +428,7 @@ fn staged_legacy_groups_keep_their_fts_owners_on_first_and_continuation_pages() 
                 &tx,
                 &current,
                 super::super::search_bulk::AdmittedRange {
+                    documents: page.documents,
                     end: super::super::search_bulk::Range::Keys(
                         &last.document_kind,
                         &last.record_id,

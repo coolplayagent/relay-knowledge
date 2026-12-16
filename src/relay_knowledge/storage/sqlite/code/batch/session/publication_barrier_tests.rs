@@ -23,6 +23,8 @@ const LEASE_OWNER: &str = "publication-barrier-worker";
 mod business_projection_tests;
 #[path = "ownership_publication_tests.rs"]
 mod ownership_publication_tests;
+#[path = "reference_wal_tests.rs"]
+mod reference_wal_tests;
 
 #[tokio::test]
 async fn active_scope_reference_search_rebuild_rejects_nonempty_owner_without_mutation() {

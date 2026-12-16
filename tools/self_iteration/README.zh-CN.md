@@ -299,6 +299,10 @@ tools/self_iteration/target/debug/relay-knowledge-self-iterate evaluate \
 - `clone_clusters_scrambled_dense_pages` 保持行号连续，在 520 条路径间交替写入引用并反转文件内字节顺序。写出的引用只允许在已准入页之间重新开始排序。
 - `clone_streams_owned_fts_intervals` 要求复合键续页用不到 10,000 步 SQLite 虚拟机指令读取最后 7 个归属，随后核对混合文档页中的全文匹配与精确归属。
 - `discovery_seeks_both_rowid_bounds` 检查准入和聚合计划都使用行号双边界。`discovery_merges_only_split_file_groups` 让最后一条引用降低首页某组的最小 ID。回滚并重放后，33,281 条引用只触发一次合并，得到 520 个规范全文文档与相同数量的归属。
+- `clone_keeps_large_bodies_in_storage_order` 反转功能开关和代码块的逻辑 ID。连续区间必须按行号复制，存在空洞时必须退回逻辑键。两者都要保留 UTF-8 正文和配置绑定，并排除受影响的路径。
+- `reads_exact_stored_columns_by_primary_key` 对比 4,096 条检索文档的六列内容，要求末页按主键定位，且无全表扫描和排序。`clone_streams_owned_fts_intervals` 和 `call_projection_streams_pages_with_exact_owners` 还通过 SQL 跟踪确认实际复制和调用文档归属登记走了这条读取路径。
+- `builds_dense_groups_in_file_order_after_replay` 生成 33,281 个不同分组。校验页回滚并重放后，构建必须按文件顺序读取，检查续页锚点，并为每个分组写入一对文档和元数据。空前缀即使带有分组 ID 也不能续页。
+- `checkpoints_large_increments_after_commit` 覆盖小增量、大型全量和大型增量。仅大型增量会在清单提交后对主库尝试一次被动回写。测试先让清单写入后的检查点更新失败，验证事务整体回滚、未请求回写，且能从原进度重放。即使 SQLite 拒绝回写，清单仍然有效，调用重建能按原检查点继续。测试还在提交后删除一个查询索引，验证修复后返回同一阶段不会发出第二次回写请求。
 
 `code_index_persistence_performance_suite_fenced_pages_share_one_immutable_delta` 检查连续 128 个分页请求是否共享同一份只读快照与摘要，核对摘要与旧版逐字节序列化一致，并验证旧存储接口仍收到租约。接管测试还会在同一提交下替换一个文本块，要求拒绝续写且游标和已写行数不变。
 

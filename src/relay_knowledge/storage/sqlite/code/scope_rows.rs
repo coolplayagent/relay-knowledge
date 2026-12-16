@@ -35,6 +35,11 @@ pub(super) const REFERENCES: Source = Source {
     key: "reference_id",
 };
 
+pub(super) const REFERENCE_GROUPS: Source = Source {
+    table: "code_repository_reference_search_groups",
+    key: "group_id",
+};
+
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) enum Cursor {

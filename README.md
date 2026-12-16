@@ -220,9 +220,10 @@ search. Reuse, queued work and recovered receipts can omit timings. See the
 
 The [historical reuse comparison](docs/en/05-benchmarks/17-incremental-index-reuse-2026-12-15.md)
 also measures `incremental_apply`, which includes base validation, copying
-and delta writes. Storage-order paging reuses existing
-progress columns. Drain tasks using the new cursors before a downgrade as
-described in the [upgrade and rollback guide](docs/en/03-architecture-specs/19-installation-release-and-upgrade.md).
+and delta writes. The [follow-up measurements](docs/en/05-benchmarks/18-incremental-index-read-paths-2026-12-15.md)
+separate the costs of copying facts, copying full-text documents and building
+reference groups. Storage-order paging reuses existing progress columns.
+Before returning to 1.2.1, finish tasks using the new cursors and back up the index as described in the [upgrade and rollback guide](docs/en/03-architecture-specs/19-installation-release-and-upgrade.md).
 
 For an inherent Rust method, use `repo query repository --kind definition --query 'lang:rust Cache::new' --ref "$commit" --format json`. Inspect the
 method's file and `type_owner` state independently of any calling edge.

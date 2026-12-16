@@ -115,43 +115,34 @@ pub(super) const DISCOVERY_SCAN_AFTER: &str = "SELECT reference.rowid,
      WHERE reference.source_scope = ?1 AND reference.reference_id > ?2
      ORDER BY reference.reference_id LIMIT ?3";
 
-pub(super) const BUILD_SCAN_FIRST: &str = "SELECT search_group.rowid,
-         length(CAST(search_group.group_id AS BLOB)),
-         length(CAST(search_group.source_scope AS BLOB))
-         + length(CAST('reference' AS BLOB))
-         + length(CAST(search_group.group_id AS BLOB))
-         + length(CAST(search_group.path AS BLOB))
-         + length(CAST(search_group.language_id AS BLOB))
-         + 4 * (length(CAST(search_group.name AS BLOB)) + 1
-             + length(CAST(search_group.kind AS BLOB)) + 1
-             + length(CAST(search_group.target_hint AS BLOB)) + 1
-             + length(CAST(search_group.path AS BLOB)))
-         + length(CAST(search_group.source_scope AS BLOB))
-         + length(CAST('reference' AS BLOB))
-         + length(CAST(search_group.group_id AS BLOB))
-         + length(CAST(search_group.path AS BLOB)) + 108
-     FROM code_repository_reference_search_groups search_group
-     WHERE search_group.source_scope = ?1
-     ORDER BY search_group.group_id LIMIT ?2";
+// The group ID, scope, kind and path are stored in both the FTS row and
+// its owner. Keep the existing fourfold bound for the canonical content.
+macro_rules! build_scan {
+    ($range:literal) => {
+        concat!(
+            "SELECT search_group.rowid, octet_length(search_group.group_id),
+             2 * (octet_length(search_group.source_scope) + octet_length('reference')
+                + octet_length(search_group.group_id) + octet_length(search_group.path))
+             + octet_length(search_group.language_id)
+             + 4 * (octet_length(search_group.name) + octet_length(search_group.kind)
+                  + octet_length(search_group.target_hint) + octet_length(search_group.path) + 3)
+             + 108
+         FROM code_repository_reference_search_groups search_group ",
+            $range
+        )
+    };
+}
 
-pub(super) const BUILD_SCAN_AFTER: &str = "SELECT search_group.rowid,
-         length(CAST(search_group.group_id AS BLOB)),
-         length(CAST(search_group.source_scope AS BLOB))
-         + length(CAST('reference' AS BLOB))
-         + length(CAST(search_group.group_id AS BLOB))
-         + length(CAST(search_group.path AS BLOB))
-         + length(CAST(search_group.language_id AS BLOB))
-         + 4 * (length(CAST(search_group.name AS BLOB)) + 1
-             + length(CAST(search_group.kind AS BLOB)) + 1
-             + length(CAST(search_group.target_hint AS BLOB)) + 1
-             + length(CAST(search_group.path AS BLOB)))
-         + length(CAST(search_group.source_scope AS BLOB))
-         + length(CAST('reference' AS BLOB))
-         + length(CAST(search_group.group_id AS BLOB))
-         + length(CAST(search_group.path AS BLOB)) + 108
-     FROM code_repository_reference_search_groups search_group
-     WHERE search_group.source_scope = ?1 AND search_group.group_id > ?2
-     ORDER BY search_group.group_id LIMIT ?3";
+pub(super) const BUILD_SCAN_FIRST: &str =
+    build_scan!("WHERE search_group.source_scope = ?1 ORDER BY search_group.group_id LIMIT ?2");
+pub(super) const BUILD_SCAN_AFTER: &str = build_scan!(
+    "WHERE search_group.source_scope = ?1 AND search_group.group_id > ?2
+     ORDER BY search_group.group_id LIMIT ?3"
+);
+pub(super) const BUILD_SCAN_ROWS: &str = build_scan!(
+    "NOT INDEXED WHERE search_group.source_scope = ?1
+     AND search_group.rowid BETWEEN ?2 AND ?3 ORDER BY search_group.rowid"
+);
 
 pub(super) const CLEANUP_FETCH_CURSOR: &str = "SELECT record_id
      FROM code_repository_search_metadata
@@ -234,7 +225,10 @@ pub(super) const DISCOVERY_UPSERT_AFTER: &str =
                                  THEN occurrence_count + excluded.occurrence_count END
      RETURNING group_id > ?2";
 
-pub(super) const BUILD_INSERT_SEARCH_FIRST: &str = "INSERT INTO code_repository_search (
+macro_rules! build_insert {
+    ($range:literal) => {
+        concat!(
+            "INSERT INTO code_repository_search (
          source_scope, document_kind, record_id, path, language_id, content
      )
      SELECT source_scope, 'reference', group_id, path, language_id,
@@ -249,32 +243,18 @@ pub(super) const BUILD_INSERT_SEARCH_FIRST: &str = "INSERT INTO code_repository_
                      AND trim(target_hint) = '' THEN path
                     ELSE ' ' || path END
      FROM code_repository_reference_search_groups
-     WHERE source_scope = ?1 AND group_id <= ?2 ORDER BY group_id";
-pub(super) const BUILD_INSERT_SEARCH_AFTER: &str = "INSERT INTO code_repository_search (
-         source_scope, document_kind, record_id, path, language_id, content
-     )
-     SELECT source_scope, 'reference', group_id, path, language_id,
-            CASE WHEN trim(name) = '' THEN '' ELSE name END
-            || CASE WHEN trim(kind) = '' THEN ''
-                    WHEN trim(name) = '' THEN kind ELSE ' ' || kind END
-            || CASE WHEN trim(target_hint) = '' THEN ''
-                    WHEN trim(name) = '' AND trim(kind) = '' THEN target_hint
-                    ELSE ' ' || target_hint END
-            || CASE WHEN trim(path) = '' THEN ''
-                    WHEN trim(name) = '' AND trim(kind) = ''
-                     AND trim(target_hint) = '' THEN path
-                    ELSE ' ' || path END
-     FROM code_repository_reference_search_groups
-     WHERE source_scope = ?1 AND group_id > ?2 AND group_id <= ?3 ORDER BY group_id";
-pub(super) const BUILD_INTERVAL_COUNT: &str = "SELECT COUNT(*)
-     FROM code_repository_search
-     WHERE rowid > ?1 AND rowid <= ?2";
-pub(super) const BUILD_INSERT_METADATA: &str = "INSERT INTO code_repository_search_metadata (
-         source_scope, document_kind, record_id, path, search_rowid
-     )
-     SELECT source_scope, document_kind, record_id, path, rowid
-     FROM code_repository_search
-     WHERE rowid > ?1 AND rowid <= ?2 AND source_scope = ?3";
+     ",
+            $range
+        )
+    };
+}
+
+pub(super) const BUILD_INSERT_SEARCH_FIRST: &str =
+    build_insert!("WHERE source_scope = ?1 AND group_id <= ?2 ORDER BY group_id");
+pub(super) const BUILD_INSERT_SEARCH_AFTER: &str =
+    build_insert!("WHERE source_scope = ?1 AND group_id > ?2 AND group_id <= ?3 ORDER BY group_id");
+pub(super) const BUILD_INSERT_SEARCH_ROWS: &str =
+    build_insert!("NOT INDEXED WHERE source_scope = ?1 AND rowid BETWEEN ?2 AND ?3 ORDER BY rowid");
 
 // The scope proof guarantees local rowids but admission still checks every
 // position and charges the same payload, language and cursor as a key page.

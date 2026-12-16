@@ -276,17 +276,22 @@ const _: [(); crate::domain::CODE_QUERY_INDEX_PLAN_UNIT_COUNT] = [(); SEARCH_QUE
 #[path = "search_schema_tests.rs"]
 mod tests;
 
-pub(super) fn initialize_search_schema(connection: &Connection) -> Result<(), StorageError> {
-    connection.execute_batch(
-        "
-        CREATE VIRTUAL TABLE IF NOT EXISTS code_repository_search USING fts5(
+// The normal-content layout and the column order are also the contract for
+// reading stored FTS5 rows during indexing. Keep a single definition of both.
+pub(in crate::storage::sqlite::code) const SEARCH_TABLE_DEFINITION: &str =
+    "code_repository_search USING fts5(
             source_scope UNINDEXED,
             document_kind UNINDEXED,
             record_id UNINDEXED,
             path UNINDEXED,
             language_id UNINDEXED,
             content
-        );
+        )";
+
+pub(super) fn initialize_search_schema(connection: &Connection) -> Result<(), StorageError> {
+    connection.execute_batch(&format!(
+        "
+        CREATE VIRTUAL TABLE IF NOT EXISTS {SEARCH_TABLE_DEFINITION};
 
         CREATE TABLE IF NOT EXISTS code_repository_search_metadata (
             source_scope TEXT NOT NULL,
@@ -300,7 +305,7 @@ pub(super) fn initialize_search_schema(connection: &Connection) -> Result<(), St
         CREATE INDEX IF NOT EXISTS code_repository_scopes_lookup
             ON code_repository_scopes(repository_id, resolved_commit_sha, path_filters_json, language_filters_json);
         ",
-    )?;
+    ))?;
     Ok(())
 }
 

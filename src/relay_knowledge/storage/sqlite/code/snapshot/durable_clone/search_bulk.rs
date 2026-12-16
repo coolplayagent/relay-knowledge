@@ -1,10 +1,36 @@
 //! Bulk copy for one byte-admitted metadata key range.
 
-use rusqlite::{ToSql, Transaction, params, params_from_iter};
+use rusqlite::{ToSql, Transaction, params_from_iter};
 
-use crate::storage::StorageError;
+use crate::storage::{
+    StorageError,
+    sqlite::code::search::{SearchRows, require_consecutive_search_rowids},
+};
 
 use super::{clone_capacity_error, progress};
+
+// With dense metadata, stream the proven FTS interval and seek its
+// owner by rowid. A missing row leaves a gap that Window::finish rejects.
+// In key order the LEFT JOIN must expose missing owners to admission.
+pub(super) fn owner_join(documents: SearchRows, dense: bool) -> String {
+    let source = documents.source();
+    if dense {
+        format!(
+            "{source} search CROSS JOIN code_repository_search_metadata metadata NOT INDEXED
+                 ON metadata.rowid = search.rowid"
+        )
+    } else {
+        format!(
+            "code_repository_search_metadata metadata LEFT JOIN {source} search
+                 ON search.rowid = metadata.search_rowid"
+        )
+    }
+}
+
+pub(super) const EXACT_OWNER: &str = "search.rowid = metadata.search_rowid
+     AND search.source_scope = metadata.source_scope
+     AND search.document_kind = metadata.document_kind
+     AND search.record_id = metadata.record_id AND search.path = metadata.path";
 
 pub(super) enum Range<'a> {
     Keys(&'a str, &'a str),
@@ -12,6 +38,7 @@ pub(super) enum Range<'a> {
 }
 
 pub(super) struct AdmittedRange<'a> {
+    pub(super) documents: SearchRows,
     pub(super) end: Range<'a>,
     pub(super) row_count: usize,
     pub(super) excluded_count: usize,
@@ -29,7 +56,7 @@ pub(super) fn copy(
     if expected == 0 {
         return Ok(0);
     }
-    super::super::super::search::require_consecutive_search_rowids(transaction, expected)?;
+    require_consecutive_search_rowids(transaction, expected)?;
     let mut values: Vec<&dyn ToSql> = vec![
         &current.base_scope,
         &current.source_scope,
@@ -39,8 +66,11 @@ pub(super) fn copy(
         Range::Rows(first, last) => {
             values.push(first);
             values.push(last);
-            ("code_repository_search source CROSS JOIN code_repository_search_metadata metadata NOT INDEXED
-                  ON metadata.rowid = source.rowid", "source.rowid BETWEEN ?4 AND ?5", "source.rowid")
+            (
+                owner_join(range.documents, true),
+                "search.rowid BETWEEN ?4 AND ?5",
+                "search.rowid",
+            )
         }
         Range::Keys(last_kind, last_record_id) => {
             values.push(last_kind);
@@ -56,8 +86,7 @@ pub(super) fn copy(
                 "(metadata.document_kind, metadata.record_id) <= (?4, ?5)"
             };
             (
-                "code_repository_search_metadata metadata JOIN code_repository_search source
-                  ON source.rowid = metadata.search_rowid",
+                owner_join(range.documents, false),
                 bounds,
                 "metadata.document_kind, metadata.record_id",
             )
@@ -68,12 +97,10 @@ pub(super) fn copy(
              source_scope, document_kind, record_id, path, language_id, content
          )
          SELECT ?2, metadata.document_kind, metadata.record_id, metadata.path,
-                source.language_id, source.content
+                search.language_id, search.content
          FROM {from}
          WHERE metadata.source_scope = ?1 AND {bounds}
-           AND source.rowid = metadata.search_rowid AND source.source_scope = metadata.source_scope
-           AND source.document_kind = metadata.document_kind
-           AND source.record_id = metadata.record_id AND source.path = metadata.path
+           AND {EXACT_OWNER}
            AND metadata.document_kind NOT IN ('call', 'import')
            AND (metadata.document_kind <> 'reference' OR ?3 > 0)
            AND NOT EXISTS (
@@ -83,30 +110,8 @@ pub(super) fn copy(
          ORDER BY {order}"
     ))?;
     let copied = copy.execute(params_from_iter(values))?;
-    if copied != expected {
-        return Err(StorageError::Invariant(format!(
-            "incremental clone search range copied {copied} owners from {expected} admitted owners"
-        )));
-    }
-    let last_rowid = transaction.last_insert_rowid();
-    let copied_i64 =
-        i64::try_from(copied).map_err(|_| clone_capacity_error(&current.source_scope))?;
-    let first_rowid = last_rowid
-        .checked_sub(copied_i64.saturating_sub(1))
-        .ok_or_else(|| clone_capacity_error(&current.source_scope))?;
-    let metadata = transaction.execute(
-        "INSERT INTO code_repository_search_metadata (
-             source_scope, document_kind, record_id, path, search_rowid
-         )
-         SELECT source_scope, document_kind, record_id, path, rowid
-         FROM code_repository_search
-         WHERE rowid BETWEEN ?1 AND ?2 AND source_scope = ?3",
-        params![first_rowid, last_rowid, current.source_scope],
-    )?;
-    if metadata == copied {
-        return Ok(copied);
-    }
-    Err(StorageError::Invariant(format!(
-        "incremental clone search range persisted {copied} FTS rows but {metadata} metadata owners"
-    )))
+    range
+        .documents
+        .persist_metadata(transaction, expected, copied, Some(&current.source_scope))?;
+    Ok(copied)
 }

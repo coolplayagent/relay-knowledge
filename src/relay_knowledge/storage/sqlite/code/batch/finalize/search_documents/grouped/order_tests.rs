@@ -135,6 +135,8 @@ fn code_index_persistence_performance_suite_discovery_seeks_both_rowid_bounds() 
     for (query, arity) in [
         (sql::DISCOVERY_SCAN_ROWS, 3),
         (sql::DISCOVERY_UPSERT_ROWS, 5),
+        (sql::BUILD_SCAN_ROWS, 3),
+        (sql::BUILD_INSERT_SEARCH_ROWS, 3),
     ] {
         let mut stmt = db.prepare(&format!("EXPLAIN QUERY PLAN {query}")).unwrap();
         let details = stmt
@@ -360,4 +362,226 @@ fn paid_cleanup_or_insufficient_probe_headroom_keeps_the_original_step_bound() {
         assert_eq!(p.cleaned_count, usize::from(paid));
         assert!(p.cleanup_cursor_rowid.is_none() && p.cleanup_cursor_record_id.is_none());
     }
+}
+
+fn discovered_groups() -> Connection {
+    let mut db = fixture(CodeIndexResourceBudget::default());
+    // Every occurrence now has a distinct key. The smallest logical ID
+    // belongs to the last group in its file instead of the first one.
+    db.execute_batch(
+        "UPDATE code_repository_references SET name=printf('n%06d',rowid)
+         WHERE source_scope='scope';",
+    )
+    .unwrap();
+    for (from, to) in [
+        (checkpoint(Cleanup, 0), checkpoint(Cleanup, 1)),
+        (checkpoint(Cleanup, 1), checkpoint(Discover, 0)),
+        (checkpoint(Discover, 0), checkpoint(Discover, 1)),
+        (checkpoint(Discover, 1), checkpoint(Discover, 2)),
+    ] {
+        step(&mut db, from, Some(to));
+    }
+    db
+}
+
+#[test]
+fn code_index_persistence_performance_suite_builds_dense_groups_in_file_order_after_replay() {
+    let mut db = discovered_groups();
+    // Roll back the first group proof and repeat it from the same checkpoint.
+    {
+        let tx = db.transaction().unwrap();
+        advance_reference_search_progress(&tx, "scope", checkpoint(Discover, 2)).unwrap();
+        let mut progress = load_progress(&tx, "scope").unwrap();
+        assert_eq!(progress.discovered_group_count, COUNT);
+        assert_eq!(progress.built_count, 0);
+        assert!(progress.build_cursor_group_id.is_some());
+        // After a proof commit a smaller budget must fail closed. Switching
+        // orders here would discard the persisted progress of this attempt.
+        progress.page_byte_limit = super::PROBE_BYTES + super::MARKER_BYTES;
+        assert!(matches!(
+            super::group_order(&tx, "scope", &progress),
+            Err(crate::storage::StorageError::CapacityExceeded(_))
+        ));
+        tx.rollback().unwrap();
+    }
+    step(
+        &mut db,
+        checkpoint(Discover, 2),
+        Some(checkpoint(Discover, 3)),
+    );
+    for mutation in [
+        "UPDATE code_repository_reference_search_progress SET build_cursor_group_id='bad'",
+        "UPDATE code_repository_reference_search_progress SET build_cursor_group_id='\"Keys\"'",
+        "UPDATE code_repository_reference_search_progress SET build_cursor_group_id=hex(zeroblob(129))",
+        "UPDATE code_repository_reference_search_progress SET completed_page_ordinal=1",
+        "UPDATE code_repository_reference_search_progress SET completed_page_ordinal=2",
+        "UPDATE code_repository_reference_search_progress SET discovery_cursor_reference_id='stale'",
+        "UPDATE code_repository_reference_search_progress SET discovered_group_count=32765",
+        "UPDATE code_repository_reference_search_progress SET discovered_group_count=32766",
+        "UPDATE code_repository_reference_search_progress
+         SET discovered_group_count=discovered_group_count-1",
+        "UPDATE code_repository_reference_search_progress
+         SET discovered_reference_count=discovered_reference_count-1,
+             discovered_group_count=discovered_group_count-1",
+        "UPDATE code_repository_reference_search_groups SET group_id='changed'
+         WHERE rowid=(SELECT json_extract(build_cursor_group_id,'$.Probe.after')
+            FROM code_repository_reference_search_progress)",
+    ] {
+        let tx = db.transaction().unwrap();
+        tx.execute_batch(mutation).unwrap();
+        let ordinal = load_progress(&tx, "scope").unwrap().completed_page_ordinal;
+        assert!(
+            advance_reference_search_progress(&tx, "scope", checkpoint(Discover, ordinal)).is_err(),
+            "{mutation}"
+        );
+        tx.rollback().unwrap();
+    }
+    step(&mut db, checkpoint(Discover, 3), Some(checkpoint(Build, 0)));
+    for mutation in [
+        "UPDATE code_repository_reference_search_groups SET source_scope='another' WHERE rowid=42",
+        "UPDATE code_repository_reference_search_progress SET cleanup_cursor_rowid=9223372036854775807",
+        "UPDATE code_repository_reference_search_progress SET build_total_count=32768",
+        "UPDATE code_repository_reference_search_progress SET cleanup_cursor_record_id='unsupported'",
+    ] {
+        let tx = db.transaction().unwrap();
+        tx.execute_batch(mutation).unwrap();
+        assert!(
+            advance_reference_search_progress(&tx, "scope", checkpoint(Build, 0)).is_err(),
+            "{mutation}"
+        );
+        tx.rollback().unwrap();
+    }
+    step(&mut db, checkpoint(Build, 0), Some(checkpoint(Build, 1)));
+    {
+        let tx = db.transaction().unwrap();
+        let state = load_progress(&tx, "scope").unwrap();
+        assert_eq!(state.cleanup_cursor_rowid, Some(1));
+        assert_eq!(state.built_count, 32768);
+        let matched: usize = tx
+            .query_row(
+                "SELECT count(*) FROM code_repository_search_metadata m
+             JOIN code_repository_reference_search_groups g ON g.source_scope=m.source_scope
+               AND g.group_id=m.record_id AND g.path=m.path AND g.rowid=m.search_rowid
+             WHERE m.source_scope='scope' AND m.document_kind='reference'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(matched, state.built_count);
+        // A saved group ID cannot be the endpoint of an empty prefix.
+        // In particular the planner must never seek to low - 1.
+        let mut corrupt = state;
+        corrupt.built_count = 0;
+        assert!(matches!(
+            super::super::build_page_plan(&tx, "scope", &corrupt),
+            Err(crate::storage::StorageError::Invariant(_))
+        ));
+        advance_reference_search_progress(&tx, "scope", checkpoint(Build, 1)).unwrap();
+        tx.rollback().unwrap();
+    }
+    for mutation in [
+        "UPDATE code_repository_reference_search_groups SET group_id='replaced' WHERE rowid=32768",
+        "DELETE FROM code_repository_reference_search_groups WHERE rowid=33281",
+        "UPDATE code_repository_reference_search_progress SET build_cursor_group_id='foreign'",
+    ] {
+        let tx = db.transaction().unwrap();
+        tx.execute_batch(mutation).unwrap();
+        assert!(
+            advance_reference_search_progress(&tx, "scope", checkpoint(Build, 1)).is_err(),
+            "{mutation}"
+        );
+        assert_eq!(load_progress(&tx, "scope").unwrap().built_count, 32768);
+        tx.rollback().unwrap();
+    }
+    step(&mut db, checkpoint(Build, 1), Some(checkpoint(Build, 2)));
+    {
+        let tx = db.transaction().unwrap();
+        tx.execute(
+            "UPDATE code_repository_reference_search_groups SET group_id='changed' WHERE rowid=?1",
+            [COUNT],
+        )
+        .unwrap();
+        assert!(advance_reference_search_progress(&tx, "scope", checkpoint(Build, 2)).is_err());
+        assert_eq!(load_progress(&tx, "scope").unwrap().built_count, COUNT);
+        tx.rollback().unwrap();
+    }
+    step(&mut db, checkpoint(Build, 2), None);
+    let total: usize = db
+        .query_row(
+            "SELECT count(*) FROM code_repository_search_metadata m
+         JOIN code_repository_search s ON s.rowid=m.search_rowid AND s.source_scope=m.source_scope
+          AND s.record_id=m.record_id AND s.path=m.path AND s.document_kind=m.document_kind
+         WHERE m.source_scope='scope' AND m.document_kind='reference'",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(total, COUNT);
+}
+
+#[test]
+fn sparse_groups_or_an_exhausted_proof_allowance_keep_logical_build_cursors() {
+    let mut db = discovered_groups();
+    {
+        let tx = db.transaction().unwrap();
+        let mut state = load_progress(&tx, "scope").unwrap();
+        state.completed_page_ordinal = COUNT;
+        assert!(matches!(
+            super::group_order(&tx, "scope", &state).unwrap(),
+            super::Cursor::Keys
+        ));
+        state.completed_page_ordinal = 2;
+        state.page_byte_limit = super::PROBE_BYTES + super::MARKER_BYTES;
+        assert!(matches!(
+            super::group_order(&tx, "scope", &state).unwrap(),
+            super::Cursor::Keys
+        ));
+        tx.rollback().unwrap();
+    }
+    {
+        let tx = db.transaction().unwrap();
+        // More stored groups than the frozen count would require an extra
+        // proof page even though all counted groups have been visited.
+        tx.execute_batch(
+            "INSERT INTO code_repository_reference_search_groups
+             SELECT source_scope, 'extra-' || group_id, 'extra-' || name, kind, path,
+                    target_hint, language_id, occurrence_count
+             FROM code_repository_reference_search_groups WHERE source_scope='scope' LIMIT 32765;",
+        )
+        .unwrap();
+        advance_reference_search_progress(&tx, "scope", checkpoint(Discover, 2)).unwrap();
+        assert!(advance_reference_search_progress(&tx, "scope", checkpoint(Discover, 3)).is_err());
+        tx.rollback().unwrap();
+    }
+    db.execute_batch(
+        "UPDATE code_repository_reference_search_groups SET rowid=90000 WHERE rowid=4;
+         INSERT INTO code_repository_reference_search_groups VALUES (
+            'another','foreign','unrelated','read','foreign.rs','','rust',1
+         );",
+    )
+    .unwrap();
+    step(
+        &mut db,
+        checkpoint(Discover, 2),
+        Some(checkpoint(Discover, 3)),
+    );
+    step(&mut db, checkpoint(Discover, 3), Some(checkpoint(Build, 0)));
+    step(&mut db, checkpoint(Build, 0), Some(checkpoint(Build, 1)));
+    {
+        let tx = db.transaction().unwrap();
+        let state = load_progress(&tx, "scope").unwrap();
+        assert_eq!(state.cleanup_cursor_rowid, None);
+        assert_eq!(state.build_cursor_group_id.as_deref(), Some("r032767"));
+        tx.commit().unwrap();
+    }
+    step(&mut db, checkpoint(Build, 1), Some(checkpoint(Build, 2)));
+    step(&mut db, checkpoint(Build, 2), None);
+    let counts: (usize, usize) = db
+        .query_row(
+            "SELECT count(*),sum(source_scope<>'scope') FROM code_repository_search_metadata",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .unwrap();
+    assert_eq!(counts, (COUNT, 0));
 }

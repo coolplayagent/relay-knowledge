@@ -11,7 +11,7 @@ use crate::{domain::CodeIndexResourceBudget, storage::StorageError};
 use super::super::super::{
     SearchDocumentInserter,
     search::{
-        ReferenceSearchGroupStorage, delete_search_documents_for_kind, persist_search_metadata,
+        ReferenceSearchGroupStorage, SearchRows, delete_search_documents_for_kind,
         require_consecutive_search_rowids, search_document_content,
     },
 };
@@ -320,6 +320,7 @@ pub(super) fn rebuild_call_search_documents(
             Ok(search_document_content("call", fields))
         },
     )?;
+    let documents = SearchRows::detect(transaction)?;
     let mut insert = pages.prepare(
         "INSERT INTO code_repository_search (
              source_scope, document_kind, record_id, path, language_id, content
@@ -344,7 +345,7 @@ pub(super) fn rebuild_call_search_documents(
     while let Some(page) = pages.next_page()? {
         require_consecutive_search_rowids(transaction, page.count)?;
         let inserted = insert.execute(params![source_scope, page.first, page.last])?;
-        persist_search_metadata(transaction, page.count, inserted)?;
+        documents.persist_metadata(transaction, page.count, inserted, Some(source_scope))?;
     }
     Ok(())
 }

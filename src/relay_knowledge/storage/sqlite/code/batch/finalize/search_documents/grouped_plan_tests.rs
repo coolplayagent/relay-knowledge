@@ -687,8 +687,8 @@ fn all_page_statements() -> [&'static str; 18] {
         sql::BUILD_SCAN_AFTER,
         sql::BUILD_INSERT_SEARCH_FIRST,
         sql::BUILD_INSERT_SEARCH_AFTER,
-        sql::BUILD_INTERVAL_COUNT,
-        sql::BUILD_INSERT_METADATA,
+        sql::BUILD_SCAN_ROWS,
+        sql::BUILD_INSERT_SEARCH_ROWS,
     ]
 }
 

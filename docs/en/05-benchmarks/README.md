@@ -23,6 +23,7 @@ performance claim unless a reproducible run confirms the same conditions.
 15. [Code Index Build Times and Incremental Updates (2026-12-14)](15-code-index-build-performance-2026-12-14.md)
 16. [Paired CLI Skill Evaluation on SWE-bench and DeepSWE](16-cli-skill-swebench-ab-evaluation.md)
 17. [Historical Copy and Derived Index Rebuilds (2026-12-15)](17-incremental-index-reuse-2026-12-15.md)
+18. [Large Field Copies and Reference Group Rebuilds (2026-12-15)](18-incremental-index-read-paths-2026-12-15.md)
 
 The following addenda are currently Chinese-only:
 [8. Code-Index Fact Versioning](../../zh/05-benchmarks/08-code-index-fact-versioning.md),

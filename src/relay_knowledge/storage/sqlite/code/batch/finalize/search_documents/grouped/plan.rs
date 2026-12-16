@@ -6,7 +6,10 @@ use super::{
     PagePlan, Progress, checked_add, grouped_checkpoint_bytes, order, progress_byte_overflow,
     progress_row_bytes_without_active_cursor, require_quantum_bytes, sql,
 };
-use crate::storage::{StorageError, sqlite::code::scope_rows::REFERENCES};
+use crate::storage::{
+    StorageError,
+    sqlite::code::scope_rows::{REFERENCE_GROUPS, REFERENCES, Source},
+};
 
 pub(super) fn cleanup_page_plan(
     transaction: &Transaction<'_>,
@@ -30,43 +33,7 @@ pub(super) fn discovery_page_plan(
     progress: &Progress,
 ) -> Result<PagePlan<String>, StorageError> {
     if let Some(low) = progress.cleanup_cursor_rowid {
-        let seen = progress.discovered_reference_count;
-        if let Some(id) = progress.discovery_cursor_reference_id.as_deref() {
-            let previous = order::position(low, seen - 1)?;
-            let matches = transaction.query_row(
-                "SELECT EXISTS (SELECT 1 FROM code_repository_references
-                 WHERE rowid = ?1 AND source_scope = ?2 AND reference_id = ?3)",
-                params![previous, source_scope, id],
-                |row| row.get::<_, bool>(0),
-            )?;
-            if !matches {
-                return Err(REFERENCES.invalid());
-            }
-        }
-        let remaining = progress.expected_reference_count - seen;
-        if remaining == 0 {
-            return Ok(PagePlan {
-                row_count: 0,
-                first_row_bytes: None,
-                last_cursor: None,
-            });
-        }
-        let first = order::position(low, seen)?;
-        let last = order::position(first, remaining.min(progress.page_document_limit) - 1)?;
-        let mut statement = transaction.prepare_cached(sql::DISCOVERY_SCAN_ROWS)?;
-        let mut rows = statement.query(params![source_scope, first, last])?;
-        let plan = admit(
-            transaction,
-            source_scope,
-            progress,
-            sql::DISCOVERY_FETCH_CURSOR,
-            &mut rows,
-            Some(first),
-        )?;
-        if plan.row_count == 0 && plan.first_row_bytes.is_none() {
-            return Err(REFERENCES.invalid());
-        }
-        return Ok(plan);
+        return row_page_plan(transaction, source_scope, progress, low, REFERENCES);
     }
     streaming_page_plan(
         transaction,
@@ -84,6 +51,9 @@ pub(super) fn build_page_plan(
     source_scope: &str,
     progress: &Progress,
 ) -> Result<PagePlan<String>, StorageError> {
+    if let Some(low) = progress.cleanup_cursor_rowid {
+        return row_page_plan(transaction, source_scope, progress, low, REFERENCE_GROUPS);
+    }
     streaming_page_plan(
         transaction,
         source_scope,
@@ -92,6 +62,59 @@ pub(super) fn build_page_plan(
         sql::BUILD_SCAN_AFTER,
         sql::BUILD_FETCH_CURSOR,
         progress.build_cursor_group_id.as_deref(),
+    )
+}
+
+// Discovery and build have different frozen counts and cursor columns.
+// Both must verify the previous owner before reading another interval,
+// including when the previous page appeared to exhaust the source.
+fn row_page_plan(
+    transaction: &Transaction<'_>,
+    source_scope: &str,
+    progress: &Progress,
+    low: i64,
+    source: Source,
+) -> Result<PagePlan<String>, StorageError> {
+    let (seen, total, previous, scan, fetch) = if source == REFERENCES {
+        (
+            progress.discovered_reference_count,
+            progress.expected_reference_count,
+            progress.discovery_cursor_reference_id.as_deref(),
+            sql::DISCOVERY_SCAN_ROWS,
+            sql::DISCOVERY_FETCH_CURSOR,
+        )
+    } else {
+        (
+            progress.built_count,
+            progress.build_total_count,
+            progress.build_cursor_group_id.as_deref(),
+            sql::BUILD_SCAN_ROWS,
+            sql::BUILD_FETCH_CURSOR,
+        )
+    };
+    if let Some(id) = previous {
+        order::verify_endpoint(transaction, source_scope, source, low, seen, id)?;
+    }
+    let remaining = total - seen;
+    if remaining == 0 {
+        return Ok(PagePlan {
+            row_count: 0,
+            first_row_bytes: None,
+            last_cursor: None,
+        });
+    }
+    let first = order::position(low, seen)?;
+    let count = remaining.min(progress.page_document_limit);
+    let last = order::position(first, count - 1)?;
+    let mut statement = transaction.prepare_cached(scan)?;
+    let mut rows = statement.query(params![source_scope, first, last])?;
+    admit(
+        transaction,
+        source_scope,
+        progress,
+        fetch,
+        &mut rows,
+        Some((source, first, count)),
     )
 }
 
@@ -131,7 +154,7 @@ fn admit(
     progress: &Progress,
     fetch_cursor_sql: &str,
     rows: &mut rusqlite::Rows<'_>,
-    first_rowid: Option<i64>,
+    window: Option<(Source, i64, usize)>,
 ) -> Result<PagePlan<String>, StorageError> {
     let control_bytes = grouped_checkpoint_bytes(transaction, source_scope)?
         .checked_add(progress_row_bytes_without_active_cursor(
@@ -149,12 +172,22 @@ fn admit(
     let mut owner_bytes = 0usize;
     let mut first_row_bytes = None;
     let mut last_candidate_key = None;
-    while let Some(row) = rows.next()? {
+    loop {
+        let Some(row) = rows.next()? else {
+            // An exhausted dense scan must fill the promised interval.
+            // Hitting the byte limit below can still admit a shorter prefix.
+            if let Some((source, _, count)) = window
+                && row_count != count
+            {
+                return Err(source.invalid());
+            }
+            break;
+        };
         let candidate_key = row.get::<_, i64>(0)?;
-        if first_rowid
-            .is_some_and(|first| candidate_key.checked_sub(first) != i64::try_from(row_count).ok())
+        if let Some((source, first, _)) = window
+            && candidate_key.checked_sub(first) != i64::try_from(row_count).ok()
         {
-            return Err(REFERENCES.invalid());
+            return Err(source.invalid());
         }
         let cursor_bytes = row.get::<_, usize>(1)?;
         let row_bytes = row.get::<_, usize>(2)?;

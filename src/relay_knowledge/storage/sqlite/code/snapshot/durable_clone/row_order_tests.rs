@@ -1,6 +1,8 @@
 //! Use real checkpoint and FTS tables, reopening the persisted position on
 //! every page. Logical IDs deliberately interleave independent source files.
 
+use std::cell::Cell;
+
 use crate::storage::sqlite::code::scope_rows::PROBE_ROWS;
 use rusqlite::{Connection, params};
 
@@ -281,6 +283,11 @@ fn search_database(calls: usize) -> (Connection, CloneIdentity, CloneProgress) {
     (db, identity, current)
 }
 
+thread_local! {
+    static STORED_ADMISSIONS: Cell<usize> = const { Cell::new(0) };
+    static STORED_COPIES: Cell<usize> = const { Cell::new(0) };
+}
+
 #[test]
 fn code_index_persistence_performance_suite_clone_streams_owned_fts_intervals() {
     let calls = PROBE_ROWS + 1;
@@ -294,9 +301,23 @@ fn code_index_persistence_performance_suite_clone_streams_owned_fts_intervals() 
     let mut saved = step(&mut db, &identity).expect("the continuation must seek both key columns");
     db.progress_handler(0, None::<fn() -> bool>);
     assert_eq!((saved.scanned_total_rows, saved.copied_total_rows), (0, 0));
+    STORED_ADMISSIONS.set(0);
+    STORED_COPIES.set(0);
+    db.trace(Some(|sql| {
+        if sql.contains("FROM main.code_repository_search_content") {
+            let sql = sql.trim_start();
+            if sql.starts_with("SELECT metadata.rowid,") {
+                STORED_ADMISSIONS.set(STORED_ADMISSIONS.get() + 1);
+            } else if sql.starts_with("INSERT INTO code_repository_search (") {
+                STORED_COPIES.set(STORED_COPIES.get() + 1);
+            }
+        }
+    }));
+    let mut pages = 0;
     while saved.phase == progress::PHASE_SEARCH {
         let previous = saved.scanned_total_rows;
         saved = step(&mut db, &identity).unwrap();
+        pages += 1;
         assert!(saved.scanned_total_rows > previous);
         assert!(saved.completed_page_ordinal < 128);
         if previous == 0 {
@@ -306,6 +327,9 @@ fn code_index_persistence_performance_suite_clone_streams_owned_fts_intervals() 
             assert_eq!(saved.scanned_reference_search_owner_count, 2);
         }
     }
+    db.trace(None);
+    assert_eq!(STORED_ADMISSIONS.get(), pages);
+    assert_eq!(STORED_COPIES.get(), 2);
     assert_eq!(saved.scanned_total_rows, calls + 6);
     assert_eq!(saved.cloned_search_document_count, 2);
     assert_eq!(saved.copied_total_rows, 4);
@@ -588,4 +612,125 @@ fn code_index_persistence_performance_suite_clone_clusters_scrambled_dense_pages
         pages - 1,
         "only a new admitted page may restart the file order"
     );
+}
+
+#[test]
+fn code_index_persistence_performance_suite_clone_keeps_large_bodies_in_storage_order() {
+    const ROWS: usize = 160;
+    let body = "索引".repeat(768);
+    for (table, key, payload, insert) in [
+        (
+            "code_repository_feature_flags",
+            "usage_id",
+            "excerpt",
+            "INSERT INTO code_repository_feature_flags (
+                repository_id, source_scope, feature_flag_id, usage_id, file_id, path, language_id,
+                name, source_kind, source_key, edge_kind, confidence_basis_points, confidence_tier,
+                byte_start, byte_end, line_start, line_end, excerpt, metadata_json
+             ) SELECT 'repo','base','feature',printf('%05d',?1-i),'file',printf('src/%04d.rs',i),
+                'rust','flag','config','feature','reads',9000,'exact',i,i+1,1,1,?2,
+                '{\"bindings\":[\"flag\"]}' FROM seq",
+        ),
+        (
+            "code_repository_chunks",
+            "chunk_id",
+            "content",
+            "INSERT INTO code_repository_chunks (
+                repository_id,source_scope,chunk_id,file_id,path,language_id,content,
+                byte_start,byte_end,line_start,line_end
+             ) SELECT 'repo','base',printf('%05d',?1-i),'file',printf('src/%04d.rs',i),
+                'rust',?2,i,i+1,1,1 FROM seq",
+        ),
+    ] {
+        for dense in [true, false] {
+            let (mut db, identity, mut initial) = database(0);
+            initial.table_ordinal = all_clone_tables()
+                .position(|fact| fact.table == table)
+                .unwrap();
+            db.execute(
+                &format!("WITH RECURSIVE seq(i) AS (VALUES(0) UNION ALL SELECT i+1 FROM seq WHERE i+1<?1) {insert}"),
+                params![ROWS, body],
+            ).unwrap();
+            if !dense {
+                // Move just one unmodified row. Key order is the reverse of storage order.
+                db.execute(&format!("UPDATE {table} SET rowid=10000 WHERE rowid=3"), [])
+                    .unwrap();
+            }
+            persist(&mut db, &initial);
+            let proof = step(&mut db, &identity).unwrap();
+            assert_eq!(proof.scanned_total_rows, 0);
+            let mut page = step(&mut db, &identity).unwrap();
+            assert!(page.scanned_table_rows > 0 && page.scanned_table_rows < ROWS);
+            assert_eq!(page.cursor_tiebreaker.as_deref(), dense.then_some(MARKER));
+            let first: String = db.query_row(
+                &format!("SELECT {key} FROM {table} WHERE source_scope='target' ORDER BY rowid LIMIT 1"),
+                [], |r| r.get(0),
+            ).unwrap();
+            assert_eq!(first, if dense { "00160" } else { "00001" });
+            while page.table_ordinal == initial.table_ordinal {
+                let previous = page.scanned_total_rows;
+                page = step(&mut db, &identity).unwrap();
+                assert!(page.scanned_total_rows > previous);
+            }
+            assert_eq!(
+                (page.scanned_total_rows, page.copied_total_rows),
+                (ROWS, ROWS - 1)
+            );
+            let exact: usize = db
+                .query_row(
+                    &format!(
+                        "SELECT count(*) FROM {table} target JOIN {table} base
+                 ON base.source_scope='base' AND base.{key}=target.{key}
+                  AND base.path=target.path AND target.{payload}=base.{payload}
+                 WHERE target.source_scope='target' AND target.path<>'src/0001.rs'"
+                    ),
+                    [],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert_eq!(exact, ROWS - 1);
+            if table == "code_repository_chunks" {
+                assert_eq!(page.cloned_chunk_count, ROWS - 1);
+            } else {
+                let bindings: usize = db
+                    .query_row(
+                        "SELECT count(*) FROM code_repository_config_bindings
+                     WHERE source_scope='target' AND binding='flag'",
+                        [],
+                        |r| r.get(0),
+                    )
+                    .unwrap();
+                assert_eq!(bindings, ROWS - 1);
+            }
+        }
+    }
+}
+
+#[test]
+fn symbols_keep_their_logical_order_for_enclosing_declaration_ties() {
+    let (mut db, identity, mut current) = database(0);
+    current.table_ordinal = all_clone_tables()
+        .position(|table| table.table == "code_repository_symbols")
+        .unwrap();
+    db.execute_batch(
+        "INSERT INTO code_repository_symbols (
+           repository_id,source_scope,symbol_snapshot_id,canonical_symbol_id,file_id,
+           path,language_id,name,qualified_name,kind,signature,byte_start,byte_end,line_start,line_end
+         ) VALUES
+           ('repo','base','z','cz','f','a.rs','rust','owner','owner','function','fn owner()',0,10,1,2),
+           ('repo','base','a','ca','f','a.rs','rust','owner','owner','function','fn owner()',0,10,1,2);"
+    ).unwrap();
+    persist(&mut db, &current);
+    let next = step(&mut db, &identity).unwrap();
+    assert_eq!(next.cloned_symbol_count, 2);
+    let selected: String = db
+        .query_row(
+            "SELECT symbol_snapshot_id FROM code_repository_symbols
+         WHERE source_scope='target' AND path='a.rs' AND byte_start<=3 AND byte_end>3
+         ORDER BY byte_start DESC,byte_end,name DESC,rowid DESC LIMIT 1",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(selected, "z");
 }

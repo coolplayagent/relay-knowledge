@@ -119,9 +119,15 @@ Search retention 先按每页最多 256 个 metadata owner 删除成对 FTS/meta
 
 使用逻辑键时，分组引用检索的清理、发现和构建各自区分首页和续页的静态 SQL。首页省略游标条件，续页使用索引范围 `id > cursor`。长度扫描遇到超预算记录就停止，只读取最后一个获准持久化的游标。发现阶段先按引用身份聚合，再为每组查询一次文件语言。首页直接插入，续页遇到已有组时只增加出现次数。引用 ID 单调推进，所以最早的组 ID 保持不变，且必须小于或等于上一页游标。每组只返回是否新增的标记，分别为首页的 `1` 和续页的 `group_id > previous_reference_cursor`。标记和返回行数共同确定新增组数与本页总组数。任何归属冲突或计数不一致都会回滚该页。
 
-如果没有待清理的归属记录，且冻结的引用数和文档页上限都达到 32,768，工作进程可以用空出的清理页分批校验引用行号是否连续。每页都为标记和两项检查点更新预留预算。v2 清理进度记录上次校验的行号和归属摘要。进入发现阶段时，两个清理游标列分别保存下界和带 `rowid-v1:` 前缀的上界。续页先核对前一条引用的 ID 和行号，再逐条校验获准读取的位置。每页按路径和分组身份聚合，每组查一次文件语言。只有此前页面中身份相同的归属才能合并，合并时取较小的 ID 并累加次数。写入前校验行号余量，写入后用返回行号与原最大行号比较，统计新增组数。修改最小 ID 不改变已有组的行号。进入构建阶段时清空两个标记，继续按规范分组 ID 顺序写入。需要实际清理、已经开始按逻辑键发现或预算不足时保留原有分页方式。最终处理的步数上限保持不变。
+如果没有待清理的归属记录，且冻结的引用数和文档页上限都达到 32,768，工作进程可以用空出的清理页分批校验引用行号是否连续。每页都为标记和两项检查点更新预留预算。v2 清理进度记录上次校验的行号和归属摘要。进入发现阶段时，两个清理游标列分别保存下界和带 `rowid-v1:` 前缀的上界。续页先核对前一条引用的 ID 和行号，再逐条校验获准读取的位置。每页按路径和分组身份聚合，每组查一次文件语言。只有此前页面中身份相同的归属才能合并，合并时取较小的 ID 并累加次数。写入前校验行号余量，写入后用返回行号与原最大行号比较，统计新增组数。修改最小 ID 不改变已有组的行号。
+
+连续的引用可能合并为同一组，也可能在两页之间穿插其他作用域的写入。引用全部处理完后，只有使用行号发现且最终组数达到 32,768 时，工作进程才尝试独立校验分组区间。按 `(source_scope, group_id)` 分页检查行号，每页最多 32,765 个键，另留一行预读和两个锚点。校验只使用发现阶段剩余的页序号。开始前检查剩余步数、检查点、发现游标和 256 字节的标记空间。中间页把校验位置、累计行数、上下界和归属摘要存入暂时闲置的 `build_cursor_group_id`，以原检查点和游标为条件提交。分组和引用计数保持不变。
+
+只有全部组恰好占满一个区间时，构建阶段的 `cleanup_cursor_rowid` 才记录起点。`build_total_count` 固定区间长度，`build_cursor_group_id` 恢复记录每页最后一个组的确切 ID。续页和结束前都要复核上一条记录的行号、作用域和 ID。每页同时限制行数、字节和行号上下界，区间内缺行会中止事务。分组稀疏、键过长、预算不足、执行过实际清理或已有逻辑游标时，仍按组 ID 分页。两种顺序都保留最小引用 ID、出现次数、规范正文、元数据归属和清单校验。最终处理的步数上限保持不变。
 
 解析具名导入时，按作用域和名称查询符号索引，逐行核对源码根目录和目标路径。只保留第一个匹配，出现第二个即判为歧义。调用目标解析只对需要推断的记录加载候选索引，已具备目标提示且置信等级为 `exact` 或 `extracted` 的记录保持原值。每次最多读 1,024 条输入，释放读游标后才更新引用。
+
+带持久化增量回执的任务，只有已提交引用数达到一次批处理的行数预算且至少为 32,768 条时，SQLite 写入工作进程才在引用检索清单提交后、调用关系重建前尝试一次 `PRAGMA main.wal_checkpoint(PASSIVE)`。这样调用重建有机会复用日志空间。修复缺失的查询索引后，即使恢复到相同阶段，也不会再次触发这次回写。该操作只针对当前数据分库，保持附加的发布权限库和自动检查点阈值不变。[被动检查点](https://www.sqlite.org/c3ref/wal_checkpoint_v2.html)遇到活跃读者可能只回写部分内容，日志峰值仍可能升高。未完成或被拒绝时记录调试信息，保留已提交进度，下一步按原协议校验租约并重建调用边。任务结束后的维护和诊断照常执行。
 
 构建调用边时，在同一事务中用数量和最小、最大行号证明作用域的输入连续。连续时按行号读取，否则在作用域内按引用或调用主键翻页。每页最多 32,768 行，并受批次行数约束。调用方仅按实际调用路径读取符号，缓存最多 512 个路径、8,192 个符号及 4 MiB 的路径和符号数据，各项上限同时受会话配置约束。大文件按起始字节排序，以第一个未接纳符号的起点作为窗口的排他上界。若一个位置自身的嵌套候选已超预算，按同一字节包含和排序规则精确查找一个归属。被调用方按作用域和符号 ID 左连接，缺失目标仍保留原边和提示。
 
@@ -159,7 +165,11 @@ durable partial-index retry 可以让新准备的 plan 把 parser cursor 恢复�
 
 所有带 fence 的 clean incremental snapshot，以及 direct admission 超限且不带 workspace projection 的 worktree overlay，都使用同一 durable clone 协议。首次写 target 前，task 冻结 repository/base/target/tree/filter identity、affected-path 集合、row/byte limits、精确 grouped-reference totals，以及 base checkpoint 中非零的 `committed_fact_row_count`。缺少 checkpoint 或 legacy proof 为零时，系统在 target progress 零写入的前提下返回类型化 full-staging fallback；worktree task 不得把该 fallback 重新解释成 clean snapshot。该 proof 是实际累计 batch fact count；部分升级的 legacy session 会一直保持零；Maven dependency refresh 通过精确 delete/insert delta 调整它，并导出基础步数上限 `B = 5F + table_count + 4`。路径登记最多再用 `A` 步，`A` 为受影响路径数。若 `F >= 32768` 且当前行数预算至少为 32,772，还需为四项可能的区间校验预留 `floor(B / 32765) + 4` 步。步数计算检查溢出。当前 row/byte quantum 不得小于 immutable base 已冻结的 quantum。任何 base scan 开始前，affected-path ownership 都按字典序分页登记，并分别受冻结的 file、row 与 byte limits 约束。每个 ownership transaction 都通过 clone progress/checkpoint CAS 持久化 cursor 和数量，因此 lease takeover 会从最后提交的路径继续；单页 file limit 绝不能再充当整个 delta 的上限。后续克隆事务每次推进一页区间校验或一页来源数据，并在 mutation 前后执行同样的 fence 校验。Affected owner 会被跳过，但仍消耗 scan budget 并推进 cursor。Search copy 以 exact metadata owner 枚举，先按长度准入再获取 payload，准入后验证 canonical content，按页将可复用文档写入连续的 FTS 和元数据区间；不得反向扫描未索引的 FTS scope 字段。Dirty delta 按 file ownership 和冻结的 file/byte/row budget 确定性分批，每个 worker step 最多提交一个 replay-safe batch。每批都为四次必要 control mutation 及其保守字节留位：staged-manifest insert、checkpoint update、repository-status update 和 manifest publication；call 会计入所属文件的 batch，并在 finalization 从 call-shaped reference 重建。Terminal control transaction 另行把 affected-owner cascade cleanup、tombstone、fence/checkpoint bookkeeping 与 task-bound 多批收据共同纳入预算，并在交接完整但尚未发布的 target 到 `indexing` 前，把 `last_path` 恢复为整个 scope 的真实最大路径。Delta batch 之间发生 lease takeover 时，会从精确 batch count 续跑，不重放已提交 work。随后复用既有 full finalizer，依次完成 query-index repair、reference/import/call resolution、按 `F' = F - D + I` 更新 proof 的 Maven effective dependency refresh、grouped reference search、call rebuild、publication、workspace 与 software projection；不得跳过任一 phase。响应丢失时从 checkpoint 继续，不重新 clone 或 parse。Partitioned storage 必须在第一个 shard page 前持久化由 task 持有的 staged catalog route，使每个已提交 shard checkpoint 在 crash 后都能重新定位。
 
-增量克隆仍按原表顺序逐页校验来源记录，保留扫描计数、字节预算和检查点。对于引用、调用、引用分组和全文元数据，工作进程可按逻辑键顺序先遍历作用域覆盖索引。每页最多校验 32,765 个键，另留一行预读和两次锚点检查。校验预算为 270,320 字节，覆盖整数位置和两个各不超过 4,096 字节的键。只做校验的事务推进页序号与检查点，数据扫描与复制计数保持不变。首尾行号之间的区间长度必须等于互异行号数。全文元数据还要求每条记录的行号与搜索行号相同。出现空洞、键过长、预算不足或已有逻辑游标时，继续使用逻辑键分页。
+增量克隆仍按原表顺序逐页校验来源记录，保留扫描计数、字节预算和检查点。对于引用、调用、引用分组、功能开关（`code_repository_feature_flags`）、代码块和全文元数据，工作进程可按逻辑键顺序先遍历作用域覆盖索引。每页最多校验 32,765 个键，另留一行预读和两次锚点检查。校验预算为 270,320 字节，覆盖整数位置和两个各不超过 4,096 字节的键。只做校验的事务推进页序号与检查点，数据扫描与复制计数保持不变。首尾行号之间的区间长度必须等于互异行号数。全文元数据还要求每条记录的行号与搜索行号相同。出现空洞、键过长、预算不足或已有逻辑游标时，继续使用逻辑键分页。
+
+功能开关摘录和代码块正文按连续行号读取，避免按散列 ID 反复访问大字段。符号仍按逻辑键复制，保留同一位置有多个外层符号时的决胜顺序。
+
+工作进程在当前事务中核对 FTS5 建表语句和[内部正文表](https://www.sqlite.org/fts5.html#the_table_contents_content_table_)的结构。只有两者都与项目定义匹配，且没有同名临时检索表时，才可按主键读取 `main.code_repository_search_content` 的 `id` 和 `c0` 至 `c5`。这条只读路径用于历史文档准入、正文校验、复制与写入后的元数据登记。其他布局继续从虚表读取。全文写入、删除和 `MATCH` 均使用 FTS5。写入前检查行号余量，登记时核对实际插入数、连续区间行数和归属写入数。单作用域页还要验证目标作用域。任一不符都回滚该页。
 
 校验通过后按有界行号区间顺序读取。复制前复核上一条归属的摘要和本页获准读取的区间。无论按行号还是按逻辑键读取，写入时都只在已准入页内按路径、起始字节和引用 ID 排序。即使导入的连续区间中多个文件的引用交错排列，调用方查找仍可复用同一文件的符号。调用 ID 包含作用域，引用分组取决于解析后的目标提示。新任务在最终解析后写入目标调用边、引用分组以及调用、导入和引用检索文档。暂存阶段逐条核验元数据与全文记录的归属。准入后只对引用分组复核规范正文，按所选顺序的首尾引用限定范围，也核验受影响的路径。按行号读取全文记录时，作用域、类型、记录 ID 和路径仍须与元数据完全匹配。扫描计数包括所有来源记录，复制行数只计实际写入。
 

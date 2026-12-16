@@ -178,7 +178,8 @@ relay-knowledge repo context repository --query retry_policy \
 直接复用已有提交、排队或只恢复已发布结果时可以没有计时。详见[构建耗时与增量对照](docs/zh/05-benchmarks/15-code-index-build-performance-2026-12-14.md)。
 
 [历史复用对照](docs/zh/05-benchmarks/17-incremental-index-reuse-2026-12-15.md)还记录了 `incremental_apply`，涵盖历史校验、复制和变更写入。
-连续区间分页复用现有进度列，降级前请先完成使用新游标的任务，详见[升级与回滚指南](docs/zh/03-architecture-specs/19-installation-release-and-upgrade.md)。
+[大字段复制与引用分组重建对照](docs/zh/05-benchmarks/18-incremental-index-read-paths-2026-12-15.md)拆分了事实表、全文检索和分组构建的开销。
+按存储顺序分页仍复用已有进度列。回退到 1.2.1 前，请完成使用新游标的任务并备份，详见[升级与回滚指南](docs/zh/03-architecture-specs/19-installation-release-and-upgrade.md)。
 
 查询 Rust 固有方法可用 `repo query repository --kind definition --query 'lang:rust Cache::new' --ref "$commit" --format json`。
 核对方法所在文件和 `type_owner` 的解析状态，再独立检查调用边。方法所属类型已确认，也不能据此推断具体调用者。详见 [Rust 成员核对方法](skills/relay-knowledge-cli/references/evidence-workflows.md#distinguish-definitions-with-the-same-name)。

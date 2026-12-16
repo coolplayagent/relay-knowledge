@@ -6,8 +6,12 @@ use rusqlite::{limits::Limit, params, params_from_iter, types::Value};
 
 use crate::storage::StorageError;
 
+mod rows;
+pub(super) use rows::SearchRows;
+
 pub(crate) struct SearchDocumentInserter<'transaction> {
     transaction: &'transaction rusqlite::Transaction<'transaction>,
+    rows: SearchRows,
     document_batch_size: usize,
     documents: Vec<PendingSearchDocument>,
     content: String,
@@ -31,11 +35,6 @@ const SEARCH_DOCUMENT_INSERT_ROW: &str = "(?, ?, ?, ?, ?, ?)";
 const SEARCH_DOCUMENT_ROW_STORAGE_OVERHEAD_BYTES: usize = 32;
 static SEARCH_DOCUMENT_INSERT_FULL_SQL: OnceLock<String> = OnceLock::new();
 const _: () = assert!(SEARCH_DOCUMENT_INSERT_BIND_COUNT == 6_144);
-const SEARCH_DOCUMENT_INTERVAL_COUNT_SQL: &str = "
-    SELECT count(*)
-    FROM code_repository_search
-    WHERE rowid > ?1 AND rowid <= ?2
-";
 const SEARCH_DOCUMENT_ROWID_HEADROOM_SQL: &str = "
     SELECT EXISTS (
         SELECT 1
@@ -43,15 +42,6 @@ const SEARCH_DOCUMENT_ROWID_HEADROOM_SQL: &str = "
         WHERE rowid > ?1
     )
 ";
-const SEARCH_DOCUMENT_METADATA_INSERT_SQL: &str = "
-    INSERT INTO code_repository_search_metadata (
-        source_scope, document_kind, record_id, path, search_rowid
-    )
-    SELECT source_scope, document_kind, record_id, path, rowid
-    FROM code_repository_search
-    WHERE rowid > ?1 AND rowid <= ?2
-";
-
 /// Requires an FTS row to be owned by the exact indexed metadata identity.
 ///
 /// Every production FTS `MATCH` statement uses the canonical virtual-table name, so one shared
@@ -89,6 +79,7 @@ impl<'transaction> SearchDocumentInserter<'transaction> {
         let document_batch_size = SEARCH_DOCUMENT_INSERT_BATCH_SIZE.min(rows_within_variable_limit);
         Ok(Self {
             transaction,
+            rows: SearchRows::detect(transaction)?,
             document_batch_size,
             documents: Vec::with_capacity(document_batch_size),
             content: String::new(),
@@ -163,66 +154,16 @@ impl<'transaction> SearchDocumentInserter<'transaction> {
             let mut statement = self.transaction.prepare(&sql)?;
             statement.execute(params_from_iter(values))?
         };
-        persist_search_metadata(
+        self.rows.persist_metadata(
             self.transaction,
             pending_document_count,
             inserted_search_document_count,
+            None,
         )?;
         self.documents.clear();
 
         Ok(())
     }
-}
-
-/// Own exactly the rows produced by the immediately preceding FTS insert.
-/// The caller must check consecutive rowid allocation before the insert and
-/// must not run another insert before this reads the last allocated rowid.
-pub(in crate::storage::sqlite::code) fn persist_search_metadata(
-    transaction: &rusqlite::Transaction<'_>,
-    pending_document_count: usize,
-    inserted_search_document_count: usize,
-) -> Result<(), StorageError> {
-    let pending_document_count_i64 = i64::try_from(pending_document_count).map_err(|_| {
-        StorageError::Invariant(format!(
-            "search-document batch size {pending_document_count} does not fit in a SQLite row count"
-        ))
-    })?;
-    if inserted_search_document_count != pending_document_count {
-        return Err(StorageError::Invariant(format!(
-            "search-document FTS insert affected {inserted_search_document_count} rows for {pending_document_count} pending documents"
-        )));
-    }
-    let last_search_rowid = transaction.last_insert_rowid();
-    let first_exclusive_search_rowid = last_search_rowid
-            .checked_sub(pending_document_count_i64)
-            .ok_or_else(|| {
-                StorageError::Invariant(format!(
-                    "search-document rowid interval underflows before {last_search_rowid} for {pending_document_count} pending documents"
-                ))
-            })?;
-    let interval_document_count = {
-        let mut statement = transaction.prepare_cached(SEARCH_DOCUMENT_INTERVAL_COUNT_SQL)?;
-        statement.query_row(
-            params![first_exclusive_search_rowid, last_search_rowid],
-            |row| row.get::<_, i64>(0),
-        )?
-    };
-    if interval_document_count != pending_document_count_i64 {
-        return Err(StorageError::Invariant(format!(
-            "search-document FTS rowid interval ({first_exclusive_search_rowid}, {last_search_rowid}] contains {interval_document_count} rows for {pending_document_count} pending documents"
-        )));
-    }
-    let inserted_metadata_count = {
-        let mut statement = transaction.prepare_cached(SEARCH_DOCUMENT_METADATA_INSERT_SQL)?;
-        statement.execute(params![first_exclusive_search_rowid, last_search_rowid])?
-    };
-    if inserted_metadata_count != pending_document_count {
-        return Err(StorageError::Invariant(format!(
-            "search-document metadata insert affected {inserted_metadata_count} rows for {pending_document_count} pending documents"
-        )));
-    }
-
-    Ok(())
 }
 
 /// Reserve enough consecutive rowids for the entire bounded insert.

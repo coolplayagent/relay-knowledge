@@ -109,6 +109,11 @@ fn wal_checkpoint_incomplete_result_is_recorded_as_maintenance_error() {
         )
         .expect("writer should append WAL frames");
 
+    prepare_large_index_write(&writer);
+    assert_eq!(
+        query_i64(&reader, "SELECT count(*) FROM checkpoint_probe").unwrap(),
+        1
+    );
     let error = run_post_index_maintenance_once(&writer)
         .expect_err("pinned reader should block complete checkpoint");
 
@@ -116,6 +121,13 @@ fn wal_checkpoint_incomplete_result_is_recorded_as_maintenance_error() {
     reader
         .execute_batch("ROLLBACK;")
         .expect("reader transaction should close");
+    prepare_large_index_write(&writer);
+    assert_eq!(
+        query_i64(&reader, "SELECT count(*) FROM checkpoint_probe").unwrap(),
+        2
+    );
+    run_post_index_maintenance_once(&writer)
+        .expect("maintenance can finish once the reader closes");
     cleanup_database_path(&path);
 }
 

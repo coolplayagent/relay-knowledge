@@ -25,9 +25,9 @@ use self::route_schema::mark_legacy_route_extraction_scopes_stale_once;
 use self::search_schema::ensure_search_query_indexes;
 pub(in crate::storage::sqlite) use self::search_schema::validate_existing_query_indexes;
 pub(in crate::storage::sqlite::code) use self::search_schema::{
-    SearchQueryIndexAdvance, advance_search_query_index_repair, advance_search_query_indexes,
-    prepare_query_indexes_for_empty_owners, prepare_restart_query_indexes,
-    query_indexes_ready_for_fact_publication,
+    SEARCH_TABLE_DEFINITION, SearchQueryIndexAdvance, advance_search_query_index_repair,
+    advance_search_query_indexes, prepare_query_indexes_for_empty_owners,
+    prepare_restart_query_indexes, query_indexes_ready_for_fact_publication,
 };
 use self::search_schema::{initialize_search_schema, require_query_indexes_for_fact_publication};
 use super::super::schema::marker::{

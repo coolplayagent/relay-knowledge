@@ -8,7 +8,10 @@ use crate::{
         CodeIndexProgressSummary, CodeIndexSession, CodeIndexSummary, code_query_index_subphase,
         code_reference_search_rebuild_state,
     },
-    storage::StorageError,
+    storage::{
+        StorageError,
+        sqlite::{code::scope_rows::PROBE_LIMIT, connection_runtime::maintenance},
+    },
 };
 
 use super::super::super::{
@@ -114,14 +117,27 @@ fn advance_session_once(
     }
     transaction.commit()?;
 
-    match advance {
-        TransactionAdvance::Pending(checkpoint_state) => {
-            Ok(CodeIndexFinalizationAdvance::Pending { checkpoint_state })
+    let checkpoint_state = match advance {
+        TransactionAdvance::Pending(state) => state,
+        TransactionAdvance::ReferenceManifestCommitted => {
+            // A cheaper clone can leave the WAL just below the automatic
+            // checkpoint threshold. A query-index repair can restore this
+            // same phase, so only act on the manifest write itself.
+            let large_batch = session.resource_budget.max_rows_per_batch.max(PROBE_LIMIT);
+            if persisted.incremental_summary.is_some()
+                && persisted.committed_reference_count >= large_batch
+            {
+                maintenance::prepare_large_index_write(connection);
+            }
+            finalize::phases::REBUILD_REFERENCE_SEARCH.to_owned()
         }
-        TransactionAdvance::Ready => build_summary(connection, session)
-            .map(Box::new)
-            .map(CodeIndexFinalizationAdvance::Ready),
-    }
+        TransactionAdvance::Ready => {
+            return build_summary(connection, session)
+                .map(Box::new)
+                .map(CodeIndexFinalizationAdvance::Ready);
+        }
+    };
+    Ok(CodeIndexFinalizationAdvance::Pending { checkpoint_state })
 }
 
 fn require_incremental_receipt_owner(
@@ -185,6 +201,7 @@ fn require_incremental_receipt_owner(
 
 pub(super) enum TransactionAdvance {
     Pending(String),
+    ReferenceManifestCommitted,
     Ready,
 }
 
@@ -352,7 +369,7 @@ fn advance_transaction(
                             "type ownership page did not publish a valid cursor".into(),
                         )
                     })?;
-            return mark_phase_pending(transaction, session, checkpoint_state, &state);
+            return mark_phase_pending(transaction, session, checkpoint_state, state);
         }
         finalize::phases::resolve_call_targets(
             transaction,
@@ -470,15 +487,35 @@ fn mark_reference_search_advance(
     checkpoint_state: &str,
     advance: finalize::search_documents::ReferenceSearchAdvance,
 ) -> Result<TransactionAdvance, StorageError> {
-    let next_state = match advance {
+    match advance {
         finalize::search_documents::ReferenceSearchAdvance::Pending {
             stage,
             completed_page_ordinal,
-        } => code_reference_search_rebuild_state(stage, completed_page_ordinal),
+        } => mark_phase_pending(
+            transaction,
+            session,
+            checkpoint_state,
+            code_reference_search_rebuild_state(stage, completed_page_ordinal),
+        ),
         finalize::search_documents::ReferenceSearchAdvance::Complete => {
-            finalize::phases::REBUILD_REFERENCE_SEARCH.to_owned()
+            checkpoint::compare_and_mark_state(
+                transaction,
+                &session.source_scope,
+                checkpoint_state,
+                finalize::phases::REBUILD_REFERENCE_SEARCH,
+            )?;
+            Ok(TransactionAdvance::ReferenceManifestCommitted)
         }
-    };
+    }
+}
+
+fn mark_phase_pending(
+    transaction: &Transaction<'_>,
+    session: &CodeIndexSession,
+    checkpoint_state: &str,
+    next_state: impl Into<String>,
+) -> Result<TransactionAdvance, StorageError> {
+    let next_state = next_state.into();
     checkpoint::compare_and_mark_state(
         transaction,
         &session.source_scope,
@@ -486,21 +523,6 @@ fn mark_reference_search_advance(
         &next_state,
     )?;
     Ok(TransactionAdvance::Pending(next_state))
-}
-
-fn mark_phase_pending(
-    transaction: &Transaction<'_>,
-    session: &CodeIndexSession,
-    checkpoint_state: &str,
-    next_state: &str,
-) -> Result<TransactionAdvance, StorageError> {
-    checkpoint::compare_and_mark_state(
-        transaction,
-        &session.source_scope,
-        checkpoint_state,
-        next_state,
-    )?;
-    Ok(TransactionAdvance::Pending(next_state.to_owned()))
 }
 
 pub(super) fn finalization_phase_pending(

@@ -25,10 +25,15 @@ const MARKER: &str = "rowid-v1:";
 // Allow the first proof to grow both durable records (encoded cursor,
 // marker, checkpoint digest and page ordinal). Check actual costs on CAS.
 const PROBE_CONTROL_RESERVE: usize = 1024;
-pub(super) const FACT_TABLES: [&str; 3] = [
+// Large excerpts and chunk bodies are especially expensive to fetch in
+// hashed ID order. Keep symbols in logical order: the enclosing-symbol
+// resolver uses insertion order to break otherwise identical ties.
+pub(super) const FACT_TABLES: [&str; 5] = [
     scope_rows::REFERENCES.table,
     "code_repository_calls",
-    "code_repository_reference_search_groups",
+    scope_rows::REFERENCE_GROUPS.table,
+    "code_repository_feature_flags",
+    "code_repository_chunks",
 ];
 const _: () = assert!(scope_rows::PROBE_LIMIT == MAX_SOURCE_ROWS_PER_PAGE);
 

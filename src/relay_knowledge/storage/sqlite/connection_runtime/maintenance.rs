@@ -227,7 +227,21 @@ fn configure_common_pragmas(connection: &Connection) -> Result<(), StorageError>
 
 fn run_post_index_maintenance_once(connection: &Connection) -> Result<(), StorageError> {
     connection.execute_batch("PRAGMA optimize;")?;
-    let checkpoint = connection.query_row("PRAGMA wal_checkpoint(PASSIVE)", [], |row| {
+    passive_checkpoint(connection, "PRAGMA wal_checkpoint(PASSIVE)")
+}
+
+/// Let the next bulk write reuse space in the main WAL. Leave any
+/// attached publication authority database alone.
+/// A busy reader may leave frames behind. Publication still runs its own
+/// maintenance and records the result, including incomplete checkpoints.
+pub(in crate::storage::sqlite) fn prepare_large_index_write(connection: &Connection) {
+    if let Err(error) = passive_checkpoint(connection, "PRAGMA main.wal_checkpoint(PASSIVE)") {
+        tracing::debug!(%error, "deferred SQLite WAL checkpoint before large index write");
+    }
+}
+
+fn passive_checkpoint(connection: &Connection, sql: &'static str) -> Result<(), StorageError> {
+    let checkpoint = connection.query_row(sql, [], |row| {
         Ok(WalCheckpointResult {
             busy: row.get(0)?,
             log_frames: row.get(1)?,

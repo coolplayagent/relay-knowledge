@@ -10,7 +10,7 @@ use crate::{
     storage::StorageError,
 };
 
-use super::super::super::super::search::require_consecutive_search_rowids;
+use super::super::super::super::search::{SearchRows, require_consecutive_search_rowids};
 use super::super::pages::{checkpoint_row_bytes, require_quantum_bytes};
 use super::grouped_sql as sql;
 use plan::{build_page_plan, cleanup_page_plan, discovery_page_plan};
@@ -288,29 +288,13 @@ fn advance_discovery(
     source_scope: &str,
     progress: Progress,
 ) -> Result<ReferenceSearchAdvance, StorageError> {
+    if progress.build_cursor_group_id.is_some() {
+        return order::finish_discovery(transaction, source_scope, &progress);
+    }
     let plan = discovery_page_plan(transaction, source_scope, &progress)?;
     require_first_row_within_byte_limit(source_scope, "discovery", &progress, &plan)?;
     let Some(last_cursor) = plan.last_cursor.as_deref() else {
-        require_discovery_complete(source_scope, &progress)?;
-        let changed = transaction.execute(
-            "UPDATE code_repository_reference_search_progress
-             SET stage = 'build', completed_page_ordinal = 0,
-                 cleanup_cursor_rowid = NULL, cleanup_cursor_record_id = NULL,
-                 discovery_cursor_reference_id = NULL, build_total_count = ?3
-             WHERE source_scope = ?1 AND stage = 'discover'
-               AND completed_page_ordinal = ?2
-               AND discovered_reference_count = expected_reference_count
-               AND cleanup_cursor_rowid IS ?4 AND cleanup_cursor_record_id IS ?5",
-            params![
-                source_scope,
-                progress.completed_page_ordinal,
-                progress.discovered_group_count,
-                progress.cleanup_cursor_rowid,
-                progress.cleanup_cursor_record_id,
-            ],
-        )?;
-        require_single_progress_update(source_scope, changed)?;
-        return Ok(pending(CodeReferenceSearchRebuildStage::Build, 0));
+        return order::finish_discovery(transaction, source_scope, &progress);
     };
     let (page_group_count, new_group_count) = upsert_discovery_page(
         transaction,
@@ -365,13 +349,6 @@ fn advance_discovery(
         CodeReferenceSearchRebuildStage::Discover,
         next_page,
     ))
-}
-
-fn require_discovery_complete(source_scope: &str, progress: &Progress) -> Result<(), StorageError> {
-    if progress.discovered_reference_count != progress.expected_reference_count {
-        return Err(progress_count_error(source_scope, "discovery"));
-    }
-    Ok(())
 }
 
 fn upsert_discovery_page(
@@ -474,13 +451,8 @@ fn advance_build(
         last_cursor,
         plan.row_count,
     )?;
-    if inserted_search != plan.row_count {
-        return Err(StorageError::Invariant(format!(
-            "reference-search build for scope '{source_scope}' did not insert its exact bounded FTS page"
-        )));
-    }
     let next_page = checked_add(progress.completed_page_ordinal, 1, "build page ordinal")?;
-    let next_built = checked_add(progress.built_count, plan.row_count, "built-row count")?;
+    let next_built = checked_add(progress.built_count, inserted_search, "built-row count")?;
     if next_built > progress.build_total_count {
         return Err(progress_count_error(source_scope, "build"));
     }
@@ -489,7 +461,7 @@ fn advance_build(
          SET completed_page_ordinal = ?3, build_cursor_group_id = ?4, built_count = ?5
          WHERE source_scope = ?1 AND stage = 'build'
            AND completed_page_ordinal = ?2 AND built_count = ?6
-           AND build_cursor_group_id IS ?7",
+           AND build_cursor_group_id IS ?7 AND cleanup_cursor_rowid IS ?8",
         params![
             source_scope,
             progress.completed_page_ordinal,
@@ -498,6 +470,7 @@ fn advance_build(
             next_built,
             progress.built_count,
             progress.build_cursor_group_id,
+            progress.cleanup_cursor_rowid,
         ],
     )?;
     require_single_progress_update(source_scope, changed)?;
@@ -518,56 +491,30 @@ fn insert_group_search_page(
     planned_last_cursor: &str,
     row_count: usize,
 ) -> Result<usize, StorageError> {
+    let documents = SearchRows::detect(transaction)?;
     require_consecutive_search_rowids(transaction, row_count)?;
-    let inserted = match progress.build_cursor_group_id.as_deref() {
-        Some(cursor) => transaction.execute(
+    let inserted = match (
+        progress.cleanup_cursor_rowid,
+        progress.build_cursor_group_id.as_deref(),
+    ) {
+        (Some(low), _) => {
+            let first = order::position(low, progress.built_count)?;
+            let last = order::position(first, row_count - 1)?;
+            transaction.execute(
+                sql::BUILD_INSERT_SEARCH_ROWS,
+                params![source_scope, first, last],
+            )?
+        }
+        (None, Some(cursor)) => transaction.execute(
             sql::BUILD_INSERT_SEARCH_AFTER,
             params![source_scope, cursor, planned_last_cursor],
         )?,
-        None => transaction.execute(
+        (None, None) => transaction.execute(
             sql::BUILD_INSERT_SEARCH_FIRST,
             params![source_scope, planned_last_cursor],
         )?,
     };
-    if inserted == 0 {
-        return Ok(0);
-    }
-    let inserted_i64 = i64::try_from(inserted).map_err(|_| {
-        StorageError::Invariant(format!(
-            "reference-search build page for scope '{source_scope}' exceeds SQLite row-count capacity"
-        ))
-    })?;
-    let last_search_rowid = transaction.last_insert_rowid();
-    let first_exclusive_search_rowid = last_search_rowid
-        .checked_sub(inserted_i64)
-        .ok_or_else(|| {
-            StorageError::Invariant(format!(
-                "reference-search build rowid interval underflows before {last_search_rowid} for {inserted} rows in scope '{source_scope}'"
-            ))
-        })?;
-    let interval_count = transaction.query_row(
-        sql::BUILD_INTERVAL_COUNT,
-        params![first_exclusive_search_rowid, last_search_rowid],
-        |row| row.get::<_, i64>(0),
-    )?;
-    if interval_count != inserted_i64 {
-        return Err(StorageError::Invariant(format!(
-            "reference-search build rowid interval ({first_exclusive_search_rowid}, {last_search_rowid}] contains {interval_count} rows for {inserted} groups in scope '{source_scope}'"
-        )));
-    }
-    let inserted_metadata = transaction.execute(
-        sql::BUILD_INSERT_METADATA,
-        params![
-            first_exclusive_search_rowid,
-            last_search_rowid,
-            source_scope,
-        ],
-    )?;
-    if inserted_metadata != inserted {
-        return Err(StorageError::Invariant(format!(
-            "reference-search build persisted {inserted} FTS rows but {inserted_metadata} metadata owners for scope '{source_scope}'"
-        )));
-    }
+    documents.persist_metadata(transaction, row_count, inserted, Some(source_scope))?;
     Ok(inserted)
 }
 
@@ -647,7 +594,6 @@ fn require_progress_matches_checkpoint(
                 && order::valid_discovery(progress)
                 && progress.build_total_count == 0
                 && progress.built_count == 0
-                && progress.build_cursor_group_id.is_none()
                 && ((progress.discovered_reference_count == 0)
                     == progress.discovery_cursor_reference_id.is_none()),
         ),
@@ -655,8 +601,7 @@ fn require_progress_matches_checkpoint(
             progress.build_total_count,
             progress.built_count,
             progress.cleaned_count == progress.cleanup_total_count
-                && progress.cleanup_cursor_rowid.is_none()
-                && progress.cleanup_cursor_record_id.is_none()
+                && order::valid_build(progress)
                 && progress.discovered_reference_count == progress.expected_reference_count
                 && progress.discovery_cursor_reference_id.is_none()
                 && ((progress.built_count == 0) == progress.build_cursor_group_id.is_none()),

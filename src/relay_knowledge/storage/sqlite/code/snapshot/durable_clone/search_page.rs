@@ -2,14 +2,14 @@
 
 use rusqlite::{Transaction, params};
 
-use crate::storage::StorageError;
+use crate::storage::{StorageError, sqlite::code::search::SearchRows};
 
 use super::{
     CloneIdentity, clone_capacity_error,
     page_budget::{MeasuredRow, PageBudget},
     progress, require_page_budget,
     row_order::{Input, Window},
-    search_bulk::{self, AdmittedRange, Range},
+    search_bulk::{self, AdmittedRange, EXACT_OWNER, Range},
 };
 use crate::storage::sqlite::code::snapshot::admission::ROW_STORAGE_OVERHEAD_BYTES;
 
@@ -23,6 +23,7 @@ struct SearchCursor {
 }
 
 struct SearchPage {
+    documents: SearchRows,
     row_count: usize,
     excluded_count: usize,
     reference_owner_count: usize,
@@ -64,6 +65,7 @@ pub(super) fn advance(
             transaction,
             &next,
             AdmittedRange {
+                documents: page.documents,
                 end,
                 row_count: page.row_count,
                 excluded_count: page.excluded_count,
@@ -123,7 +125,9 @@ fn load_page(
     }
     let limit = i64::try_from(budget.row_limit.saturating_add(1))
         .map_err(|_| clone_capacity_error(&current.source_scope))?;
+    let documents = SearchRows::detect(transaction)?;
     let mut statement = transaction.prepare_cached(&admission_sql(
+        documents,
         window.is_some(),
         current.cursor_key.is_some(),
     ))?;
@@ -198,7 +202,7 @@ fn load_page(
     // Only references also need a post-admission canonical content check.
     if let Some((first, last)) = allowed.reference_bounds {
         let exact = transaction
-            .prepare_cached(&canonical_reference_sql(window.is_some()))?
+            .prepare_cached(&canonical_reference_sql(documents, window.is_some()))?
             .query_row(params![current.base_scope, first, last], |row| {
                 row.get::<_, usize>(0)
             })?;
@@ -215,6 +219,7 @@ fn load_page(
         .map(|rowid| load_cursor(transaction, current, rowid))
         .transpose()?;
     Ok(SearchPage {
+        documents,
         row_count: allowed.row_count,
         excluded_count: allowed.excluded_count,
         reference_owner_count: allowed.references,
@@ -308,38 +313,19 @@ fn require_reference_owner_proof(progress: &progress::CloneProgress) -> Result<(
     )))
 }
 
-// With dense metadata, stream the proven FTS interval and seek its
-// owner by rowid. A missing row leaves a gap that Window::finish rejects.
-// In key order the LEFT JOIN must expose missing owners to admission.
-const ROW_SOURCE: &str = "code_repository_search search
-     CROSS JOIN code_repository_search_metadata metadata NOT INDEXED ON metadata.rowid = search.rowid";
-const KEY_SOURCE: &str = "code_repository_search_metadata metadata
-     LEFT JOIN code_repository_search search ON search.rowid = metadata.search_rowid";
-const EXACT_OWNER: &str = "search.rowid = metadata.search_rowid
-     AND search.source_scope = metadata.source_scope
-     AND search.document_kind = metadata.document_kind
-     AND search.record_id = metadata.record_id AND search.path = metadata.path";
-
 // The deferred documents still consume scan and byte budgets. Preserve
 // temporary reference owners staged by older attempts through cleanup.
-fn admission_sql(dense: bool, after: bool) -> String {
-    let (from, predicate, order) = if dense {
-        (
-            ROW_SOURCE,
-            "AND search.rowid BETWEEN ?5 AND ?6",
-            "search.rowid",
-        )
+fn admission_sql(documents: SearchRows, dense: bool, after: bool) -> String {
+    let from = search_bulk::owner_join(documents, dense);
+    let (predicate, order) = if dense {
+        ("AND search.rowid BETWEEN ?5 AND ?6", "search.rowid")
     } else {
         let lower = if after {
             "AND (metadata.document_kind, metadata.record_id) > (?5, ?6)"
         } else {
             ""
         };
-        (
-            KEY_SOURCE,
-            lower,
-            "metadata.document_kind, metadata.record_id",
-        )
+        (lower, "metadata.document_kind, metadata.record_id")
     };
     format!(
         "SELECT metadata.rowid,
@@ -361,22 +347,20 @@ fn admission_sql(dense: bool, after: bool) -> String {
     )
 }
 
-fn canonical_reference_sql(dense: bool) -> String {
+fn canonical_reference_sql(documents: SearchRows, dense: bool) -> String {
+    let from = search_bulk::owner_join(documents, dense);
     // For a logical page, resolve the two endpoint rowids back to record
     // IDs. Their storage order can be the reverse of their key order.
-    let (from, range) = if dense {
-        (ROW_SOURCE, "search.rowid BETWEEN ?2 AND ?3")
+    let range = if dense {
+        "search.rowid BETWEEN ?2 AND ?3"
     } else {
-        (
-            KEY_SOURCE,
-            "metadata.record_id BETWEEN (
+        "metadata.record_id BETWEEN (
            SELECT record_id FROM code_repository_search_metadata
            WHERE rowid = ?2 AND source_scope = ?1 AND document_kind = 'reference'
        ) AND (
            SELECT record_id FROM code_repository_search_metadata
            WHERE rowid = ?3 AND source_scope = ?1 AND document_kind = 'reference'
-       )",
-        )
+       )"
     };
     format!(
         "SELECT count(*) FROM {from}

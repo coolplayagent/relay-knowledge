@@ -64,7 +64,7 @@ fn original_call_id(reference: &str) -> String {
 
 thread_local! {
     static PROJECTION_INSERTS: Cell<usize> = const { Cell::new(0) };
-    static OWNER_INSERTS: Cell<usize> = const { Cell::new(0) };
+    static STORED_OWNER_INSERTS: Cell<usize> = const { Cell::new(0) };
 }
 
 #[test]
@@ -72,7 +72,7 @@ fn code_index_persistence_performance_suite_call_projection_streams_pages_with_e
     let mut db = call_database(2051);
     db.set_limit(Limit::SQLITE_LIMIT_VARIABLE_NUMBER, 17);
     PROJECTION_INSERTS.set(0);
-    OWNER_INSERTS.set(0);
+    STORED_OWNER_INSERTS.set(0);
     db.trace(Some(|sql| {
         if sql
             .trim_start()
@@ -84,8 +84,9 @@ fn code_index_persistence_performance_suite_call_projection_streams_pages_with_e
         if sql
             .trim_start()
             .starts_with("INSERT INTO code_repository_search_metadata (")
+            && sql.contains("FROM main.code_repository_search_content")
         {
-            OWNER_INSERTS.set(OWNER_INSERTS.get() + 1);
+            STORED_OWNER_INSERTS.set(STORED_OWNER_INSERTS.get() + 1);
         }
     }));
     let tx = db.transaction().unwrap();
@@ -104,7 +105,7 @@ fn code_index_persistence_performance_suite_call_projection_streams_pages_with_e
     // Each page reserves both the FTS row and its metadata row. The SQL
     // parameter limit must not reduce the projection to two documents.
     assert_eq!(PROJECTION_INSERTS.get(), 5);
-    assert_eq!(OWNER_INSERTS.get(), 5);
+    assert_eq!(STORED_OWNER_INSERTS.get(), 5);
     let expected = search_document_content(
         "call",
         [
