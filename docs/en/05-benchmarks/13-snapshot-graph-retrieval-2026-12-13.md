@@ -395,7 +395,7 @@ A separate interruption during development left an expired worker lease after 4,
 
 ## Independent regression checks
 
-The two `fast` jobs in the [CI workflow](../../../.github/workflows/benchmark-checks.yml) ran `performance` and `agent_workflows` separately in an isolated checkout with `--use-current-candidate` and generated repositories. The [self-iteration guide](../../../tools/self_iteration/README.md) describes the pass criteria. The separately compiled release binary had SHA-256 `89f06a7848e90041f0281e50b11ac2777ef5b628c2f20a7ab6764c8854435b91` and the same Rust source digest as above.
+The two `fast` jobs in the [CI workflow](../../../.github/workflows/benchmark-checks.yml) ran `performance` and `agent_workflows` separately in an isolated checkout with `--use-current-candidate` and generated repositories. The [self-iteration guide](https://github.com/coolplayagent/relay-knowledge/blob/fca000905707f4915d2a3cad46475958ac828fc0/tools/self_iteration/README.md) describes the pass criteria. The separately compiled release binary had SHA-256 `89f06a7848e90041f0281e50b11ac2777ef5b628c2f20a7ab6764c8854435b91` and the same Rust source digest as above.
 
 | Selected category | Gates passed / run | Cases passed / run | Persistence suite, elapsed / limit (ms) | Skipped suites |
 | --- | ---: | ---: | ---: | ---: |
@@ -408,7 +408,7 @@ The performance fixture supplied 1,024 target files and one discovered dependenc
 
 ### Extended checks and Java implementation candidates
 
-A separate `fast` run selected `foundational,competitive,semantic_vector,performance`. It used 26 generated repositories from the [case manifest](../../../tools/self_iteration/cases.json) and its shards, excluding the separately tested `agent_workflow_fixture` and external repository sets. The case limit was 256 and concurrency was four commands, one repository and one query. The report also included `semantic_vector` for 27 entries in total. The candidate passed 627 gates and 221 cases. This group omitted `research_judge`.
+A separate `fast` run selected `foundational,competitive,semantic_vector,performance`. It used 26 generated repositories from the [case manifest](https://github.com/coolplayagent/relay-knowledge/blob/fca000905707f4915d2a3cad46475958ac828fc0/tools/self_iteration/cases.json) and its shards, excluding the separately tested `agent_workflow_fixture` and external repository sets. The case limit was 256 and concurrency was four commands, one repository and one query. The report also included `semantic_vector` for 27 entries in total. The candidate passed 627 gates and 221 cases. This group omitted `research_judge`.
 
 Build `2d95faa7f500ccdbf5ff34641159172aeea4d171cec1db47dcc3773c4bab4ca0`, before Java factory evidence, passed 627 gates and 220 cases. Only `java_syntax_callees_factory_dispatch_flow` failed. On tree `f286c250670fdb44ae0fc0b06e00ae720c60663e` both the baseline and that build returned three calls. The candidate retained their order and the unresolved `create().handle`. The fourth result located the implementation declaration at lines 8–11 in `AnnotatedService.java` and marked it `inferred`. Both required pieces of evidence appeared in sequence.
 

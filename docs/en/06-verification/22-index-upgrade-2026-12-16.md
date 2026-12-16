@@ -47,6 +47,14 @@ After checking the 1.2.1 Linux x64 archive against its checksum and build attest
 - When upgrading, opening the new snapshot with both versions and restoring the backup, each set of six query pairs returned 74 results per version with identical order and contents. The status was `fresh` and readiness still reported the same three degraded files.
 - Version, status, service diagnostics, upgrade planning and installation dry runs passed. We did not install a system service. The Web build, runtime smoke test and Chromium integration test passed. At 320, 390 and 1,366 pixels, both language editions of the local home and release pages passed navigation, download link and page width checks.
 
+## Checking packaged documentation
+
+The separate `tools/self_iteration` package is outside the main crate. Checking the unpacked documentation exposed eight broken links across the two editions of appendices A.13, A.15 and A.16. The links now point to the commits that introduced them. The target file hashes match GitHub. Run the following check after `cargo package --locked`.
+
+```bash
+(cd target/package/relay-knowledge-1.2.2 && python3 tools/docs/check_docs.py --self-test-and-check)
+```
+
 ## Publication order
 
 Push the release commit to `main`, verify the [English](../../../pages/en/releases/1.2.2.html) and [Chinese](../../../pages/zh/releases/1.2.2.html) deployments, then push `v1.2.2` for that commit. After publication check the workflows, GitHub Release, checksums and attestations for six platform archives and the CLI Skill, installation from crates.io and ClawHub contents. Windows ARM64 is cross-compiled.

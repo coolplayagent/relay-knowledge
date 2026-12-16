@@ -395,7 +395,7 @@ Linux 的 [RSS 与 PSS 定义](https://docs.kernel.org/filesystems/proc.html)有
 
 ## 可独立运行的回归检查
 
-在独立工作副本中按 [CI 工作流](../../../.github/workflows/benchmark-checks.yml) 的两个 `fast` 任务分别运行 `performance` 和 `agent_workflows`，使用 `--use-current-candidate` 和自动构造的仓库。通过条件见[自迭代工具](../../../tools/self_iteration/README.zh-CN.md)。独立编译的发布二进制 SHA-256 为 `89f06a7848e90041f0281e50b11ac2777ef5b628c2f20a7ab6764c8854435b91`，Rust 源码摘要与上表相同。
+在独立工作副本中按 [CI 工作流](../../../.github/workflows/benchmark-checks.yml) 的两个 `fast` 任务分别运行 `performance` 和 `agent_workflows`，使用 `--use-current-candidate` 和自动构造的仓库。通过条件见[自迭代工具](https://github.com/coolplayagent/relay-knowledge/blob/fca000905707f4915d2a3cad46475958ac828fc0/tools/self_iteration/README.zh-CN.md)。独立编译的发布二进制 SHA-256 为 `89f06a7848e90041f0281e50b11ac2777ef5b628c2f20a7ab6764c8854435b91`，Rust 源码摘要与上表相同。
 
 | 选定类别 | 通过门禁 / 执行 | 通过用例 / 执行 | 持久化套件，用时 / 上限 (ms) | 跳过的套件 |
 | --- | ---: | ---: | ---: | ---: |
@@ -408,7 +408,7 @@ Linux 的 [RSS 与 PSS 定义](https://docs.kernel.org/filesystems/proc.html)有
 
 ### 扩展检查与 Java 实现候选
 
-另用 `fast` 运行 `foundational,competitive,semantic_vector,performance`。从[评测配置](../../../tools/self_iteration/cases.json)及其分片选出 26 个生成仓库，排除已单测的 `agent_workflow_fixture`，不加载外部仓库集。用例上限为 256，命令、仓库和查询并发分别为 4、1、1。报告另含 `semantic_vector`，共 27 项。候选通过 627 项检查和 221 个用例。该组没有执行 `research_judge`。
+另用 `fast` 运行 `foundational,competitive,semantic_vector,performance`。从[评测配置](https://github.com/coolplayagent/relay-knowledge/blob/fca000905707f4915d2a3cad46475958ac828fc0/tools/self_iteration/cases.json)及其分片选出 26 个生成仓库，排除已单测的 `agent_workflow_fixture`，不加载外部仓库集。用例上限为 256，命令、仓库和查询并发分别为 4、1、1。报告另含 `semantic_vector`，共 27 项。候选通过 627 项检查和 221 个用例。该组没有执行 `research_judge`。
 
 加入 Java 工厂方法证据前的构建 `2d95faa7f500ccdbf5ff34641159172aeea4d171cec1db47dcc3773c4bab4ca0` 通过 627 项检查和 220 个用例，唯一未通过的是 `java_syntax_callees_factory_dispatch_flow`。在同一棵树 `f286c250670fdb44ae0fc0b06e00ae720c60663e` 上，基线和该构建都只返回三处调用。候选保留了原顺序及未解析的 `create().handle`，第四条给出 `AnnotatedService.java` 第 8–11 行的实现声明，状态为 `inferred`。用例要求的两条证据依次出现。
 

@@ -71,7 +71,7 @@ Benchmark Checks runs the locked evaluator with Ruff and pytest and requires ove
 coverage. After dependency installation, these tests need no model credentials, live Docker
 engine or remote dataset. They exercise the installed scorer's cached report path, process
 pipes, temporary Git checkouts, checkpoint replay and report generation. The separate
-[index checks](../../../tools/self_iteration/README.md) still enforce the actual workload budgets.
+[index checks](https://github.com/coolplayagent/relay-knowledge/blob/dbfe8de44777fd2f5570b5727a5dfae0e8647ad7/tools/self_iteration/README.md) still enforce the actual workload budgets.
 
 ## Historical results from 2026-08-13
 

@@ -146,7 +146,7 @@ Long declarations keep their full symbol spans. A chunk covers only the text it 
 
 This persisted change requires `call-sites-v6` under the [fact version rules in Chinese](../../zh/05-benchmarks/08-code-index-fact-versioning.md). In an isolated upgrade test the new binary reported `invalid_scope` for a published older index at the same commit. One authorized full rebuild restored the source excerpt for a call at the end of a long function and passed readiness. An earlier historical baseline also triggered a full rebuild. The SQLite schema and encoding of durable delta digests are unchanged.
 
-The [self-iteration performance checks](../../../tools/self_iteration/README.md) exercise high call density, the per-file symbol cache, sparse intervals, full-text ownership, multi-page deltas and repeated configuration annotation lookups on wide lines. Loss of lease or changed delta content at the same target must reject the write and leave the checkpoint intact.
+The [self-iteration performance checks](https://github.com/coolplayagent/relay-knowledge/blob/fca000905707f4915d2a3cad46475958ac828fc0/tools/self_iteration/README.md) exercise high call density, the per-file symbol cache, sparse intervals, full-text ownership, multi-page deltas and repeated configuration annotation lookups on wide lines. Loss of lease or changed delta content at the same target must reject the write and leave the checkpoint intact.
 
 ## Inputs and timing
 

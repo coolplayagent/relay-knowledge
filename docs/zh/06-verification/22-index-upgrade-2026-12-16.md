@@ -47,6 +47,14 @@ CARGO_PROFILE_DEV_DEBUG=0 cargo publish --dry-run --locked
 - 升级时、回读新快照时和恢复原备份后，每组 6 对查询均返回合计 74 条结果，组内内容及顺序相同。仓库状态为 `fresh`，就绪度检查仍提示 3 个原有降级文件。
 - 版本、状态、服务诊断、升级计划和安装预演通过。没有实际安装系统服务。Web 构建、运行时冒烟测试和 Chromium 集成测试通过。本地中英文首页和发布页在 320、390 和 1,366 像素宽度下均通过导航、下载链接与页面宽度检查。
 
+## 检查打包后的文档
+
+独立工具 `tools/self_iteration` 没有随主 crate 发布。第一次检查解包内容时发现，附录 A.13、A.15 和 A.16 的中英文版本共有 8 处链接指向这个目录。改用各报告写入链接时对应的 Git 提交，并逐一核对 GitHub 上的文件摘要。在 `cargo package --locked` 后运行以下检查。
+
+```bash
+(cd target/package/relay-knowledge-1.2.2 && python3 tools/docs/check_docs.py --self-test-and-check)
+```
+
 ## 发布顺序
 
 先向 `main` 推送发布提交，核对 [中文页面](../../../pages/zh/releases/1.2.2.html)和[英文页面](../../../pages/en/releases/1.2.2.html)的部署，再向同一提交推送 `v1.2.2` 标签。发布后核对工作流、GitHub Release、六个平台包和 CLI Skill 的校验和与构建证明、crates.io 安装及 ClawHub 内容。Windows ARM64 采用交叉编译。

@@ -151,7 +151,7 @@ checkpoint 或报告。trace 与 stderr 都按精确值和通用 `sk-...` 模式
 Benchmark Checks 在离线任务中校验 `uv.lock`、格式、静态检查和超过 90% 的行覆盖率。
 安装依赖后，测试使用固定版 `swebench==4.1.0` 的官方评分入口读写本地样本报告，无需 Docker 服务、数据集下载或模型密钥。
 [评分代码](https://github.com/SWE-bench/SWE-bench/blob/v4.1.0/swebench/harness/run_evaluation.py)要求明确传入 `rm_image` 和 `force_rebuild`。
-索引性能门禁继续独立执行所有工作负载，详见[自迭代说明](../../../tools/self_iteration/README.zh-CN.md)。
+索引性能门禁继续独立执行所有工作负载，详见[自迭代说明](https://github.com/coolplayagent/relay-knowledge/blob/dbfe8de44777fd2f5570b5727a5dfae0e8647ad7/tools/self_iteration/README.zh-CN.md)。
 
 ## 解释限制
 
